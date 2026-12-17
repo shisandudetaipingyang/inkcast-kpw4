@@ -1,0 +1,12 @@
+{
+  "items": [
+    {
+      "name": "InkCast (番茄小说)",
+      "priority": 0,
+      "items": [
+        { "name": "启动 InkCast（自动发现）", "priority": 1, "action": "bin/start-inkcast.sh --discover" },
+        { "name": "运行 KPW4 硬件探针 (kpw4-probe)", "priority": 2, "action": "bin/start-inkcast.sh --probe" }
+      ]
+    }
+  ]
+}

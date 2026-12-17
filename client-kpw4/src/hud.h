@@ -1,0 +1,39 @@
+#ifndef INKCAST_HUD_H
+#define INKCAST_HUD_H
+
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define INK_HUD_HEIGHT 128u
+
+typedef enum {
+    INK_HUD_ACT_NONE   = 0,
+    INK_HUD_ACT_GC16   = 1,
+    INK_HUD_ACT_BL_DN  = 2,
+    INK_HUD_ACT_BL_UP  = 3,
+    INK_HUD_ACT_MODE   = 4,
+    INK_HUD_ACT_BACK   = 5,
+    INK_HUD_ACT_EXIT   = 6,
+    INK_HUD_ACT_CLOSE  = 7
+} ink_hud_action_t;
+
+typedef struct {
+    int     visible;
+    uint8_t mode;       /* 0=Adaptive, 1=Fast, 2=Crisp */
+    int     frontlight; /* 0..24 */
+    uint8_t saved_top[1072 * INK_HUD_HEIGHT];
+} ink_hud_t;
+
+void ink_hud_init(ink_hud_t *h);
+void ink_hud_open(ink_hud_t *h, uint8_t *shadow_y8);
+void ink_hud_close(ink_hud_t *h, uint8_t *shadow_y8);
+ink_hud_action_t ink_hud_hit(const ink_hud_t *h, uint16_t x, uint16_t y);
+void ink_hud_adjust_frontlight(ink_hud_t *h, int delta, int dry_run);
+
+#ifdef __cplusplus
+}
+#endif
+#endif /* INKCAST_HUD_H */

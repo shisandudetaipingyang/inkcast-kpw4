@@ -1,0 +1,136 @@
+use crate::auth::{compute_discovery_response_hmac, Token};
+use crate::proto::{
+    DISCOVERY_MAGIC_REQ, DISCOVERY_MAGIC_RESP, DISCOVERY_REQ_SIZE, DISCOVERY_RESP_SIZE,
+};
+use std::collections::HashMap;
+use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
+
+/// Authenticated UDP LAN discovery responder (zero persistent state, ±10s replay window, 2 req/s per IP).
+pub fn run_discovery_responder(
+    bind_addr: &str,
+    advertise_ipv4: Ipv4Addr,
+    tcp_port: u16,
+    web_port: u16,
+    token: Token,
+) -> std::io::Result<()> {
+    let sock = UdpSocket::bind(bind_addr)?;
+    let mut buf = [0u8; 128];
+    let mut last_seen: HashMap<std::net::IpAddr, Instant> = HashMap::new();
+
+    loop {
+        let (n, src) = match sock.recv_from(&mut buf) {
+            Ok(v) => v,
+            Err(_) => continue,
+        };
+        if n != DISCOVERY_REQ_SIZE {
+            continue;
+        }
+        // Per-IP rate limit: max 2 req/s (500ms spacing), bounded map size
+        let now_inst = Instant::now();
+        if last_seen.len() > 256 {
+            last_seen.clear();
+        }
+        if let Some(&prev) = last_seen.get(&src.ip()) {
+            if now_inst.duration_since(prev).as_millis() < 500 {
+                continue;
+            }
+        }
+        last_seen.insert(src.ip(), now_inst);
+
+        if let Some(resp) = build_discovery_response(
+            &buf[..n],
+            now_unix_s(),
+            advertise_ipv4,
+            tcp_port,
+            web_port,
+            &token,
+        ) {
+            let _ = sock.send_to(&resp, SocketAddr::new(src.ip(), src.port()));
+        }
+    }
+}
+
+pub fn build_discovery_response(
+    req: &[u8],
+    now_unix_s: u64,
+    advertise_ipv4: Ipv4Addr,
+    tcp_port: u16,
+    web_port: u16,
+    token: &Token,
+) -> Option<[u8; DISCOVERY_RESP_SIZE]> {
+    if req.len() != DISCOVERY_REQ_SIZE {
+        return None;
+    }
+    let magic = u32::from_le_bytes(req[0..4].try_into().ok()?);
+    if magic != DISCOVERY_MAGIC_REQ || req[4] != 1 || req[5] != 0 || req[6] != 0 || req[7] != 0 {
+        return None;
+    }
+    let ts = u64::from_le_bytes(req[24..32].try_into().ok()?);
+    let diff = ts.abs_diff(now_unix_s);
+    if diff > 10 {
+        return None;
+    }
+
+    let mut resp = [0u8; DISCOVERY_RESP_SIZE];
+    resp[0..4].copy_from_slice(&DISCOVERY_MAGIC_RESP.to_le_bytes());
+    resp[4] = 1;
+    resp[5] = 0;
+    resp[6..8].copy_from_slice(&tcp_port.to_le_bytes());
+    resp[8..12].copy_from_slice(&advertise_ipv4.octets());
+    resp[12..14].copy_from_slice(&web_port.to_le_bytes());
+    resp[14..16].copy_from_slice(&0u16.to_le_bytes());
+    resp[16..32].copy_from_slice(&req[8..24]); // echo client_nonce
+
+    let mut prefix = [0u8; 32];
+    prefix.copy_from_slice(&resp[0..32]);
+    let tag = compute_discovery_response_hmac(token, &prefix);
+    resp[32..64].copy_from_slice(&tag);
+    Some(resp)
+}
+
+fn now_unix_s() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::auth::verify_discovery_response_hmac;
+
+    #[test]
+    fn discovery_valid_and_replay_window_rejected() {
+        let token = Token([0x33; 32]);
+        let mut req = [0u8; DISCOVERY_REQ_SIZE];
+        req[0..4].copy_from_slice(&DISCOVERY_MAGIC_REQ.to_le_bytes());
+        req[4] = 1;
+        req[8..24].copy_from_slice(&[0x99; 16]);
+        req[24..32].copy_from_slice(&1_700_000_000u64.to_le_bytes());
+
+        let resp = build_discovery_response(
+            &req,
+            1_700_000_005,
+            Ipv4Addr::new(192, 168, 1, 50),
+            8766,
+            8765,
+            &token,
+        )
+        .unwrap();
+        assert!(verify_discovery_response_hmac(&token, &resp));
+        assert!(!verify_discovery_response_hmac(&Token([0x44; 32]), &resp));
+
+        // Outside ±10s window rejected
+        assert!(build_discovery_response(
+            &req,
+            1_700_000_020,
+            Ipv4Addr::new(192, 168, 1, 50),
+            8766,
+            8765,
+            &token,
+        )
+        .is_none());
+    }
+}

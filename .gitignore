@@ -1,0 +1,6 @@
+/server/target/
+/client-kpw4/build/
+*.rle
+*.tmp
+inkcast.conf
+/tmp/

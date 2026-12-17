@@ -1,0 +1,24 @@
+# Verified Redroid Android 12 host deployment for InkCast + Fanqie Novel (com.dragon.read).
+# Prerequisites: Linux host / NAS / VM kernel with binderfs (CONFIG_ANDROID_BINDERFS=y).
+# Pin the exact image digest from `docker pull redroid/redroid:12.0.0-latest` in production.
+services:
+  redroid-fanqie:
+    image: redroid/redroid:12.0.0-latest
+    container_name: inkcast-redroid-main
+    privileged: true
+    restart: unless-stopped
+    ports:
+      - "127.0.0.1:5550:5555"
+    volumes:
+      - redroid_data:/data
+    command:
+      - androidboot.redroid_width=1072
+      - androidboot.redroid_height=1448
+      - androidboot.redroid_dpi=300
+      - androidboot.redroid_fps=30
+      - androidboot.redroid_gpu_mode=guest
+      - ro.enable.native.bridge.exec=1
+      - ro.dalvik.vm.native.bridge=libndk_translation.so
+
+volumes:
+  redroid_data:
