@@ -1,8 +1,10 @@
 use crate::auth::{ct_eq, Token};
 use crate::backend::AndroidBackend;
+use crate::panel::{build_status_json, execute_action, PanelContext};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -16,15 +18,46 @@ pub fn run_web_input_server(
     token: Token,
     backend: Arc<dyn AndroidBackend>,
 ) -> std::io::Result<()> {
+    run_web_input_server_with_panel(bind_addr, token, backend, None)
+}
+
+pub fn run_web_input_server_with_panel(
+    bind_addr: &str,
+    token: Token,
+    backend: Arc<dyn AndroidBackend>,
+    panel: Option<Arc<PanelContext>>,
+) -> std::io::Result<()> {
+    run_web_input_server_stoppable(
+        bind_addr,
+        token,
+        backend,
+        panel,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+pub fn run_web_input_server_stoppable(
+    bind_addr: &str,
+    token: Token,
+    backend: Arc<dyn AndroidBackend>,
+    panel: Option<Arc<PanelContext>>,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<()> {
     let listener = TcpListener::bind(bind_addr)?;
+    listener.set_nonblocking(true)?;
     let token_hex: String = token.as_bytes().iter().map(|b| format!("{:02x}", b)).collect();
     let rate_map: Arc<Mutex<HashMap<String, (Instant, u32)>>> = Arc::new(Mutex::new(HashMap::new()));
 
-    for conn in listener.incoming() {
-        let mut stream = match conn {
-            Ok(s) => s,
+    while !stop.load(Ordering::Relaxed) {
+        let mut stream = match listener.accept() {
+            Ok((s, _)) => s,
+            Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                std::thread::sleep(Duration::from_millis(80));
+                continue;
+            }
             Err(_) => continue,
         };
+        let _ = stream.set_nonblocking(false);
         let peer_ip = stream
             .peer_addr()
             .map(|a| a.ip().to_string())
@@ -32,8 +65,9 @@ pub fn run_web_input_server(
         let tok = token_hex.clone();
         let be = Arc::clone(&backend);
         let rm = Arc::clone(&rate_map);
+        let pc = panel.clone();
         std::thread::spawn(move || {
-            let _ = handle_http(&mut stream, &peer_ip, &tok, be.as_ref(), &rm);
+            let _ = handle_http(&mut stream, &peer_ip, &tok, be.as_ref(), pc.as_ref(), &rm);
         });
     }
     Ok(())
@@ -74,6 +108,7 @@ fn handle_http(
     peer_ip: &str,
     token_hex: &str,
     backend: &dyn AndroidBackend,
+    panel: Option<&Arc<PanelContext>>,
     rm: &Mutex<HashMap<String, (Instant, u32)>>,
 ) -> std::io::Result<()> {
     stream.set_read_timeout(Some(Duration::from_secs(3)))?;
@@ -187,6 +222,45 @@ fn handle_http(
             return send_resp(stream, "401 Unauthorized", "text/plain", "", "Unauthorized: supply Bearer token or /?token=...");
         }
         return send_resp(stream, "200 OK", "text/html; charset=utf-8", "", HTML_PAGE);
+    }
+
+    if method == "GET" && (path == "/api/panel/status" || path.starts_with("/api/panel/status?")) {
+        if !bearer_ok && !cookie_ok {
+            return send_resp(stream, "401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}");
+        }
+        let Some(pctx) = panel else {
+            return send_resp(stream, "503 Service Unavailable", "application/json", "", "{\"error\":\"panel disabled\"}");
+        };
+        let refresh = path.contains("refresh=1");
+        let j = build_status_json(pctx, refresh);
+        return send_resp(stream, "200 OK", "application/json", "", &j);
+    }
+
+    if method == "POST" && path == "/api/panel/action" {
+        if !bearer_ok && !cookie_ok {
+            return send_resp(stream, "401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}");
+        }
+        if !origin_hdr.is_empty() && !host_hdr.is_empty() {
+            let origin_host = origin_hdr
+                .strip_prefix("http://")
+                .or_else(|| origin_hdr.strip_prefix("https://"))
+                .unwrap_or(&origin_hdr);
+            if origin_host != host_hdr {
+                return send_resp(stream, "403 Forbidden", "application/json", "", "{\"error\":\"origin mismatch\"}");
+            }
+        }
+        let Some(pctx) = panel else {
+            return send_resp(stream, "503 Service Unavailable", "application/json", "", "{\"error\":\"panel disabled\"}");
+        };
+        let (code, resp_body) = execute_action(pctx, &body);
+        let status_str = match code {
+            200 => "200 OK",
+            400 => "400 Bad Request",
+            404 => "404 Not Found",
+            502 => "502 Bad Gateway",
+            _ => "500 Internal Server Error",
+        };
+        return send_resp(stream, status_str, "application/json", "", &resp_body);
     }
 
     if method == "POST" && path == "/api/text" {

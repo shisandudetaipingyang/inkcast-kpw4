@@ -229,11 +229,30 @@ int ink_net_connect_and_auth(ink_net_t *n, const char *host, uint16_t port, cons
         close(fd);
         return -EINVAL;
     }
-    if (connect(fd, (struct sockaddr *)&sa, sizeof(sa)) < 0) {
-        int err = -errno;
-        close(fd);
-        return err;
+    /* Bounded 3000ms non-blocking connect so unreachable LAN/2.4G-5G hosts never hang 127s */
+    int fd_flags = fcntl(fd, F_GETFL, 0);
+    if (fd_flags >= 0) (void)fcntl(fd, F_SETFL, fd_flags | O_NONBLOCK);
+    int crc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+    if (crc < 0) {
+        if (errno != EINPROGRESS) {
+            int err = -errno;
+            close(fd);
+            return err;
+        }
+        struct pollfd cpfd = { .fd = fd, .events = POLLOUT, .revents = 0 };
+        int pr = poll(&cpfd, 1, 3000);
+        if (pr <= 0) {
+            close(fd);
+            return (pr == 0) ? -ETIMEDOUT : -errno;
+        }
+        int so_err = 0;
+        socklen_t slen = sizeof(so_err);
+        if (getsockopt(fd, SOL_SOCKET, SO_ERROR, &so_err, &slen) < 0 || so_err != 0) {
+            close(fd);
+            return so_err ? -so_err : -ECONNREFUSED;
+        }
     }
+    if (fd_flags >= 0) (void)fcntl(fd, F_SETFL, fd_flags);
     n->fd = fd;
 
     /* Step 1: Send MSG_HELLO */

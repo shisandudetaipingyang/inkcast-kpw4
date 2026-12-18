@@ -153,102 +153,147 @@ int ink_touch_read(ink_touch_t *t, ink_touch_ev_t *out) {
     memset(out, 0, sizeof(*out));
     if (!t || t->fd < 0) return 0;
 
-    struct input_event buf[32];
-    ssize_t n = read(t->fd, buf, sizeof(buf));
-    if (n <= 0) {
-        if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
-        return -1;
-    }
-    /* sizeof(struct input_event) is 16 on ARM32 or 24 on x86_64; iterate by byte offset (no div) */
-    size_t off = 0u;
     int prev0 = t->active[0];
     int got_down = 0, got_up = 0, got_two_finger = 0;
 
-    while (off + sizeof(struct input_event) <= (size_t)n) {
-        struct input_event e;
-        memcpy(&e, ((const uint8_t *)buf) + off, sizeof(e));
-        off += sizeof(struct input_event);
+    for (;;) {
+        if (t->ev_off + sizeof(struct input_event) > t->ev_len) {
+            t->ev_off = 0u;
+            t->ev_len = 0u;
+            ssize_t n = read(t->fd, t->ev_buf, sizeof(t->ev_buf));
+            if (n <= 0) {
+                if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK || errno == EINTR)) return 0;
+                return -1;
+            }
+            t->ev_len = (unsigned int)n;
+        }
 
-        if (e.type == EV_ABS) {
-            if (e.code == ABS_MT_SLOT) {
-                t->cur_slot = (e.value == 1) ? 1 : 0;
-            } else if (e.code == ABS_MT_TRACKING_ID) {
-                int s = (t->cur_slot == 1) ? 1 : 0;
-                if (e.value >= 0) {
-                    if (s == 0 && !t->active[0]) got_down = 1;
-                    t->active[s] = 1;
-                    if (t->active[0] && t->active[1]) got_two_finger = 1;
-                } else {
-                    if (s == 0 && t->active[0]) got_up = 1;
-                    t->active[s] = 0;
+        /* sizeof(struct input_event) is 16 on ARM32 or 24 on x86_64; iterate by byte offset (no div) */
+        while (t->ev_off + sizeof(struct input_event) <= t->ev_len) {
+            struct input_event e;
+            memcpy(&e, t->ev_buf + t->ev_off, sizeof(e));
+            t->ev_off += (unsigned int)sizeof(e);
+
+            if (e.type == EV_ABS) {
+                if (e.code == ABS_MT_SLOT) {
+                    t->cur_slot = (e.value == 1) ? 1 : 0;
+                } else if (e.code == ABS_MT_TRACKING_ID) {
+                    int s = (t->cur_slot == 1) ? 1 : 0;
+                    if (e.value >= 0) {
+                        if (s == 0 && !t->active[0]) got_down = 1;
+                        t->active[s] = 1;
+                        if (t->active[0] && t->active[1]) got_two_finger = 1;
+                    } else {
+                        if (s == 0 && t->active[0]) got_up = 1;
+                        t->active[s] = 0;
+                    }
+                } else if (e.code == ABS_MT_POSITION_X || e.code == ABS_X) {
+                    int s = (e.code == ABS_X) ? 0 : ((t->cur_slot == 1) ? 1 : 0);
+                    t->x[s] = scale_axis(e.value, t->min_x, t->scale_x_q16, INKCAST_GRID_W - 1u);
+                } else if (e.code == ABS_MT_POSITION_Y || e.code == ABS_Y) {
+                    int s = (e.code == ABS_Y) ? 0 : ((t->cur_slot == 1) ? 1 : 0);
+                    t->y[s] = scale_axis(e.value, t->min_y, t->scale_y_q16, INKCAST_GRID_H - 1u);
                 }
-            } else if (e.code == ABS_MT_POSITION_X || e.code == ABS_X) {
-                int s = (e.code == ABS_X) ? 0 : ((t->cur_slot == 1) ? 1 : 0);
-                t->x[s] = scale_axis(e.value, t->min_x, t->scale_x_q16, INKCAST_GRID_W - 1u);
-            } else if (e.code == ABS_MT_POSITION_Y || e.code == ABS_Y) {
-                int s = (e.code == ABS_Y) ? 0 : ((t->cur_slot == 1) ? 1 : 0);
-                t->y[s] = scale_axis(e.value, t->min_y, t->scale_y_q16, INKCAST_GRID_H - 1u);
-            }
-        } else if (e.type == EV_KEY && (e.code == BTN_TOUCH || e.code == BTN_LEFT)) {
-            if (e.value) {
-                if (!t->active[0]) got_down = 1;
-                t->active[0] = 1;
-            } else {
-                if (t->active[0]) got_up = 1;
-                t->active[0] = 0;
-            }
-        } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
-            uint64_t ms = (ink_now_ns() * 4294967ULL) >> 32; /* us */
-            uint32_t ts_ms = (uint32_t)((ms * 4294967ULL) >> 32);
+            } else if (e.type == EV_KEY && (e.code == BTN_TOUCH || e.code == BTN_LEFT)) {
+                if (e.value) {
+                    if (!t->active[0]) got_down = 1;
+                    t->active[0] = 1;
+                } else {
+                    if (t->active[0]) got_up = 1;
+                    t->active[0] = 0;
+                }
+            } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
+                uint64_t now_ns = ink_now_ns();
+                uint64_t ms = (now_ns * 4294967ULL) >> 32; /* us */
+                uint32_t ts_ms = (uint32_t)((ms * 4294967ULL) >> 32);
 
-            if (got_two_finger) {
-                out->valid = 1u;
-                out->hud_gesture = 1u;
-                out->x = t->x[0];
-                out->y = t->y[0];
-                out->ts_ms = ts_ms;
-                return 1;
-            }
-            if (got_down || (!prev0 && t->active[0])) {
-                t->sx = t->x[0];
-                t->sy = t->y[0];
-                t->down_ms = ts_ms;
-                out->valid = 1u;
-                out->slot = 0u;
-                out->action = INK_TOUCH_DOWN;
-                out->x = t->x[0];
-                out->y = t->y[0];
-                out->ts_ms = ts_ms;
-                return 1;
-            }
-            if (got_up || (prev0 && !t->active[0])) {
-                /* Top-edge swipe down (start y < 48, release y > 180) opens HUD */
-                if (t->sy < 48u && t->y[0] > 180u) {
+                if (got_two_finger) {
+                    if (!t->hud_consumed) {
+                        t->hud_consumed = 1;
+                        out->valid = 1u;
+                        out->hud_gesture = 1u;
+                        out->x = t->x[0];
+                        out->y = t->y[0];
+                        out->ts_ms = ts_ms;
+                        return 1;
+                    }
+                    prev0 = t->active[0];
+                    continue;
+                }
+                if (got_down || (!prev0 && t->active[0])) {
+                    t->sx = t->x[0];
+                    t->sy = t->y[0];
+                    t->down_ms = ts_ms;
+                    t->last_move_ns = now_ns;
+                    t->hud_consumed = 0;
                     out->valid = 1u;
-                    out->hud_gesture = 1u;
+                    out->slot = 0u;
+                    out->action = INK_TOUCH_DOWN;
                     out->x = t->x[0];
                     out->y = t->y[0];
                     out->ts_ms = ts_ms;
                     return 1;
                 }
-                out->valid = 1u;
-                out->slot = 0u;
-                out->action = INK_TOUCH_UP;
-                out->x = t->x[0];
-                out->y = t->y[0];
-                out->ts_ms = ts_ms;
-                return 1;
-            }
-            if (t->active[0]) {
-                out->valid = 1u;
-                out->slot = 0u;
-                out->action = INK_TOUCH_MOVE;
-                out->x = t->x[0];
-                out->y = t->y[0];
-                out->ts_ms = ts_ms;
-                return 1;
+                if (got_up || (prev0 && !t->active[0])) {
+                    /* If HUD already opened during this swipe (or two-finger tap), swallow trailing UP
+                     * so lifting the finger below the HUD bar NEVER immediately closes the HUD! */
+                    if (t->hud_consumed) {
+                        t->hud_consumed = 0;
+                        prev0 = t->active[0];
+                        continue;
+                    }
+                    /* Effortless top-edge pull-down (start y < 220, drag down >= 75px, mostly downward) */
+                    uint16_t dy = (t->y[0] > t->sy) ? (uint16_t)(t->y[0] - t->sy) : 0u;
+                    uint16_t dx = (t->x[0] > t->sx) ? (uint16_t)(t->x[0] - t->sx) : (uint16_t)(t->sx - t->x[0]);
+                    if (t->sy < 220u && dy >= 75u && dy >= dx) {
+                        out->valid = 1u;
+                        out->hud_gesture = 1u;
+                        out->x = t->x[0];
+                        out->y = t->y[0];
+                        out->ts_ms = ts_ms;
+                        return 1;
+                    }
+                    out->valid = 1u;
+                    out->slot = 0u;
+                    out->action = INK_TOUCH_UP;
+                    out->x = t->x[0];
+                    out->y = t->y[0];
+                    out->ts_ms = ts_ms;
+                    return 1;
+                }
+                if (t->active[0]) {
+                    if (t->hud_consumed) {
+                        prev0 = t->active[0];
+                        continue;
+                    }
+                    /* Instant live HUD trigger during top-edge downward drag (start y < 220, dy >= 75px) */
+                    uint16_t dy = (t->y[0] > t->sy) ? (uint16_t)(t->y[0] - t->sy) : 0u;
+                    uint16_t dx = (t->x[0] > t->sx) ? (uint16_t)(t->x[0] - t->sx) : (uint16_t)(t->sx - t->x[0]);
+                    if (t->sy < 220u && dy >= 75u && dy >= dx) {
+                        t->hud_consumed = 1;
+                        out->valid = 1u;
+                        out->hud_gesture = 1u;
+                        out->x = t->x[0];
+                        out->y = t->y[0];
+                        out->ts_ms = ts_ms;
+                        return 1;
+                    }
+                    /* 25ms MOVE throttling (~40Hz) reduces uplink Wi-Fi & HMAC wakeups without dropping DOWN/UP */
+                    if (now_ns - t->last_move_ns < 25000000ULL) {
+                        prev0 = t->active[0];
+                        continue;
+                    }
+                    t->last_move_ns = now_ns;
+                    out->valid = 1u;
+                    out->slot = 0u;
+                    out->action = INK_TOUCH_MOVE;
+                    out->x = t->x[0];
+                    out->y = t->y[0];
+                    out->ts_ms = ts_ms;
+                    return 1;
+                }
+                prev0 = t->active[0];
             }
         }
     }
-    return 0;
 }

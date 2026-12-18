@@ -42,6 +42,21 @@ static void emergency_cleanup(void) {
     }
 }
 
+static void queue_hud_refresh(ink_epdc_t *epdc, const uint8_t *shadow_y8,
+                              ink_tile_mask_t *pending_dirty, uint8_t *pending_wfm) {
+    if (!ink_epdc_is_busy(epdc)) {
+        if (ink_epdc_submit(epdc, shadow_y8, 0u, 0u, INKCAST_GRID_W, INK_HUD_HEIGHT,
+                            INK_MXCFB_WF_DU, 0u, 0) == 0) {
+            return;
+        }
+    }
+    /* EPDC busy: mark top 4 tile rows dirty so HUD is guaranteed to paint the instant EPDC finishes! */
+    for (uint16_t idx = 0u; idx < (uint16_t)(INKCAST_GRID_TILES_X * 4u); ++idx) {
+        ink_tile_mask_set(pending_dirty, idx);
+    }
+    *pending_wfm = INK_MXCFB_WF_DU;
+}
+
 static void send_ack(ink_net_t *net, uint32_t frame_id, uint8_t status,
                      uint8_t wfm, uint16_t pending_tiles,
                      uint32_t decode_us, uint32_t epdc_us) {
@@ -79,6 +94,7 @@ static void send_key_cmd(ink_net_t *net, uint8_t cmd, uint8_t arg) {
 
 int main(int argc, char **argv) {
     const char *host = "";
+    const char *alt_host = "";
     uint16_t port = 8766u;
     const char *token_hex = NULL;
     const char *snap_path = "/var/local/inkcast/last_frame.rle";
@@ -90,6 +106,7 @@ int main(int argc, char **argv) {
 
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
+        else if (strcmp(argv[i], "--alt-host") == 0 && i + 1 < argc) alt_host = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = (uint16_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--token-hex") == 0 && i + 1 < argc) token_hex = argv[++i];
         else if (strcmp(argv[i], "--snapshot") == 0 && i + 1 < argc) snap_path = argv[++i];
@@ -143,6 +160,12 @@ int main(int argc, char **argv) {
     if (!dry_run && ink_touch_open(&touch, touch_path, 1) == 0) {
         has_touch = 1;
         g_touch_ptr = &touch;
+        fprintf(stderr, "inkcast-touch: opened %s proto=%d x=[%d..%d] y=[%d..%d] grabbed=%d\n",
+                touch.dev_path, touch.proto, touch.min_x, touch.max_x, touch.min_y, touch.max_y, touch.grabbed);
+        fflush(stderr);
+    } else if (!dry_run) {
+        fprintf(stderr, "inkcast-touch: WARN no touchscreen opened\n");
+        fflush(stderr);
     }
 
     char resolved_host[64];
@@ -164,6 +187,8 @@ int main(int argc, char **argv) {
     uint32_t pending_frame_id = 0u;
     uint8_t  pending_wfm = INK_MXCFB_WF_DU4;
     uint32_t last_decode_us = 0u;
+    uint32_t dec_ema_us = 0u;
+    uint32_t epdc_ema_us = 0u;
     uint32_t frames_received = 0u;
     int      turns_sent = 0;
 
@@ -171,6 +196,11 @@ int main(int argc, char **argv) {
     memset(&net, 0, sizeof(net));
     net.fd = -1;
     int backoff_ms = 200;
+    int fail_streak = 0;
+    uint64_t last_rx_ns = 0ULL;
+    uint64_t ping_sent_ns = 0ULL;
+
+    int      epdc_err_streak = 0;
 
     while (!g_stop) {
         if (net.fd < 0) {
@@ -179,11 +209,69 @@ int main(int argc, char **argv) {
                     fprintf(stderr, "inkcast-kpw4: auth/connect failed in sim mode\n");
                     return 6;
                 }
-                usleep((useconds_t)backoff_ms * 1000u);
+                fail_streak++;
+                /* Dual-band / DHCP fallback: alternate between primary host, alt-host, and UDP LAN discovery */
+                if ((fail_streak % 3) == 1 && alt_host[0] != '\0') {
+                    if (strcmp(resolved_host, host) == 0) {
+                        snprintf(resolved_host, sizeof(resolved_host), "%s", alt_host);
+                    } else if (host[0] != '\0') {
+                        snprintf(resolved_host, sizeof(resolved_host), "%s", host);
+                    }
+                } else if ((fail_streak % 3) == 2) {
+                    char disc_host[64] = {0};
+                    uint16_t disc_port = port;
+                    if (ink_discover_lan(token, disc_host, &disc_port, 900) == 0 && disc_host[0] != '\0') {
+                        snprintf(resolved_host, sizeof(resolved_host), "%s", disc_host);
+                        port = disc_port;
+                    } else if (host[0] != '\0') {
+                        snprintf(resolved_host, sizeof(resolved_host), "%s", host);
+                    }
+                }
+                /* Keep touchscreen HUD responsive while reconnecting so user can always swipe down -> EXIT */
+                if (has_touch) {
+                    struct pollfd tpfd;
+                    tpfd.fd = touch.fd;
+                    tpfd.events = POLLIN;
+                    tpfd.revents = 0;
+                    if (poll(&tpfd, 1, backoff_ms) > 0 && (tpfd.revents & POLLIN)) {
+                        ink_touch_ev_t ev;
+                        while (ink_touch_read(&touch, &ev) > 0) {
+                            if (ev.hud_gesture) {
+                                if (hud.visible) ink_hud_close(&hud, shadow_y8);
+                                else ink_hud_open(&hud, shadow_y8);
+                                if (!ink_epdc_is_busy(&epdc)) {
+                                    (void)ink_epdc_submit(&epdc, shadow_y8, 0u, 0u, INKCAST_GRID_W, INK_HUD_HEIGHT,
+                                                          INK_MXCFB_WF_DU, 0u, 0);
+                                }
+                            } else if (hud.visible && ev.action == INK_TOUCH_UP) {
+                                ink_hud_action_t act = ink_hud_hit(&hud, ev.x, ev.y);
+                                if (act == INK_HUD_ACT_EXIT) { g_stop = 1; break; }
+                                if (act == INK_HUD_ACT_BL_DN) ink_hud_adjust_frontlight(&hud, -2, dry_run);
+                                else if (act == INK_HUD_ACT_BL_UP) ink_hud_adjust_frontlight(&hud, 2, dry_run);
+                                else if (act == INK_HUD_ACT_CLOSE) {
+                                    ink_hud_close(&hud, shadow_y8);
+                                    if (!ink_epdc_is_busy(&epdc)) {
+                                        (void)ink_epdc_submit(&epdc, shadow_y8, 0u, 0u, INKCAST_GRID_W, INK_HUD_HEIGHT,
+                                                              INK_MXCFB_WF_DU, 0u, 0);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                } else {
+                    usleep((useconds_t)backoff_ms * 1000u);
+                }
                 backoff_ms = (backoff_ms < 1000) ? (backoff_ms * 2) : 1000;
                 continue;
             }
             backoff_ms = 200;
+            fail_streak = 0;
+            last_rx_ns = ink_now_ns();
+            ping_sent_ns = 0ULL;
+            if (!dry_run) {
+                fprintf(stderr, "inkcast-net: connected & authenticated to %s:%u\n", resolved_host, (unsigned)port);
+                fflush(stderr);
+            }
             send_keyframe_req(&net, (frames_received == 0u) ? INK_KEYFRAME_INIT : INK_KEYFRAME_RECONNECT);
         }
 
@@ -191,6 +279,10 @@ int main(int argc, char **argv) {
         ink_epdc_done_t done;
         if (ink_epdc_poll_done(&epdc, &done)) {
             if (done.frame_id > 0u) {
+                if (done.status == INK_ACK_OK && done.epdc_us > 0u) {
+                    if (epdc_ema_us == 0u) epdc_ema_us = done.epdc_us;
+                    else epdc_ema_us = (uint32_t)((int32_t)epdc_ema_us + (((int32_t)done.epdc_us - (int32_t)epdc_ema_us) >> 2));
+                }
                 send_ack(&net, done.frame_id, done.status, done.wfm_used,
                          pending_dirty.count, last_decode_us, done.epdc_us);
             }
@@ -215,9 +307,21 @@ int main(int argc, char **argv) {
             uint16_t bx, by, bw, bh;
             if (ink_tile_mask_bbox(&pending_dirty, &bx, &by, &bw, &bh)) {
                 int full_flash = (pending_wfm == INK_MXCFB_WF_GC16);
-                if (ink_epdc_submit(&epdc, shadow_y8, bx, by, bw, bh,
-                                    pending_wfm, pending_frame_id, full_flash) == 0) {
+                int sub_rc = ink_epdc_submit_tiles(&epdc, shadow_y8, &pending_dirty, bx, by, bw, bh,
+                                                   pending_wfm, pending_frame_id, full_flash);
+                if (sub_rc == 0) {
+                    epdc_err_streak = 0;
                     ink_tile_mask_clear(&pending_dirty);
+                } else {
+                    ink_tile_mask_clear(&pending_dirty);
+                    send_ack(&net, pending_frame_id, INK_ACK_EPDC_ERR, pending_wfm, 0u, last_decode_us, 0u);
+                    epdc_err_streak++;
+                    if (epdc_err_streak >= 5 && !dry_run) {
+                        fprintf(stderr, "inkcast-kpw4: fatal EPDC submit errors (%d), exiting to restore Kindle UI\n", sub_rc);
+                        fflush(stderr);
+                        g_stop = 1;
+                        break;
+                    }
                 }
             } else {
                 ink_tile_mask_clear(&pending_dirty);
@@ -234,7 +338,7 @@ int main(int argc, char **argv) {
             send_touch(&net, 0u, INK_TOUCH_UP, 900u, 720u, (uint32_t)(turns_sent * 100 + 20));
         }
 
-        /* 4. Poll network, EPDC done pipe, and touchscreen together (0% idle CPU) */
+        /* 4. Poll network, EPDC done pipe, and touchscreen together (deep sleep when idle) */
         struct pollfd pfds[3];
         int nfds = 0;
         pfds[nfds].fd = net.fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
@@ -243,8 +347,29 @@ int main(int argc, char **argv) {
             pfds[nfds].fd = touch.fd; pfds[nfds].events = POLLIN; pfds[nfds].revents = 0; nfds++;
         }
 
-        int pr = poll(pfds, (nfds_t)nfds, 100);
+        int poll_ms = (ink_epdc_is_busy(&epdc) || sim_turns > 0) ? 100 : 2000;
+        int pr = poll(pfds, (nfds_t)nfds, poll_ms);
         if (pr < 0 && errno != EINTR) break;
+
+        /* Idle Wi-Fi keepalive (15s PING, 5s PONG timeout -> reconnect half-open socket) */
+        if (sim_turns == 0 && net.fd >= 0) {
+            uint64_t now_ns = ink_now_ns();
+            if (ping_sent_ns != 0ULL) {
+                if (now_ns - ping_sent_ns > 5000000000ULL) {
+                    ink_net_close(&net);
+                    continue;
+                }
+            } else if (now_ns - last_rx_ns > 15000000000ULL) {
+                uint8_t ping_pay[8];
+                ink_wr_u32(ping_pay + 0u, (uint32_t)(now_ns & 0xFFFFFFFFULL));
+                ink_wr_u32(ping_pay + 4u, (uint32_t)(now_ns >> 32));
+                if (ink_net_send_msg(&net, INK_MSG_PING, 0u, ping_pay, sizeof(ping_pay)) < 0) {
+                    ink_net_close(&net);
+                    continue;
+                }
+                ping_sent_ns = now_ns;
+            }
+        }
 
         /* Handle touchscreen events */
         if (has_touch && (pfds[2].revents & POLLIN)) {
@@ -252,39 +377,48 @@ int main(int argc, char **argv) {
             while (ink_touch_read(&touch, &ev) > 0) {
                 if (ev.hud_gesture) {
                     if (hud.visible) ink_hud_close(&hud, shadow_y8);
-                    else ink_hud_open(&hud, shadow_y8);
-                    if (!ink_epdc_is_busy(&epdc)) {
-                        (void)ink_epdc_submit(&epdc, shadow_y8, 0u, 0u, INKCAST_GRID_W, INK_HUD_HEIGHT,
-                                              INK_MXCFB_WF_DU, 0u, 0);
+                    else {
+                        /* Cancel any in-progress touch on Android before opening HUD */
+                        send_touch(&net, 0u, INK_TOUCH_CANCEL, ev.x, ev.y, ev.ts_ms);
+                        ink_hud_open(&hud, shadow_y8);
                     }
+                    queue_hud_refresh(&epdc, shadow_y8, &pending_dirty, &pending_wfm);
                 } else if (hud.visible) {
                     if (ev.action == INK_TOUCH_UP) {
                         ink_hud_action_t act = ink_hud_hit(&hud, ev.x, ev.y);
                         if (act == INK_HUD_ACT_EXIT) { g_stop = 1; break; }
                         if (act == INK_HUD_ACT_GC16) {
                             ink_hud_close(&hud, shadow_y8);
+                            queue_hud_refresh(&epdc, shadow_y8, &pending_dirty, &pending_wfm);
                             send_key_cmd(&net, INK_KEY_FORCE_GC16, 0u);
                         } else if (act == INK_HUD_ACT_BL_DN) {
                             ink_hud_adjust_frontlight(&hud, -2, dry_run);
                         } else if (act == INK_HUD_ACT_BL_UP) {
                             ink_hud_adjust_frontlight(&hud, 2, dry_run);
                         } else if (act == INK_HUD_ACT_MODE) {
-                            hud.mode = (hud.mode == 2u) ? 0u : (uint8_t)(hud.mode + 1u);
-                            send_key_cmd(&net, INK_KEY_SET_MODE, hud.mode);
-                            ink_hud_open(&hud, shadow_y8);
-                            if (!ink_epdc_is_busy(&epdc)) {
-                                (void)ink_epdc_submit(&epdc, shadow_y8, 0u, 0u, INKCAST_GRID_W, INK_HUD_HEIGHT,
-                                                      INK_MXCFB_WF_DU, 0u, 0);
+                            hud.mode = (hud.mode >= 3u) ? 0u : (uint8_t)(hud.mode + 1u);
+                            if (hud.mode == 0u) {
+                                send_key_cmd(&net, INK_KEY_SET_MODE, 0u);
+                                send_key_cmd(&net, INK_KEY_ULTRA_Y1, 0u);
+                            } else if (hud.mode == 1u) {
+                                send_key_cmd(&net, INK_KEY_SET_MODE, 0u);
+                                send_key_cmd(&net, INK_KEY_ULTRA_Y1, 1u);
+                            } else if (hud.mode == 2u) {
+                                send_key_cmd(&net, INK_KEY_ULTRA_Y1, 0u);
+                                send_key_cmd(&net, INK_KEY_SET_MODE, 1u);
+                            } else {
+                                send_key_cmd(&net, INK_KEY_ULTRA_Y1, 0u);
+                                send_key_cmd(&net, INK_KEY_SET_MODE, 2u);
                             }
+                            ink_hud_open(&hud, shadow_y8);
+                            queue_hud_refresh(&epdc, shadow_y8, &pending_dirty, &pending_wfm);
                         } else if (act == INK_HUD_ACT_BACK) {
                             ink_hud_close(&hud, shadow_y8);
+                            queue_hud_refresh(&epdc, shadow_y8, &pending_dirty, &pending_wfm);
                             send_key_cmd(&net, INK_KEY_BACK, 0u);
                         } else if (act == INK_HUD_ACT_CLOSE) {
                             ink_hud_close(&hud, shadow_y8);
-                            if (!ink_epdc_is_busy(&epdc)) {
-                                (void)ink_epdc_submit(&epdc, shadow_y8, 0u, 0u, INKCAST_GRID_W, INK_HUD_HEIGHT,
-                                                      INK_MXCFB_WF_DU, 0u, 0);
-                            }
+                            queue_hud_refresh(&epdc, shadow_y8, &pending_dirty, &pending_wfm);
                         }
                     }
                 } else {
@@ -302,6 +436,10 @@ int main(int argc, char **argv) {
                 ink_net_close(&net);
                 continue;
             }
+            if (rr == 1) {
+                last_rx_ns = ink_now_ns();
+                ping_sent_ns = 0ULL;
+            }
             if (rr == 1 && mt == INK_MSG_FRAME_DELTA) {
                 uint64_t t_dec0 = ink_now_ns();
                 ink_tile_mask_t delta_dirty;
@@ -312,21 +450,47 @@ int main(int argc, char **argv) {
                                            &delta_dirty, &fid, &wfm) == 0) {
                     uint64_t t_dec1 = ink_now_ns();
                     last_decode_us = (uint32_t)(((t_dec1 - t_dec0) * 4294967ULL) >> 32);
+                    if (dec_ema_us == 0u) dec_ema_us = last_decode_us;
+                    else dec_ema_us = (uint32_t)((int32_t)dec_ema_us + (((int32_t)last_decode_us - (int32_t)dec_ema_us) >> 2));
+                    if (hud.visible) {
+                        ink_hud_on_remote_frame(&hud, shadow_y8);
+                    }
                     ink_tile_mask_merge(&pending_dirty, &delta_dirty);
                     pending_frame_id = fid;
                     pending_wfm = wfm;
                     frames_received++;
+                    if (!dry_run && (frames_received & 63u) == 0u) {
+                        fprintf(stderr, "inkcast-stats: frames=%u dec_ema_us=%u epdc_ema_us=%u last_wfm=%u\n",
+                                frames_received, dec_ema_us, epdc_ema_us, (unsigned)wfm);
+                        fflush(stderr);
+                    }
                 } else {
                     send_ack(&net, 0u, INK_ACK_DECODE_ERR, 0u, 0u, 0u, 0u);
                     send_keyframe_req(&net, INK_KEYFRAME_DECODE_ERR);
                 }
+            } else if (rr == 1 && mt == INK_MSG_PING && plen == 8u) {
+                (void)ink_net_send_msg(&net, INK_MSG_PONG, 0u, pay, 8u);
             }
         }
     }
 
     /* Persist atomic RLE-Y8 snapshot on clean exit (0 handles on /mnt/us) */
     if (snap_path && snap_path[0] && frames_received > 0u) {
+        if (hud.visible) ink_hud_close(&hud, shadow_y8);
         (void)ink_snapshot_save_atomic(snap_path, shadow_y8, frame_sz);
+    }
+
+    /* On real Kindle hardware exit, perform a clean full-white GC16 wipe so Fanqie vanishes before Home repaints */
+    if (!dry_run && sim_turns == 0) {
+        for (int wait_i = 0; wait_i < 25 && ink_epdc_is_busy(&epdc); ++wait_i) {
+            ink_epdc_done_t d;
+            (void)ink_epdc_poll_done(&epdc, &d);
+            usleep(20000);
+        }
+        memset(shadow_y8, 0xFF, frame_sz);
+        uint32_t wipe_us = 0u;
+        (void)ink_epdc_probe_single_refresh(&epdc, shadow_y8, 0u, 0u, INKCAST_GRID_W, INKCAST_GRID_H,
+                                            INK_MXCFB_WF_GC16, 1, &wipe_us);
     }
 
     ink_net_close(&net);
@@ -335,7 +499,7 @@ int main(int argc, char **argv) {
     free(scratch);
     free(wire_buf);
 
-    printf("INKCAST_CLIENT_OK frames=%u turns=%d last_decode_us=%u\n",
-           frames_received, turns_sent, last_decode_us);
+    printf("INKCAST_CLIENT_OK frames=%u turns=%d last_decode_us=%u dec_ema_us=%u epdc_ema_us=%u\n",
+           frames_received, turns_sent, last_decode_us, dec_ema_us, epdc_ema_us);
     return 0;
 }

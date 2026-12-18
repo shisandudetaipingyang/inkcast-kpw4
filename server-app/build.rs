@@ -1,0 +1,88 @@
+use std::env;
+use std::fs;
+use std::path::PathBuf;
+use std::process::Command;
+
+fn main() {
+    let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
+    let root = manifest_dir.parent().unwrap().to_path_buf();
+    let out_dir = PathBuf::from(env::var("OUT_DIR").unwrap());
+
+    let agent_src = root.join("android-agent/InkcastAgent.java");
+    let agent_build_sh = root.join("android-agent/build.sh");
+    let agent_jar = root.join("android-agent/build/inkcast-agent.jar");
+    let debloat_sh = root.join("deploy/debloat-redroid.sh");
+
+    let kpw4_arm = root.join("client-kpw4/build/arm/inkcast-kpw4-arm");
+    let kpw4_probe = root.join("client-kpw4/build/arm/kpw4-probe-arm");
+    let kpw4_start_sh = root.join("client-kpw4/kual/bin/start-inkcast.sh");
+    let kpw4_config_xml = root.join("client-kpw4/kual/config.xml");
+    let kpw4_menu_json = root.join("client-kpw4/kual/menu.json");
+
+    for p in [
+        &agent_src,
+        &agent_build_sh,
+        &debloat_sh,
+        &kpw4_start_sh,
+        &kpw4_config_xml,
+        &kpw4_menu_json,
+        &kpw4_arm,
+        &kpw4_probe,
+    ] {
+        println!("cargo:rerun-if-changed={}", p.display());
+    }
+
+    let need_agent_build = match (fs::metadata(&agent_src), fs::metadata(&agent_jar)) {
+        (Ok(sm), Ok(jm)) => sm.modified().ok() > jm.modified().ok(),
+        _ => true,
+    };
+    if need_agent_build {
+        let status = Command::new("bash")
+            .arg(&agent_build_sh)
+            .status()
+            .expect("failed to execute android-agent/build.sh");
+        assert!(status.success(), "android-agent/build.sh failed");
+    }
+
+    if !kpw4_arm.is_file() || !kpw4_probe.is_file() {
+        let status = Command::new("make")
+            .args(["-C", root.join("client-kpw4").to_str().unwrap(), "all"])
+            .status()
+            .expect("failed to build client-kpw4");
+        assert!(status.success(), "client-kpw4 build failed");
+    }
+
+    fs::copy(&agent_jar, out_dir.join("inkcast-agent.jar"))
+        .expect("failed to copy inkcast-agent.jar into OUT_DIR");
+    fs::copy(&debloat_sh, out_dir.join("debloat-redroid.sh"))
+        .expect("failed to copy debloat-redroid.sh into OUT_DIR");
+    fs::copy(&kpw4_arm, out_dir.join("inkcast-kpw4-arm"))
+        .expect("failed to copy inkcast-kpw4-arm into OUT_DIR");
+    fs::copy(&kpw4_probe, out_dir.join("kpw4-probe-arm"))
+        .expect("failed to copy kpw4-probe-arm into OUT_DIR");
+    fs::copy(&kpw4_start_sh, out_dir.join("start-inkcast.sh"))
+        .expect("failed to copy start-inkcast.sh into OUT_DIR");
+    fs::copy(&kpw4_config_xml, out_dir.join("config.xml"))
+        .expect("failed to copy config.xml into OUT_DIR");
+    fs::copy(&kpw4_menu_json, out_dir.join("menu.json"))
+        .expect("failed to copy menu.json into OUT_DIR");
+
+    let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| "linux".to_string());
+    if target_os == "windows" {
+        // Native zero-crate Win32 GUI subsystem (Microsoft YaHei UI, no black console popup)
+        println!("cargo:rustc-link-lib=user32");
+        println!("cargo:rustc-link-lib=gdi32");
+        println!("cargo:rustc-link-lib=kernel32");
+        println!("cargo:rustc-link-lib=ws2_32");
+        println!("cargo:rustc-link-lib=bcrypt");
+        println!("cargo:rustc-link-arg=-Wl,--subsystem,windows");
+    } else {
+        // Link directly to system GTK4 runtime shared objects (zero crates.io or -dev headers required)
+        println!("cargo:rustc-link-arg=-Wl,--as-needed");
+        println!("cargo:rustc-link-arg=-L/usr/lib/x86_64-linux-gnu");
+        println!("cargo:rustc-link-arg=-l:libgtk-4.so.1");
+        println!("cargo:rustc-link-arg=-l:libgio-2.0.so.0");
+        println!("cargo:rustc-link-arg=-l:libgobject-2.0.so.0");
+        println!("cargo:rustc-link-arg=-l:libglib-2.0.so.0");
+    }
+}

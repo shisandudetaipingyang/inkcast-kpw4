@@ -1,0 +1,543 @@
+mod engine;
+#[cfg(not(target_os = "windows"))]
+mod gtk4_ffi;
+mod kindle_usb;
+#[cfg(target_os = "windows")]
+mod win32_ui;
+
+use engine::{EngineConfig, ServerEngine};
+#[cfg(not(target_os = "windows"))]
+use inkcast_server::panel::PanelSnapshot;
+#[cfg(not(target_os = "windows"))]
+use inkcast_server::pipeline::TonePreset;
+use std::net::Ipv4Addr;
+use std::path::PathBuf;
+#[cfg(not(target_os = "windows"))]
+use std::sync::atomic::Ordering;
+#[cfg(not(target_os = "windows"))]
+use std::sync::Arc;
+use std::time::Duration;
+
+fn parse_cli() -> (EngineConfig, bool) {
+    let mut cfg = EngineConfig::default();
+    let mut headless = false;
+    let args: Vec<String> = std::env::args().collect();
+    let mut i = 1usize;
+    while i < args.len() {
+        match args[i].as_str() {
+            "--headless" => headless = true,
+            "--adb-serial" if i + 1 < args.len() => {
+                i += 1;
+                cfg.adb_serial = args[i].clone();
+            }
+            "--tcp-bind" if i + 1 < args.len() => {
+                i += 1;
+                cfg.tcp_bind = args[i].clone();
+            }
+            "--control-bind" if i + 1 < args.len() => {
+                i += 1;
+                cfg.control_bind = args[i].clone();
+            }
+            "--agent-listen" if i + 1 < args.len() => {
+                i += 1;
+                cfg.agent_listen = args[i].clone();
+            }
+            "--token-file" if i + 1 < args.len() => {
+                i += 1;
+                cfg.token_file = PathBuf::from(&args[i]);
+            }
+            "--advertise-ip" if i + 1 < args.len() => {
+                i += 1;
+                if let Ok(ip) = args[i].parse::<Ipv4Addr>() {
+                    cfg.advertise_ip = ip;
+                }
+            }
+            "--no-discovery" => cfg.enable_discovery = false,
+            _ => {}
+        }
+        i += 1;
+    }
+    (cfg, headless)
+}
+
+fn main() {
+    let (cfg, headless) = parse_cli();
+    let engine = ServerEngine::new(cfg);
+
+    if headless {
+        if let Err(e) = engine.start_blocking() {
+            eprintln!("ERR: {}", e);
+            std::process::exit(1);
+        }
+        engine.poll_kindle_usb(false);
+        println!("INKCAST_SERVER_APP_HEADLESS_OK");
+        loop {
+            std::thread::sleep(Duration::from_millis(1200));
+            engine.poll_kindle_usb(false);
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    win32_ui::run(engine);
+
+    #[cfg(not(target_os = "windows"))]
+    linux_ui::run(engine);
+}
+
+#[cfg(not(target_os = "windows"))]
+mod linux_ui {
+    use super::*;
+    use crate::gtk4_ffi::*;
+    use std::ffi::{c_int, c_void};
+    use std::sync::atomic::AtomicBool;
+    use std::sync::Mutex;
+
+    const SIMPLE_DARK_CSS: &str = r#"
+window, .background {
+    background-color: #09090b;
+    color: #f4f4f5;
+    font-family: "PingFang SC", "Noto Sans CJK SC", "Microsoft YaHei", "Inter", sans-serif;
+}
+headerbar {
+    background-color: #09090b;
+    color: #f4f4f5;
+    border-bottom: 1px solid #27272a;
+    box-shadow: none;
+    min-height: 44px;
+    padding: 4px 12px;
+}
+.brand-title { font-size: 15px; font-weight: 700; color: #ffffff; }
+.status-card {
+    background-color: #111114;
+    border: 1px solid #27272a;
+    border-radius: 12px;
+    padding: 16px 18px;
+}
+.status-main { font-size: 18px; font-weight: 700; color: #ffffff; }
+.status-ok { color: #4ade80; }
+.status-warn { color: #fbbf24; }
+.status-sub { font-size: 13px; color: #a1a1aa; }
+.status-ip { font-size: 12.5px; color: #71717a; font-family: "JetBrains Mono", monospace; }
+
+button.s-btn {
+    background-image: none;
+    background-color: #18181b;
+    color: #f4f4f5;
+    border: 1px solid #2e2e34;
+    border-radius: 10px;
+    padding: 11px 14px;
+    font-size: 14px;
+    font-weight: 600;
+    box-shadow: none;
+    min-height: 44px;
+}
+button.s-btn:hover { background-color: #27272a; border-color: #52525b; }
+button.s-btn:disabled { opacity: 0.4; }
+
+button.s-primary {
+    background-image: none;
+    background-color: #ffffff;
+    color: #09090b;
+    border: 1px solid #ffffff;
+    border-radius: 10px;
+    padding: 11px 14px;
+    font-size: 14px;
+    font-weight: 700;
+    box-shadow: none;
+    min-height: 44px;
+}
+button.s-primary:hover { background-color: #e4e4e7; border-color: #e4e4e7; }
+
+button.s-stop {
+    background-image: none;
+    background-color: rgba(239, 68, 68, 0.16);
+    color: #fca5a5;
+    border: 1px solid rgba(239, 68, 68, 0.45);
+    border-radius: 10px;
+    padding: 11px 14px;
+    font-size: 14px;
+    font-weight: 700;
+    box-shadow: none;
+    min-height: 44px;
+}
+button.s-stop:hover { background-color: rgba(239, 68, 68, 0.26); }
+
+button.s-ready {
+    background-image: none;
+    background-color: rgba(34, 197, 94, 0.16);
+    color: #86efac;
+    border: 1px solid rgba(34, 197, 94, 0.45);
+    border-radius: 10px;
+    padding: 11px 14px;
+    font-size: 14px;
+    font-weight: 600;
+    box-shadow: none;
+    min-height: 44px;
+}
+button.s-ready:hover { background-color: rgba(34, 197, 94, 0.26); }
+
+entry.s-entry {
+    background-color: #111114;
+    color: #f4f4f5;
+    border: 1px solid #2e2e34;
+    border-radius: 10px;
+    padding: 9px 12px;
+    font-size: 13.5px;
+    min-height: 40px;
+}
+.hint-bar {
+    font-size: 12px;
+    color: #a1a1aa;
+    padding: 2px 4px;
+}
+"#;
+
+    struct UiHandles {
+        engine: Arc<ServerEngine>,
+        latest_snap: Arc<Mutex<PanelSnapshot>>,
+        _stop_bg: Arc<AtomicBool>,
+        lbl_status: Ptr,
+        lbl_kindle: Ptr,
+        lbl_addr: Ptr,
+        lbl_hint: Ptr,
+        btn_toggle: Ptr,
+        btn_gc16: Ptr,
+        btn_mode: Ptr,
+        btn_night: Ptr,
+        btn_fanqie: Ptr,
+        btn_eject: Ptr,
+        was_running: bool,
+        was_usb_mounted: bool,
+    }
+
+    extern "C" fn on_ui_tick(data: *mut c_void) -> c_int {
+      unsafe {
+        let ui = &mut *(data as *mut UiHandles);
+        let snap = ui
+            .latest_snap
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        let running = ui.engine.is_running();
+        let starting = ui.engine.is_starting();
+        let usb = ui.engine.kindle_usb_snapshot();
+
+        // 1. Service state label + start/stop button
+        if running {
+            set_label(ui.lbl_status, "● 正在运行");
+            remove_css(ui.lbl_status, "status-warn");
+            add_css(ui.lbl_status, "status-ok");
+            if !ui.was_running {
+                ui.was_running = true;
+                let s = cstr("停止服务");
+                gtk_button_set_label(ui.btn_toggle, s.as_ptr());
+                remove_css(ui.btn_toggle, "s-primary");
+                add_css(ui.btn_toggle, "s-stop");
+            }
+        } else if starting {
+            set_label(ui.lbl_status, "● 正在启动...");
+            remove_css(ui.lbl_status, "status-ok");
+            add_css(ui.lbl_status, "status-warn");
+            let s = cstr("启动中...");
+            gtk_button_set_label(ui.btn_toggle, s.as_ptr());
+        } else {
+            set_label(ui.lbl_status, "○ 未启动");
+            remove_css(ui.lbl_status, "status-ok");
+            remove_css(ui.lbl_status, "status-warn");
+            if ui.was_running {
+                ui.was_running = false;
+                let s = cstr("启动服务");
+                gtk_button_set_label(ui.btn_toggle, s.as_ptr());
+                remove_css(ui.btn_toggle, "s-stop");
+                add_css(ui.btn_toggle, "s-primary");
+            }
+        }
+        gtk_widget_set_sensitive(ui.btn_toggle, if starting { 0 } else { 1 });
+        gtk_widget_set_sensitive(ui.btn_gc16, if running { 1 } else { 0 });
+        gtk_widget_set_sensitive(ui.btn_fanqie, if running { 1 } else { 0 });
+
+        // 2. Plain-language Kindle connection status
+        let kindle_txt = if snap.active_clients > 0 {
+            format!("Kindle 已连接（{} 台设备正在看书）", snap.active_clients)
+        } else if usb.mounted_path.is_some() {
+            if usb.net_ok {
+                "已插上 Kindle，网络与配置已自动同步，点「安全弹出」后拔线即可看书".to_string()
+            } else {
+                "已插上 Kindle，配置已写入，正在等待服务启动完成...".to_string()
+            }
+        } else if running {
+            "服务已就绪 · 在 Kindle 书架点「InkCast 番茄小说」即可连接".to_string()
+        } else {
+            "请先点击「启动服务」，插上 Kindle 数据线会自动配好网络".to_string()
+        };
+        set_label(ui.lbl_kindle, &kindle_txt);
+
+        let ip = crate::kindle_usb::detect_primary_lan_ipv4()
+            .unwrap_or(ui.engine.cfg.advertise_ip);
+        set_label(ui.lbl_addr, &format!("本机局域网地址：{}", ip));
+
+        // 3. Mode & Night button labels
+        let lite = ui.engine.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
+        let mode_lbl = cstr(if lite {
+            "阅读模式：极速省流"
+        } else {
+            "阅读模式：清晰文字"
+        });
+        gtk_button_set_label(ui.btn_mode, mode_lbl.as_ptr());
+
+        let night = TonePreset::from_u8(ui.engine.live_cfg.tone_preset.load(Ordering::Relaxed))
+            == TonePreset::DarkInvert;
+        let night_lbl = cstr(if night {
+            "夜间模式：已开启"
+        } else {
+            "夜间模式：关闭"
+        });
+        gtk_button_set_label(ui.btn_night, night_lbl.as_ptr());
+
+        // 4. Eject button highlight when Kindle USB is plugged in
+        let usb_mounted = usb.mounted_path.is_some();
+        gtk_widget_set_sensitive(ui.btn_eject, if usb_mounted { 1 } else { 0 });
+        if usb_mounted != ui.was_usb_mounted {
+            ui.was_usb_mounted = usb_mounted;
+            if usb_mounted {
+                let s = cstr("安全弹出 Kindle");
+                gtk_button_set_label(ui.btn_eject, s.as_ptr());
+                remove_css(ui.btn_eject, "s-btn");
+                add_css(ui.btn_eject, "s-ready");
+            } else {
+                let s = cstr("未插入 Kindle USB");
+                gtk_button_set_label(ui.btn_eject, s.as_ptr());
+                remove_css(ui.btn_eject, "s-ready");
+                add_css(ui.btn_eject, "s-btn");
+            }
+        }
+
+        // 5. Single plain-language latest hint line
+        if let Some(last) = ui.engine.logs_snapshot().last() {
+            set_label(ui.lbl_hint, last);
+        }
+        1
+      }
+    }
+
+    unsafe extern "C" fn on_activate(app: Ptr, data: *mut c_void) {
+        let engine = Arc::clone(&*(data as *const Arc<ServerEngine>));
+        let prov = gtk_css_provider_new();
+        let css_c = cstr(SIMPLE_DARK_CSS);
+        gtk_css_provider_load_from_string(prov, css_c.as_ptr());
+        gtk_style_context_add_provider_for_display(gdk_display_get_default(), prov, CSS_PRIO_APP);
+
+        let win = gtk_application_window_new(app);
+        let wtitle = cstr("InkCast 番茄阅读助手");
+        gtk_window_set_title(win, wtitle.as_ptr());
+        gtk_window_set_default_size(win, 500, 400);
+
+        let hb = gtk_header_bar_new();
+        let title = make_label("▲ InkCast 番茄阅读助手", "brand-title", 0.5);
+        gtk_header_bar_set_title_widget(hb, title);
+        gtk_window_set_titlebar(win, hb);
+
+        let root = gtk_box_new(ORIENT_V, 14);
+        gtk_widget_set_margin_top(root, 18);
+        gtk_widget_set_margin_bottom(root, 16);
+        gtk_widget_set_margin_start(root, 18);
+        gtk_widget_set_margin_end(root, 18);
+
+        // Status card
+        let card = gtk_box_new(ORIENT_V, 6);
+        add_css(card, "status-card");
+        let lbl_status = make_label("● 正在启动...", "status-main", 0.0);
+        add_css(lbl_status, "status-warn");
+        let lbl_kindle = make_label("正在准备番茄小说环境，插上 Kindle 会自动同步网络配置...", "status-sub", 0.0);
+        gtk_label_set_ellipsize(lbl_kindle, ELLIPSIZE_END);
+        let lbl_addr = make_label("本机局域网地址：检测中...", "status-ip", 0.0);
+        gtk_box_append(card, lbl_status);
+        gtk_box_append(card, lbl_kindle);
+        gtk_box_append(card, lbl_addr);
+        gtk_box_append(root, card);
+
+        // 2x3 big plain-language buttons
+        let row1 = gtk_box_new(ORIENT_H, 10);
+        gtk_box_set_homogeneous(row1, 1);
+        let btn_toggle = make_button("启动服务", "s-primary");
+        let btn_gc16 = make_button("全屏清残影", "s-btn");
+        gtk_box_append(row1, btn_toggle);
+        gtk_box_append(row1, btn_gc16);
+        gtk_box_append(root, row1);
+
+        let row2 = gtk_box_new(ORIENT_H, 10);
+        gtk_box_set_homogeneous(row2, 1);
+        let btn_mode = make_button("阅读模式：清晰文字", "s-btn");
+        let btn_night = make_button("夜间模式：关闭", "s-btn");
+        gtk_box_append(row2, btn_mode);
+        gtk_box_append(row2, btn_night);
+        gtk_box_append(root, row2);
+
+        let row3 = gtk_box_new(ORIENT_H, 10);
+        gtk_box_set_homogeneous(row3, 1);
+        let btn_fanqie = make_button("回到番茄小说", "s-btn");
+        let btn_eject = make_button("未插入 Kindle USB", "s-btn");
+        gtk_widget_set_sensitive(btn_eject, 0);
+        gtk_box_append(row3, btn_fanqie);
+        gtk_box_append(row3, btn_eject);
+        gtk_box_append(root, row3);
+
+        // Chinese search input bar
+        let input_row = gtk_box_new(ORIENT_H, 8);
+        let text_entry = gtk_entry_new();
+        let ph = cstr("在电脑输入书名或中文，直接发到 Kindle 搜索框...");
+        gtk_entry_set_placeholder_text(text_entry, ph.as_ptr());
+        add_css(text_entry, "s-entry");
+        gtk_widget_set_hexpand(text_entry, 1);
+        let btn_send = make_button("发送", "s-primary");
+        gtk_box_append(input_row, text_entry);
+        gtk_box_append(input_row, btn_send);
+        gtk_box_append(root, input_row);
+
+        // Single plain-language hint line
+        let lbl_hint = make_label("就绪", "hint-bar", 0.0);
+        gtk_label_set_ellipsize(lbl_hint, ELLIPSIZE_END);
+        gtk_box_append(root, lbl_hint);
+
+        gtk_window_set_child(win, root);
+
+        {
+            let eng = Arc::clone(&engine);
+            connect_clicked(btn_toggle, Box::new(move || {
+                if eng.is_running() {
+                    eng.stop();
+                } else {
+                    eng.start_async();
+                }
+            }));
+        }
+        {
+            let eng = Arc::clone(&engine);
+            connect_clicked(btn_gc16, Box::new(move || {
+                eng.live_cfg.trigger_gc16();
+                eng.log("✓ 已发送全屏清残影");
+            }));
+        }
+        {
+            let eng = Arc::clone(&engine);
+            connect_clicked(btn_mode, Box::new(move || {
+                let next = !eng.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
+                eng.live_cfg.set_ultra_lite_y1(next);
+                eng.log(if next {
+                    "✓ 已切换：极速省流模式（黑白快翻）"
+                } else {
+                    "✓ 已切换：清晰阅读模式（4 灰清晰文字）"
+                });
+            }));
+        }
+        {
+            let eng = Arc::clone(&engine);
+            connect_clicked(btn_night, Box::new(move || {
+                let cur = TonePreset::from_u8(eng.live_cfg.tone_preset.load(Ordering::Relaxed));
+                let next = if cur == TonePreset::DarkInvert {
+                    TonePreset::Reading
+                } else {
+                    TonePreset::DarkInvert
+                };
+                eng.apply_tone_preset(next);
+            }));
+        }
+        {
+            let eng = Arc::clone(&engine);
+            connect_clicked(btn_fanqie, Box::new(move || {
+                eng.run_action_async("launch_fanqie".to_string());
+            }));
+        }
+        {
+            let eng = Arc::clone(&engine);
+            connect_clicked(btn_eject, Box::new(move || {
+                eng.eject_kindle_async();
+            }));
+        }
+        {
+            let eng = Arc::clone(&engine);
+            let ent = text_entry as usize;
+            connect_clicked(btn_send, Box::new(move || {
+                let txt = get_entry_text(ent as Ptr).trim().to_string();
+                if !txt.is_empty() {
+                    eng.inject_chinese_async(txt);
+                    clear_entry(ent as Ptr);
+                }
+            }));
+        }
+        {
+            let eng = Arc::clone(&engine);
+            let ent = text_entry as usize;
+            connect_activate(text_entry, Box::new(move || {
+                let txt = get_entry_text(ent as Ptr).trim().to_string();
+                if !txt.is_empty() {
+                    eng.inject_chinese_async(txt);
+                    clear_entry(ent as Ptr);
+                }
+            }));
+        }
+
+        // Background poller (status + Kindle USB hot-plug)
+        let latest_snap = Arc::new(Mutex::new(PanelSnapshot::default()));
+        let stop_bg = Arc::new(AtomicBool::new(false));
+        {
+            let eng = Arc::clone(&engine);
+            let sn = Arc::clone(&latest_snap);
+            let sb = Arc::clone(&stop_bg);
+            std::thread::spawn(move || {
+                while !sb.load(Ordering::Relaxed) {
+                    eng.poll_kindle_usb(false);
+                    let cur = eng.collect_snapshot(false);
+                    if let Ok(mut g) = sn.lock() {
+                        *g = cur;
+                    }
+                    std::thread::sleep(Duration::from_millis(1200));
+                }
+            });
+        }
+
+        let ui_ptr = Box::into_raw(Box::new(UiHandles {
+            engine: Arc::clone(&engine),
+            latest_snap,
+            _stop_bg: Arc::clone(&stop_bg),
+            lbl_status,
+            lbl_kindle,
+            lbl_addr,
+            lbl_hint,
+            btn_toggle,
+            btn_gc16,
+            btn_mode,
+            btn_night,
+            btn_fanqie,
+            btn_eject,
+            was_running: false,
+            was_usb_mounted: false,
+        }));
+        g_timeout_add(650, on_ui_tick, ui_ptr as *mut c_void);
+
+        // Auto-start server immediately on launch
+        engine.start_async();
+        gtk_window_present(win);
+    }
+
+    pub fn run(engine: Arc<ServerEngine>) {
+        unsafe {
+            let app_id = cstr("com.inkcast.server.studio");
+            let app = gtk_application_new(app_id.as_ptr(), 0);
+            let eng_box = Box::into_raw(Box::new(Arc::clone(&engine)));
+            let sig = cstr("activate");
+            g_signal_connect_data(
+                app,
+                sig.as_ptr(),
+                on_activate as *const c_void,
+                eng_box as Ptr,
+                std::ptr::null(),
+                0,
+            );
+            let status = g_application_run(app, 0, std::ptr::null_mut());
+            engine.stop();
+            g_object_unref(app);
+            std::process::exit(status);
+        }
+    }
+}

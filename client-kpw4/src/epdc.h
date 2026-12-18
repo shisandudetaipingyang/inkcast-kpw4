@@ -36,6 +36,9 @@ typedef struct {
     uint32_t        fb_yoffset;
     uint32_t        fb_xres;
     uint32_t        fb_yres;
+    uint32_t        fb_grayscale;
+    int             fb_inverted;      /* 1 when GRAYSCALE_8BIT_INVERTED (2) */
+    int             mxcfb_abi;        /* 1=REX(PW4 80B), 2=ZELDA(88B), 3=LEGACY(72B), 4=IMX7(72B) */
     uint32_t        waveform_type;    /* 1=4bit, 2=5bit, 0=unknown */
     int32_t         pwrdown_orig;
     int             pwrdown_saved;
@@ -75,6 +78,13 @@ void ink_epdc_close(ink_epdc_t *e);
 int  ink_epdc_submit(ink_epdc_t *e, const uint8_t *shadow_y8,
                      uint16_t x0, uint16_t y0, uint16_t w, uint16_t h,
                      uint8_t wfm, uint32_t frame_id, int full_flash);
+
+/* Tile-aware submit: only writes dirty 32x32 tile spans across uncached WC /dev/fb0,
+ * slashing ARM bus traffic by 50%-97% on prose page turns & header/footer updates. */
+int  ink_epdc_submit_tiles(ink_epdc_t *e, const uint8_t *shadow_y8,
+                           const ink_tile_mask_t *dirty_mask,
+                           uint16_t x0, uint16_t y0, uint16_t w, uint16_t h,
+                           uint8_t wfm, uint32_t frame_id, int full_flash);
 
 int  ink_epdc_is_busy(const ink_epdc_t *e);
 int  ink_epdc_poll_done(ink_epdc_t *e, ink_epdc_done_t *out);

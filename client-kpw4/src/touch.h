@@ -18,8 +18,14 @@ typedef struct {
     uint16_t x[2], y[2];
     uint16_t sx, sy;
     uint64_t down_ms;
+    uint64_t last_move_ns;
+    int      hud_consumed; /* 1 after HUD gesture fired -> swallows trailing MOVE/UP so lifting finger never closes HUD */
     int      grabbed;
     char     dev_path[128];
+    /* Persistent batch buffer so multi-SYN_REPORT reads never discard trailing UP events */
+    uint8_t  ev_buf[32 * 24];
+    unsigned int ev_off;
+    unsigned int ev_len;
 } ink_touch_t;
 
 typedef struct {

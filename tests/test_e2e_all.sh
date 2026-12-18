@@ -2,8 +2,8 @@
 # InkCast End-to-End Automated Verification & Security Gate Suite (WSL2)
 set -euo pipefail
 
-export PATH="/root/.cargo/bin:$PATH"
-ROOT="/mnt/f/v_mini2"
+export PATH="$HOME/.cargo/bin:/root/.cargo/bin:$PATH"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 TOK="0123456789abcdef1032547698badcfefedcba9876543210efcdab8967452301"
 BAD_TOK="ffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffffff"
 TCP_PORT=18766

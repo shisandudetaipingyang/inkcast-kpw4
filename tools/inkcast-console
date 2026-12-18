@@ -1,0 +1,9 @@
+#!/usr/bin/env bash
+# Launch the compiled all-in-one native InkCast Server Studio binary (zero Python, zero browser).
+set -euo pipefail
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+BIN="$ROOT/dist/inkcast-server-app"
+if [ ! -x "$BIN" ]; then
+    bash "$ROOT/tools/prebuild.sh" --skip-android
+fi
+exec "$BIN" "$@"

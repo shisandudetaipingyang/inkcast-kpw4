@@ -59,8 +59,35 @@ int ink_lz4_decompress_exact(const uint8_t *src, size_t src_len,
         if (match_len > expected_len - op) return -11;
 
         size_t ref = op - offset;
-        for (size_t k = 0u; k < match_len; ++k) {
-            dst[op++] = dst[ref++];
+        if (offset == 1u) {
+            /* Fast pure-white / solid run path (~90% of reading-page bytes -> NEON memset speed!) */
+            memset(dst + op, dst[ref], match_len);
+            op += match_len;
+        } else if (offset >= match_len) {
+            /* Non-overlapping row/tile copy -> fast ARM memcpy */
+            memcpy(dst + op, dst + ref, match_len);
+            op += match_len;
+        } else {
+            /* Overlapping periodic pattern: chunk-copy when offset >= 4, then byte tail */
+            size_t rem = match_len;
+            if (offset >= 8u) {
+                while (rem >= 8u) {
+                    memcpy(dst + op, dst + ref, 8u);
+                    op += 8u;
+                    ref += 8u;
+                    rem -= 8u;
+                }
+            } else if (offset >= 4u) {
+                while (rem >= 4u) {
+                    memcpy(dst + op, dst + ref, 4u);
+                    op += 4u;
+                    ref += 4u;
+                    rem -= 4u;
+                }
+            }
+            while (rem-- > 0u) {
+                dst[op++] = dst[ref++];
+            }
         }
     }
 

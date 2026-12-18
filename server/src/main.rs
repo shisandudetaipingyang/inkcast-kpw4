@@ -1,13 +1,22 @@
 use inkcast_server::auth::{fill_csprng, AuthRateLimiter, Token};
 use inkcast_server::backend::{AndroidBackend, MockFanqieBackend, RedroidAgentBackend};
 use inkcast_server::discovery::run_discovery_responder;
+use inkcast_server::panel::PanelContext;
 use inkcast_server::scheduler::RefreshProfile;
 use inkcast_server::session::{handle_client_session, Telemetry};
-use inkcast_server::web_input::run_web_input_server;
+use inkcast_server::web_input::run_web_input_server_with_panel;
 
 use std::net::{Ipv4Addr, TcpListener};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+struct ClientCountGuard(Arc<AtomicUsize>);
+impl Drop for ClientCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::Relaxed);
+    }
+}
 
 fn parse_token_hex(s: &str) -> Option<Token> {
     let s = s.trim();
@@ -115,12 +124,22 @@ fn main() -> std::io::Result<()> {
         .and_then(|p| p.parse().ok())
         .unwrap_or(8766);
 
-    // Spawn web input companion server (defaults to loopback 127.0.0.1:8765)
+    let rate_limiter = Arc::new(Mutex::new(AuthRateLimiter::new()));
+    let tele = Arc::new(Mutex::new(Telemetry::default()));
+    let active_clients = Arc::new(AtomicUsize::new(0));
+    let panel_ctx = PanelContext::new(
+        Arc::clone(&backend),
+        Arc::clone(&tele),
+        Arc::clone(&active_clients),
+    );
+
+    // Spawn web input + server console companion server (defaults to loopback 127.0.0.1:8765)
     {
         let wb = web_bind.clone();
         let be = Arc::clone(&backend);
+        let pc = Arc::clone(&panel_ctx);
         std::thread::spawn(move || {
-            if let Err(e) = run_web_input_server(&wb, token, be) {
+            if let Err(e) = run_web_input_server_with_panel(&wb, token, be, Some(pc)) {
                 eprintln!("web_input error: {}", e);
             }
         });
@@ -136,12 +155,9 @@ fn main() -> std::io::Result<()> {
 
     let listener = TcpListener::bind(&bind_addr)?;
     eprintln!(
-        "inkcast-server: listening tcp={} web={} backend={} token={:?}",
+        "inkcast-server: listening tcp={} control={} backend={} token={:?}",
         bind_addr, web_bind, backend.backend_name(), token
     );
-
-    let rate_limiter = Arc::new(Mutex::new(AuthRateLimiter::new()));
-    let tele = Arc::new(Mutex::new(Telemetry::default()));
 
     for conn in listener.incoming() {
         let stream = match conn {
@@ -155,7 +171,10 @@ fn main() -> std::io::Result<()> {
         let be = Arc::clone(&backend);
         let rl = Arc::clone(&rate_limiter);
         let tl = Arc::clone(&tele);
+        let ac = Arc::clone(&active_clients);
         std::thread::spawn(move || {
+            ac.fetch_add(1, Ordering::Relaxed);
+            let _guard = ClientCountGuard(ac);
             if let Err(e) = handle_client_session(stream, peer_ip, token, web_port, profile, be, rl, Some(tl)) {
                 eprintln!("session ended: {}", e);
             }

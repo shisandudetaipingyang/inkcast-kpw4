@@ -4,8 +4,24 @@
       "name": "InkCast (番茄小说)",
       "priority": 0,
       "items": [
-        { "name": "启动 InkCast（自动发现）", "priority": 1, "action": "bin/start-inkcast.sh --discover" },
-        { "name": "运行 KPW4 硬件探针 (kpw4-probe)", "priority": 2, "action": "bin/start-inkcast.sh --probe" }
+        {
+          "name": "启动 InkCast（直连服务端）",
+          "priority": 1,
+          "action": "/bin/sh /mnt/us/extensions/inkcast/bin/start-inkcast.sh",
+          "exitmenu": true
+        },
+        {
+          "name": "启动 InkCast（局域网自动发现）",
+          "priority": 2,
+          "action": "/bin/sh /mnt/us/extensions/inkcast/bin/start-inkcast.sh --discover",
+          "exitmenu": true
+        },
+        {
+          "name": "运行 KPW4 硬件探针 (kpw4-probe)",
+          "priority": 3,
+          "action": "/bin/sh /mnt/us/extensions/inkcast/bin/start-inkcast.sh --probe",
+          "exitmenu": true
+        }
       ]
     }
   ]

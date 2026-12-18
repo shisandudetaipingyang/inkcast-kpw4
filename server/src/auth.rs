@@ -319,11 +319,42 @@ impl AuthRateLimiter {
     }
 }
 
-/// Read CSPRNG bytes from `/dev/urandom` on Unix (fails closed if unavailable).
+/// Read CSPRNG bytes from `/dev/urandom` on Unix or `BCryptGenRandom` on Windows (fails closed).
+#[cfg(unix)]
 pub fn fill_csprng(dst: &mut [u8]) -> std::io::Result<()> {
     use std::io::Read;
     let mut f = std::fs::File::open("/dev/urandom")?;
     f.read_exact(dst)
+}
+
+#[cfg(windows)]
+pub fn fill_csprng(dst: &mut [u8]) -> std::io::Result<()> {
+    #[link(name = "bcrypt")]
+    extern "system" {
+        fn BCryptGenRandom(
+            h_algorithm: *mut core::ffi::c_void,
+            pb_buffer: *mut u8,
+            cb_buffer: u32,
+            dw_flags: u32,
+        ) -> i32;
+    }
+    const BCRYPT_USE_SYSTEM_PREFERRED_RNG: u32 = 0x0000_0002;
+    let status = unsafe {
+        BCryptGenRandom(
+            core::ptr::null_mut(),
+            dst.as_mut_ptr(),
+            dst.len() as u32,
+            BCRYPT_USE_SYSTEM_PREFERRED_RNG,
+        )
+    };
+    if status == 0 {
+        Ok(())
+    } else {
+        Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("BCryptGenRandom failed: 0x{:08x}", status as u32),
+        ))
+    }
 }
 
 #[cfg(test)]

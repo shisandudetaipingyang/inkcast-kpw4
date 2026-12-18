@@ -583,7 +583,7 @@ impl KeyCmdPayload {
         if b[2] != 0 || b[3] != 0 {
             return Err(ProtoError::ReservedNonZero);
         }
-        if !(1..=6).contains(&b[0]) {
+        if !(1..=9).contains(&b[0]) {
             return Err(ProtoError::InvalidField);
         }
         Ok(Self {

@@ -1,0 +1,521 @@
+//! Native zero-crate Windows Win32 GUI for InkCast Server Studio (`dist/inkcast-server-windows.exe`).
+//! Uses standard Windows `user32.dll` / `gdi32.dll` / `kernel32.dll` with Microsoft YaHei UI and
+//! presents the exact same simplified 6-button plain-language interface as the Linux desktop app.
+
+use crate::engine::ServerEngine;
+use crate::kindle_usb::detect_primary_lan_ipv4;
+use inkcast_server::panel::PanelSnapshot;
+use inkcast_server::pipeline::TonePreset;
+use std::ffi::c_void;
+use std::ptr;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::time::Duration;
+
+type HWND = *mut c_void;
+type HINSTANCE = *mut c_void;
+type HICON = *mut c_void;
+type HCURSOR = *mut c_void;
+type HBRUSH = *mut c_void;
+type HFONT = *mut c_void;
+type HMENU = *mut c_void;
+type HDC = *mut c_void;
+type WPARAM = usize;
+type LPARAM = isize;
+type LRESULT = isize;
+
+#[repr(C)]
+struct WNDCLASSW {
+    style: u32,
+    lpfn_wnd_proc: unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT,
+    cb_cls_extra: i32,
+    cb_wnd_extra: i32,
+    h_instance: HINSTANCE,
+    h_icon: HICON,
+    h_cursor: HCURSOR,
+    hbr_background: HBRUSH,
+    lpsz_menu_name: *const u16,
+    lpsz_class_name: *const u16,
+}
+
+#[repr(C)]
+struct POINT {
+    x: i32,
+    y: i32,
+}
+
+#[repr(C)]
+struct MSG {
+    hwnd: HWND,
+    message: u32,
+    w_param: WPARAM,
+    l_param: LPARAM,
+    time: u32,
+    pt: POINT,
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
+}
+
+#[link(name = "user32")]
+extern "system" {
+    fn RegisterClassW(lp_wnd_class: *const WNDCLASSW) -> u16;
+    fn CreateWindowExW(
+        dw_ex_style: u32,
+        lp_class_name: *const u16,
+        lp_window_name: *const u16,
+        dw_style: u32,
+        x: i32,
+        y: i32,
+        n_width: i32,
+        n_height: i32,
+        h_wnd_parent: HWND,
+        h_menu: HMENU,
+        h_instance: HINSTANCE,
+        lp_param: *mut c_void,
+    ) -> HWND;
+    fn ShowWindow(h_wnd: HWND, n_cmd_show: i32) -> i32;
+    fn UpdateWindow(h_wnd: HWND) -> i32;
+    fn GetMessageW(lp_msg: *mut MSG, h_wnd: HWND, w_msg_filter_min: u32, w_msg_filter_max: u32) -> i32;
+    fn TranslateMessage(lp_msg: *const MSG) -> i32;
+    fn DispatchMessageW(lp_msg: *const MSG) -> LRESULT;
+    fn DefWindowProcW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+    fn PostQuitMessage(n_exit_code: i32);
+    fn SendMessageW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+    fn SetWindowTextW(h_wnd: HWND, lp_string: *const u16) -> i32;
+    fn GetWindowTextLengthW(h_wnd: HWND) -> i32;
+    fn GetWindowTextW(h_wnd: HWND, lp_string: *mut u16, n_max_count: i32) -> i32;
+    fn EnableWindow(h_wnd: HWND, b_enable: i32) -> i32;
+    fn SetTimer(h_wnd: HWND, n_id_event: usize, u_elapse: u32, lp_timer_func: *const c_void) -> usize;
+    fn KillTimer(h_wnd: HWND, u_id_event: usize) -> i32;
+    fn LoadCursorW(h_instance: HINSTANCE, lp_cursor_name: *const u16) -> HCURSOR;
+}
+
+#[link(name = "gdi32")]
+extern "system" {
+    fn CreateFontW(
+        c_height: i32,
+        c_width: i32,
+        c_escapement: i32,
+        c_orientation: i32,
+        c_weight: i32,
+        b_italic: u32,
+        b_underline: u32,
+        b_strike_out: u32,
+        i_char_set: u32,
+        i_out_precision: u32,
+        i_clip_precision: u32,
+        i_quality: u32,
+        i_pitch_and_family: u32,
+        psz_face_name: *const u16,
+    ) -> HFONT;
+    fn CreateSolidBrush(color: u32) -> HBRUSH;
+    fn SetTextColor(hdc: HDC, color: u32) -> u32;
+    fn SetBkColor(hdc: HDC, color: u32) -> u32;
+}
+
+const WS_OVERLAPPED: u32 = 0x0000_0000;
+const WS_CAPTION: u32 = 0x00C0_0000;
+const WS_SYSMENU: u32 = 0x0008_0000;
+const WS_MINIMIZEBOX: u32 = 0x0002_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
+const WS_CHILD: u32 = 0x4000_0000;
+const WS_TABSTOP: u32 = 0x0001_0000;
+const WS_BORDER: u32 = 0x0080_0000;
+const ES_AUTOHSCROLL: u32 = 0x0080;
+const BS_PUSHBUTTON: u32 = 0x0000;
+const SS_LEFT: u32 = 0x0000;
+
+const WM_DESTROY: u32 = 0x0002;
+const WM_SETFONT: u32 = 0x0030;
+const WM_COMMAND: u32 = 0x0111;
+const WM_TIMER: u32 = 0x0113;
+const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const CW_USEDEFAULT: i32 = -2147483648;
+const SW_SHOW: i32 = 5;
+const IDC_ARROW: usize = 32512;
+
+const ID_BTN_TOGGLE: usize = 101;
+const ID_BTN_GC16: usize = 102;
+const ID_BTN_MODE: usize = 103;
+const ID_BTN_NIGHT: usize = 104;
+const ID_BTN_FANQIE: usize = 105;
+const ID_BTN_EJECT: usize = 106;
+const ID_BTN_SEND: usize = 107;
+const ID_EDIT_TEXT: usize = 108;
+const TIMER_REFRESH: usize = 1;
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+struct WinApp {
+    engine: Arc<ServerEngine>,
+    latest_snap: Arc<Mutex<PanelSnapshot>>,
+    stop_bg: Arc<AtomicBool>,
+    bg_brush: usize,
+    lbl_status: usize,
+    lbl_kindle: usize,
+    lbl_addr: usize,
+    lbl_hint: usize,
+    btn_toggle: usize,
+    btn_gc16: usize,
+    btn_mode: usize,
+    btn_night: usize,
+    btn_fanqie: usize,
+    btn_eject: usize,
+    edit_text: usize,
+}
+
+static WIN_APP: OnceLock<WinApp> = OnceLock::new();
+
+unsafe fn set_text(hwnd_val: usize, text: &str) {
+    let w = to_wide(text);
+    SetWindowTextW(hwnd_val as HWND, w.as_ptr());
+}
+
+unsafe fn get_text(hwnd_val: usize) -> String {
+    let hwnd = hwnd_val as HWND;
+    let len = GetWindowTextLengthW(hwnd);
+    if len <= 0 {
+        return String::new();
+    }
+    let mut buf = vec![0u16; (len as usize) + 1];
+    let got = GetWindowTextW(hwnd, buf.as_mut_ptr(), buf.len() as i32);
+    if got <= 0 {
+        return String::new();
+    }
+    String::from_utf16_lossy(&buf[..got as usize])
+}
+
+unsafe fn refresh_ui() {
+    let Some(app) = WIN_APP.get() else {
+        return;
+    };
+    let snap = app
+        .latest_snap
+        .lock()
+        .map(|g| g.clone())
+        .unwrap_or_default();
+    let running = app.engine.is_running();
+    let starting = app.engine.is_starting();
+    let usb = app.engine.kindle_usb_snapshot();
+
+    if running {
+        set_text(app.lbl_status, "● 正在运行");
+        set_text(app.btn_toggle, "停止服务");
+    } else if starting {
+        set_text(app.lbl_status, "● 正在启动...");
+        set_text(app.btn_toggle, "启动中...");
+    } else {
+        set_text(app.lbl_status, "○ 未启动");
+        set_text(app.btn_toggle, "启动服务");
+    }
+    EnableWindow(app.btn_toggle as HWND, if starting { 0 } else { 1 });
+    EnableWindow(app.btn_gc16 as HWND, if running { 1 } else { 0 });
+    EnableWindow(app.btn_fanqie as HWND, if running { 1 } else { 0 });
+
+    let kindle_txt = if snap.active_clients > 0 {
+        format!("Kindle 已连接（{} 台设备正在看书）", snap.active_clients)
+    } else if usb.mounted_path.is_some() {
+        if usb.net_ok {
+            "已插上 Kindle，网络与配置已同步，点「安全弹出」后拔线即可看书".to_string()
+        } else {
+            "已插上 Kindle，配置已写入，正在等待服务启动完成...".to_string()
+        }
+    } else if running {
+        "服务已就绪 · 在 Kindle 书架点「InkCast 番茄小说」即可连接".to_string()
+    } else {
+        "请先点击「启动服务」，插上 Kindle 数据线会自动配好网络".to_string()
+    };
+    set_text(app.lbl_kindle, &kindle_txt);
+
+    let ip = detect_primary_lan_ipv4().unwrap_or(app.engine.cfg.advertise_ip);
+    set_text(app.lbl_addr, &format!("本机局域网地址：{}", ip));
+
+    let lite = app.engine.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
+    set_text(
+        app.btn_mode,
+        if lite {
+            "阅读模式：极速省流"
+        } else {
+            "阅读模式：清晰文字"
+        },
+    );
+    let night = TonePreset::from_u8(app.engine.live_cfg.tone_preset.load(Ordering::Relaxed))
+        == TonePreset::DarkInvert;
+    set_text(
+        app.btn_night,
+        if night {
+            "夜间模式：已开启"
+        } else {
+            "夜间模式：关闭"
+        },
+    );
+
+    let usb_mounted = usb.mounted_path.is_some();
+    EnableWindow(app.btn_eject as HWND, if usb_mounted { 1 } else { 0 });
+    set_text(
+        app.btn_eject,
+        if usb_mounted {
+            "安全弹出 Kindle"
+        } else {
+            "未插入 Kindle USB"
+        },
+    );
+
+    if let Some(last) = app.engine.logs_snapshot().last() {
+        set_text(app.lbl_hint, last);
+    }
+}
+
+unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+    match msg {
+        WM_TIMER => {
+            refresh_ui();
+            0
+        }
+        WM_CTLCOLORSTATIC => {
+            if let Some(app) = WIN_APP.get() {
+                let hdc = wparam as HDC;
+                SetTextColor(hdc, 0x00F4_F4F5);
+                SetBkColor(hdc, 0x0014_1111);
+                return app.bg_brush as LRESULT;
+            }
+            DefWindowProcW(hwnd, msg, wparam, lparam)
+        }
+        WM_COMMAND => {
+            let id = wparam & 0xFFFF;
+            if let Some(app) = WIN_APP.get() {
+                match id {
+                    ID_BTN_TOGGLE => {
+                        if app.engine.is_running() {
+                            app.engine.stop();
+                        } else {
+                            app.engine.start_async();
+                        }
+                    }
+                    ID_BTN_GC16 => {
+                        app.engine.live_cfg.trigger_gc16();
+                        app.engine.log("✓ 已发送全屏清残影");
+                    }
+                    ID_BTN_MODE => {
+                        let next = !app.engine.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
+                        app.engine.live_cfg.set_ultra_lite_y1(next);
+                        app.engine.log(if next {
+                            "✓ 已切换：极速省流模式（黑白快翻）"
+                        } else {
+                            "✓ 已切换：清晰阅读模式（4 灰清晰文字）"
+                        });
+                    }
+                    ID_BTN_NIGHT => {
+                        let cur = TonePreset::from_u8(
+                            app.engine.live_cfg.tone_preset.load(Ordering::Relaxed),
+                        );
+                        let next = if cur == TonePreset::DarkInvert {
+                            TonePreset::Reading
+                        } else {
+                            TonePreset::DarkInvert
+                        };
+                        app.engine.apply_tone_preset(next);
+                    }
+                    ID_BTN_FANQIE => app.engine.run_action_async("launch_fanqie".to_string()),
+                    ID_BTN_EJECT => app.engine.eject_kindle_async(),
+                    ID_BTN_SEND => {
+                        let txt = get_text(app.edit_text).trim().to_string();
+                        if !txt.is_empty() {
+                            app.engine.inject_chinese_async(txt);
+                            set_text(app.edit_text, "");
+                        }
+                    }
+                    _ => {}
+                }
+                refresh_ui();
+            }
+            0
+        }
+        WM_DESTROY => {
+            KillTimer(hwnd, TIMER_REFRESH);
+            if let Some(app) = WIN_APP.get() {
+                app.stop_bg.store(true, Ordering::Relaxed);
+                app.engine.stop();
+            }
+            PostQuitMessage(0);
+            0
+        }
+        _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+    }
+}
+
+pub fn run(engine: Arc<ServerEngine>) {
+    unsafe {
+        let hinst = GetModuleHandleW(ptr::null());
+        let bg_brush = CreateSolidBrush(0x0014_1111); // Verdoid dark #111114
+        let class_name = to_wide("InkCastServerStudioWin");
+        let wc = WNDCLASSW {
+            style: 0,
+            lpfn_wnd_proc: wnd_proc,
+            cb_cls_extra: 0,
+            cb_wnd_extra: 0,
+            h_instance: hinst,
+            h_icon: ptr::null_mut(),
+            h_cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW as *const u16),
+            hbr_background: bg_brush,
+            lpsz_menu_name: ptr::null(),
+            lpsz_class_name: class_name.as_ptr(),
+        };
+        RegisterClassW(&wc);
+
+        let title = to_wide("InkCast 番茄阅读助手 (Windows)");
+        let hwnd = CreateWindowExW(
+            0,
+            class_name.as_ptr(),
+            title.as_ptr(),
+            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+            CW_USEDEFAULT,
+            CW_USEDEFAULT,
+            520,
+            420,
+            ptr::null_mut(),
+            ptr::null_mut(),
+            hinst,
+            ptr::null_mut(),
+        );
+
+        let font_face = to_wide("Microsoft YaHei UI");
+        let font_big = CreateFontW(-20, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_face.as_ptr());
+        let font_ui = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, font_face.as_ptr());
+
+        let mk_static = |txt: &str, x: i32, y: i32, w: i32, h: i32, f: HFONT| -> usize {
+            let cls = to_wide("STATIC");
+            let t = to_wide(txt);
+            let c = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                t.as_ptr(),
+                WS_CHILD | WS_VISIBLE | SS_LEFT,
+                x,
+                y,
+                w,
+                h,
+                hwnd,
+                ptr::null_mut(),
+                hinst,
+                ptr::null_mut(),
+            );
+            SendMessageW(c, WM_SETFONT, f as WPARAM, 1);
+            c as usize
+        };
+
+        let mk_btn = |txt: &str, id: usize, x: i32, y: i32, w: i32, h: i32| -> usize {
+            let cls = to_wide("BUTTON");
+            let t = to_wide(txt);
+            let c = CreateWindowExW(
+                0,
+                cls.as_ptr(),
+                t.as_ptr(),
+                WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
+                x,
+                y,
+                w,
+                h,
+                hwnd,
+                id as HMENU,
+                hinst,
+                ptr::null_mut(),
+            );
+            SendMessageW(c, WM_SETFONT, font_ui as WPARAM, 1);
+            c as usize
+        };
+
+        let lbl_status = mk_static("● 正在启动...", 22, 16, 460, 28, font_big);
+        let lbl_kindle = mk_static("正在准备番茄小说环境，插上 Kindle 会自动同步配置...", 22, 48, 460, 22, font_ui);
+        let lbl_addr = mk_static("本机局域网地址：检测中...", 22, 74, 460, 22, font_ui);
+
+        let btn_toggle = mk_btn("启动服务", ID_BTN_TOGGLE, 22, 112, 224, 44);
+        let btn_gc16 = mk_btn("全屏清残影", ID_BTN_GC16, 258, 112, 224, 44);
+        let btn_mode = mk_btn("阅读模式：清晰文字", ID_BTN_MODE, 22, 168, 224, 44);
+        let btn_night = mk_btn("夜间模式：关闭", ID_BTN_NIGHT, 258, 168, 224, 44);
+        let btn_fanqie = mk_btn("回到番茄小说", ID_BTN_FANQIE, 22, 224, 224, 44);
+        let btn_eject = mk_btn("未插入 Kindle USB", ID_BTN_EJECT, 258, 224, 224, 44);
+        EnableWindow(btn_eject as HWND, 0);
+
+        let edit_cls = to_wide("EDIT");
+        let empty = to_wide("");
+        let edit_hwnd = CreateWindowExW(
+            0,
+            edit_cls.as_ptr(),
+            empty.as_ptr(),
+            WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
+            22,
+            288,
+            364,
+            34,
+            hwnd,
+            ID_EDIT_TEXT as HMENU,
+            hinst,
+            ptr::null_mut(),
+        );
+        SendMessageW(edit_hwnd, WM_SETFONT, font_ui as WPARAM, 1);
+        let _btn_send = mk_btn("发送", ID_BTN_SEND, 396, 286, 86, 38);
+
+        let lbl_hint = mk_static("提示：上方输入框可输入中文直接发送到 Kindle 搜索框", 22, 338, 460, 24, font_ui);
+
+        let latest_snap = Arc::new(Mutex::new(PanelSnapshot::default()));
+        let stop_bg = Arc::new(AtomicBool::new(false));
+        {
+            let eng = Arc::clone(&engine);
+            let sn = Arc::clone(&latest_snap);
+            let sb = Arc::clone(&stop_bg);
+            std::thread::spawn(move || {
+                while !sb.load(Ordering::Relaxed) {
+                    eng.poll_kindle_usb(false);
+                    let cur = eng.collect_snapshot(false);
+                    if let Ok(mut g) = sn.lock() {
+                        *g = cur;
+                    }
+                    std::thread::sleep(Duration::from_millis(1200));
+                }
+            });
+        }
+
+        let _ = WIN_APP.set(WinApp {
+            engine: Arc::clone(&engine),
+            latest_snap,
+            stop_bg,
+            bg_brush: bg_brush as usize,
+            lbl_status,
+            lbl_kindle,
+            lbl_addr,
+            lbl_hint,
+            btn_toggle,
+            btn_gc16,
+            btn_mode,
+            btn_night,
+            btn_fanqie,
+            btn_eject,
+            edit_text: edit_hwnd as usize,
+        });
+
+        engine.start_async();
+        SetTimer(hwnd, TIMER_REFRESH, 650, ptr::null());
+        ShowWindow(hwnd, SW_SHOW);
+        UpdateWindow(hwnd);
+        refresh_ui();
+
+        let mut msg = MSG {
+            hwnd: ptr::null_mut(),
+            message: 0,
+            w_param: 0,
+            l_param: 0,
+            time: 0,
+            pt: POINT { x: 0, y: 0 },
+        };
+        while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+}

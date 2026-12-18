@@ -72,7 +72,7 @@ typedef enum ink_codec { INK_CODEC_RAW = 0, INK_CODEC_LZ4_BLOCK = 1 } ink_codec;
 typedef enum ink_ack_status { INK_ACK_OK = 0, INK_ACK_BUSY_DROPPED = 1, INK_ACK_DECODE_ERR = 2, INK_ACK_EPDC_ERR = 3, INK_ACK_NEED_KEYFRAME = 4 } ink_ack_status;
 typedef enum ink_welcome_status { INK_WELCOME_OK = 0, INK_WELCOME_BAD_AUTH = 1, INK_WELCOME_VER_MISMATCH = 2, INK_WELCOME_RATE_LIMITED = 3 } ink_welcome_status;
 typedef enum ink_touch_action { INK_TOUCH_DOWN = 0, INK_TOUCH_MOVE = 1, INK_TOUCH_UP = 2, INK_TOUCH_CANCEL = 3 } ink_touch_action;
-typedef enum ink_key_cmd { INK_KEY_BACK = 1, INK_KEY_HOME = 2, INK_KEY_VOL_UP = 3, INK_KEY_VOL_DOWN = 4, INK_KEY_FORCE_GC16 = 5, INK_KEY_SET_MODE = 6 } ink_key_cmd;
+typedef enum ink_key_cmd { INK_KEY_BACK = 1, INK_KEY_HOME = 2, INK_KEY_VOL_UP = 3, INK_KEY_VOL_DOWN = 4, INK_KEY_FORCE_GC16 = 5, INK_KEY_SET_MODE = 6, INK_KEY_SET_TONE = 7, INK_KEY_ANTI_FLICKER = 8, INK_KEY_ULTRA_Y1 = 9 } ink_key_cmd;
 typedef enum ink_keyframe_reason { INK_KEYFRAME_INIT = 1, INK_KEYFRAME_RECONNECT = 2, INK_KEYFRAME_DECODE_ERR = 3, INK_KEYFRAME_MANUAL_GC16 = 4 } ink_keyframe_reason;
 
 static inline uint16_t ink_rd_u16(const uint8_t *p) { return (uint16_t)p[0] | (uint16_t)((uint16_t)p[1] << 8); }

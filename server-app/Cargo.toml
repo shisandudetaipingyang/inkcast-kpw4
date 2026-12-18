@@ -1,0 +1,19 @@
+[package]
+name = "inkcast-server-app"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[[bin]]
+name = "inkcast-server-app"
+path = "src/main.rs"
+
+[dependencies]
+inkcast_server = { path = "../server" }
+
+[profile.release]
+opt-level = 3
+lto = "thin"
+codegen-units = 1
+panic = "abort"
+strip = "symbols"

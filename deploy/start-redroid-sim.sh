@@ -1,0 +1,219 @@
+#!/usr/bin/env bash
+# One-command launcher: Redroid Android 12 + Fanqie Novel + InkcastAgent + inkcast_server + KPW4 Desktop Simulator.
+#
+# Usage:
+#   bash deploy/start-redroid-sim.sh
+#   bash deploy/start-redroid-sim.sh --fanqie-apk /path/to/fanqie.apk
+set -euo pipefail
+
+export PATH="$HOME/.cargo/bin:/root/.cargo/bin:$PATH"
+ROOT="$(cd "$(dirname "$0")/.." && pwd)"
+
+ADB_SERIAL="127.0.0.1:5550"
+TCP_PORT=8766
+WEB_PORT=8765
+AGENT_PORT=9766
+UI_BIND="127.0.0.1:8780"
+TOKEN_FILE="/tmp/inkcast_token.hex"
+FANQIE_APK=""
+ADB_KBD_APK="$ROOT/deploy/apks/ADBKeyboard.apk"
+
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --fanqie-apk) FANQIE_APK="$2"; shift 2 ;;
+        --ui-bind)    UI_BIND="$2"; shift 2 ;;
+        --serial)     ADB_SERIAL="$2"; shift 2 ;;
+        -h|--help)
+            sed -n '2,7p' "$0"
+            exit 0
+            ;;
+        *)
+            echo "Unknown option: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+for cmd in docker adb; do
+    command -v "$cmd" >/dev/null 2>&1 || {
+        echo "ERR: '$cmd' not found. Run: sudo bash deploy/setup-host.sh" >&2
+        exit 1
+    }
+done
+
+if ! grep -qw binder /proc/filesystems && [ ! -e /dev/binder ] && [ ! -d /dev/binderfs ]; then
+    echo "ERR: binderfs / /dev/binder not available. Run: sudo modprobe binder_linux devices=\"binder,hwbinder,vndbinder\"" >&2
+    exit 2
+fi
+
+if [ "$(cat /proc/sys/net/ipv4/ip_forward 2>/dev/null || echo 0)" != "1" ]; then
+    echo "WARN: host net.ipv4.ip_forward=0; Redroid bridge container will have no internet!" >&2
+    echo "      Fix with: sudo sysctl -w net.ipv4.ip_forward=1" >&2
+fi
+
+# Helper to invoke docker (handles fresh group membership without requiring re-login)
+run_docker() {
+    if docker info >/dev/null 2>&1; then
+        docker "$@"
+    elif sg docker -c "docker info >/dev/null 2>&1" 2>/dev/null; then
+        sg docker -c "$(printf '%q ' docker "$@")"
+    else
+        echo "ERR: cannot talk to Docker daemon. Run 'newgrp docker' or re-login after setup-host.sh." >&2
+        exit 3
+    fi
+}
+
+echo "[1/7] Building Rust release binaries (inkcast_server + kpw4_sim)..."
+SRV_BIN="$ROOT/server/target/release/inkcast_server"
+SIM_BIN="$ROOT/server/target/release/kpw4_sim"
+NEED_RUST_BUILD=0
+if [ ! -x "$SRV_BIN" ] || [ ! -x "$SIM_BIN" ]; then
+    NEED_RUST_BUILD=1
+elif [ -n "$(find "$ROOT/server/src" -name '*.rs' -newer "$SRV_BIN" -o -name '*.rs' -newer "$SIM_BIN" 2>/dev/null)" ]; then
+    NEED_RUST_BUILD=1
+fi
+if [ "$NEED_RUST_BUILD" -eq 1 ]; then
+    (cd "$ROOT/server" && RUSTFLAGS="-D warnings" cargo build --release --bin inkcast_server --bin kpw4_sim)
+fi
+
+echo "[2/7] Building Android InkcastAgent DEX jar..."
+AGENT_JAR="$ROOT/android-agent/build/inkcast-agent.jar"
+if [ ! -f "$AGENT_JAR" ] || [ "$ROOT/android-agent/InkcastAgent.java" -nt "$AGENT_JAR" ]; then
+    bash "$ROOT/android-agent/build.sh"
+fi
+
+echo "[3/7] Starting Redroid Android 12 container (1072x1448 @ 300DPI)..."
+ADB_HOST="${ADB_SERIAL%:*}"
+ADB_PORT="${ADB_SERIAL##*:}"
+if (exec 3<>"/dev/tcp/${ADB_HOST}/${ADB_PORT}") 2>/dev/null; then
+    exec 3>&-
+    echo "  Redroid port ${ADB_SERIAL} is already listening; skipping docker compose up."
+else
+    run_docker compose -f "$ROOT/deploy/docker-compose.redroid.yml" up -d
+fi
+
+echo "[4/7] Waiting for Android 12 ADB & boot completion ($ADB_SERIAL)..."
+BOOTED=0
+for _ in $(seq 1 90); do
+    adb connect "$ADB_SERIAL" >/dev/null 2>&1 || true
+    if [ "$(adb -s "$ADB_SERIAL" get-state 2>/dev/null || true)" = "device" ]; then
+        BC="$(adb -s "$ADB_SERIAL" shell getprop sys.boot_completed 2>/dev/null | tr -d '\r\n' || true)"
+        if [ "$BC" = "1" ]; then
+            BOOTED=1
+            break
+        fi
+    fi
+    sleep 1
+done
+if [ "$BOOTED" -ne 1 ]; then
+    echo "ERR: Redroid failed to boot within 90s. Check: docker logs inkcast-redroid-main" >&2
+    exit 4
+fi
+echo "  Android 12 booted!"
+
+echo "[5/7] Checking ADBKeyboard & Fanqie Novel (com.dragon.read)..."
+if ! adb -s "$ADB_SERIAL" shell pm path com.android.adbkeyboard 2>/dev/null | grep -q "^package:"; then
+    if [ -f "$ADB_KBD_APK" ]; then
+        echo "  Installing ADBKeyboard.apk..."
+        adb -s "$ADB_SERIAL" install -r "$ADB_KBD_APK"
+    else
+        echo "  WARN: $ADB_KBD_APK missing; Chinese Web Input requires ADBKeyboard.apk"
+    fi
+fi
+
+# Auto-discover Fanqie APK if not explicitly passed
+if [ -z "$FANQIE_APK" ]; then
+    for cand in \
+        "$ROOT/deploy/apks/fanqie.apk" \
+        "$ROOT/deploy/apks/"*dragon*.apk \
+        "$ROOT/deploy/apks/"*fanqie*.apk \
+        "$ROOT/deploy/apks/"*番茄*.apk \
+        "$HOME/Downloads/"*fanqie*.apk \
+        "$HOME/Downloads/"*dragon*.apk \
+        "$HOME/Downloads/"*番茄*.apk \
+        "$HOME/下载/"*fanqie*.apk \
+        "$HOME/下载/"*dragon*.apk \
+        "$HOME/下载/"*番茄*.apk; do
+        if [ -f "$cand" ]; then
+            FANQIE_APK="$cand"
+            break
+        fi
+    done
+fi
+
+if ! adb -s "$ADB_SERIAL" shell pm path com.dragon.read 2>/dev/null | grep -q "^package:"; then
+    if [ -n "$FANQIE_APK" ] && [ -f "$FANQIE_APK" ]; then
+        echo "  Installing Fanqie Novel APK: $FANQIE_APK ..."
+        adb -s "$ADB_SERIAL" install -r "$FANQIE_APK"
+    else
+        echo "  NOTE: com.dragon.read not yet installed (put APK at deploy/apks/fanqie.apk or pass --fanqie-apk)."
+    fi
+fi
+
+if adb -s "$ADB_SERIAL" shell pm path com.dragon.read 2>/dev/null | grep -q "^package:" && \
+   adb -s "$ADB_SERIAL" shell pm path com.android.adbkeyboard 2>/dev/null | grep -q "^package:"; then
+    bash "$ROOT/deploy/fanqie-setup.sh" "$ADB_SERIAL"
+else
+    adb -s "$ADB_SERIAL" shell wm size 1072x1448
+    adb -s "$ADB_SERIAL" shell wm density 300
+    adb -s "$ADB_SERIAL" shell settings put global window_animation_scale 0
+    adb -s "$ADB_SERIAL" shell settings put global transition_animation_scale 0
+    adb -s "$ADB_SERIAL" shell settings put global animator_duration_scale 0
+    adb -s "$ADB_SERIAL" shell svc power stayon true
+    adb -s "$ADB_SERIAL" shell ime enable com.android.adbkeyboard/.AdbIME >/dev/null 2>&1 || true
+    adb -s "$ADB_SERIAL" shell ime set com.android.adbkeyboard/.AdbIME >/dev/null 2>&1 || true
+fi
+
+echo "[6/7] Pushing InkcastAgent & preparing agent transport tcp:$AGENT_PORT..."
+adb -s "$ADB_SERIAL" push "$AGENT_JAR" /data/local/tmp/inkcast-agent.jar >/dev/null
+adb -s "$ADB_SERIAL" reverse --remove "tcp:${AGENT_PORT}" >/dev/null 2>&1 || true
+if [ "$ADB_PORT" != "5555" ]; then
+    adb -s "$ADB_SERIAL" reverse "tcp:${AGENT_PORT}" "tcp:${AGENT_PORT}" >/dev/null 2>&1 || true
+fi
+adb -s "$ADB_SERIAL" shell "pkill -f '[I]nkcastAgent' >/dev/null 2>&1 || true"
+
+if [ -f "$TOKEN_FILE" ]; then
+    TOKEN_HEX="$(tr -d '[:space:]' < "$TOKEN_FILE")"
+else
+    TOKEN_HEX="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
+    umask 077
+    printf "%s\n" "$TOKEN_HEX" > "$TOKEN_FILE"
+fi
+
+SRV_PID=""
+AGENT_PID=""
+cleanup() {
+    if [ -n "$AGENT_PID" ]; then kill "$AGENT_PID" 2>/dev/null || true; fi
+    if [ -n "$SRV_PID" ]; then kill "$SRV_PID" 2>/dev/null || true; fi
+    adb -s "$ADB_SERIAL" shell "pkill -f '[I]nkcastAgent' >/dev/null 2>&1 || true" || true
+}
+trap cleanup EXIT INT TERM
+
+echo "[7/7] Launching production inkcast_server + InkcastAgent + KPW4 Simulator..."
+"$SRV_BIN" \
+    --bind "127.0.0.1:${TCP_PORT}" \
+    --web-bind "127.0.0.1:${WEB_PORT}" \
+    --agent-listen "127.0.0.1:${AGENT_PORT}" \
+    --adb-serial "$ADB_SERIAL" \
+    --token-hex "$TOKEN_HEX" &
+SRV_PID=$!
+sleep 0.4
+
+adb -s "$ADB_SERIAL" shell \
+    "CLASSPATH=/data/local/tmp/inkcast-agent.jar app_process / InkcastAgent 127.0.0.1 ${AGENT_PORT} ${TOKEN_HEX}" &
+AGENT_PID=$!
+sleep 1.0
+
+echo "================================================================"
+echo "  InkCast 真实 Android 12 服务端与 KPW4 模拟器已启动:"
+echo "    服务端独立控制台: bash $ROOT/tools/inkcast-console"
+echo "    KPW4 模拟器:      http://${UI_BIND}"
+echo "  ADB 设备: ${ADB_SERIAL}"
+echo "  按 Ctrl+C 停止"
+echo "================================================================"
+
+exec "$SIM_BIN" \
+    --host 127.0.0.1 \
+    --port "$TCP_PORT" \
+    --token-hex "$TOKEN_HEX" \
+    --ui-bind "$UI_BIND"

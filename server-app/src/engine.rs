@@ -1,0 +1,909 @@
+#![allow(dead_code)]
+
+use crate::kindle_usb::{
+    detect_alt_ipv4, detect_kindle_mount, detect_primary_lan_ipv4, safe_eject_kindle,
+    sync_kindle_usb, KindleUsbState,
+};
+use inkcast_server::auth::{fill_csprng, AuthRateLimiter, Token};
+use inkcast_server::backend::{AndroidBackend, RedroidAgentBackend};
+use inkcast_server::discovery::run_discovery_responder;
+use inkcast_server::panel::{collect_snapshot, execute_action, probe_android_live, PanelContext, PanelSnapshot};
+use inkcast_server::pipeline::{lut_bytes, TonePreset};
+use inkcast_server::scheduler::RefreshProfile;
+use inkcast_server::session::{handle_client_session_with_config, LiveSessionConfig, Telemetry};
+use inkcast_server::web_input::run_web_input_server_stoppable;
+
+use std::collections::VecDeque;
+use std::fs;
+use std::io;
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::path::{Path, PathBuf};
+use std::process::{Child, Command, Stdio};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+pub const EMBEDDED_AGENT_JAR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inkcast-agent.jar"));
+pub const EMBEDDED_DEBLOAT_SH: &str = include_str!(concat!(env!("OUT_DIR"), "/debloat-redroid.sh"));
+
+const MAX_LOG_LINES: usize = 120;
+
+#[derive(Clone, Debug)]
+pub struct EngineConfig {
+    pub tcp_bind: String,
+    pub control_bind: String,
+    pub agent_listen: String,
+    pub adb_serial: String,
+    pub token_file: PathBuf,
+    pub enable_discovery: bool,
+    pub advertise_ip: Ipv4Addr,
+}
+
+impl Default for EngineConfig {
+    fn default() -> Self {
+        let lan_ip = detect_lan_ipv4().unwrap_or(Ipv4Addr::LOCALHOST);
+        Self {
+            tcp_bind: "0.0.0.0:8766".to_string(),
+            control_bind: "127.0.0.1:8765".to_string(),
+            agent_listen: "127.0.0.1:9766".to_string(),
+            adb_serial: "127.0.0.1:5550".to_string(),
+            token_file: std::env::temp_dir().join("inkcast_token.hex"),
+            enable_discovery: true,
+            advertise_ip: lan_ip,
+        }
+    }
+}
+
+pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.168.1.1:80").or_else(|_| sock.connect("8.8.8.8:80")).ok()?;
+    match sock.local_addr().ok()? {
+        SocketAddr::V4(v4) if !v4.ip().is_loopback() => Some(*v4.ip()),
+        _ => None,
+    }
+}
+
+struct RunningState {
+    stop_flag: Arc<AtomicBool>,
+    backend: Arc<RedroidAgentBackend>,
+    panel_ctx: Arc<PanelContext>,
+    agent_child: Option<Child>,
+}
+
+pub struct ServerEngine {
+    pub cfg: EngineConfig,
+    pub live_cfg: Arc<LiveSessionConfig>,
+    pub repo_root: PathBuf,
+    running: Mutex<Option<RunningState>>,
+    starting: AtomicBool,
+    prebuild_running: AtomicBool,
+    launcher_streak: AtomicUsize,
+    kindle_state: Mutex<KindleUsbState>,
+    last_usb_sig: Mutex<Option<String>>,
+    logs: Mutex<VecDeque<String>>,
+}
+
+impl ServerEngine {
+    pub fn new(cfg: EngineConfig) -> Arc<Self> {
+        let repo_root = detect_repo_root();
+        let eng = Arc::new(Self {
+            cfg,
+            live_cfg: Arc::new(LiveSessionConfig::new(RefreshProfile::Adaptive)),
+            repo_root,
+            running: Mutex::new(None),
+            starting: AtomicBool::new(false),
+            prebuild_running: AtomicBool::new(false),
+            launcher_streak: AtomicUsize::new(0),
+            kindle_state: Mutex::new(KindleUsbState::default()),
+            last_usb_sig: Mutex::new(None),
+            logs: Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES)),
+        });
+        eng.log(format!(
+            "InkCast 独立编译服务端已就绪（内嵌 Y4 RLE Agent {} KB + KPW4 ARMv7 客户端 {} KB）",
+            EMBEDDED_AGENT_JAR.len() / 1024,
+            crate::kindle_usb::EMBEDDED_KPW4_ARM.len() / 1024
+        ));
+        eng
+    }
+
+    pub fn kindle_usb_snapshot(&self) -> KindleUsbState {
+        self.kindle_state
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default()
+    }
+
+    /// Background USB hot-plug monitor: the instant a Kindle is plugged in, automatically
+    /// verifies LAN IP + TCP 8766 reachability and writes synced inkcast.conf + client + Scriptlets!
+    pub fn poll_kindle_usb(&self, force_sync: bool) {
+        let mount = detect_kindle_mount();
+        let Some(mount_path) = mount else {
+            if let Ok(mut sig) = self.last_usb_sig.lock() {
+                if sig.is_some() {
+                    *sig = None;
+                    self.log("Kindle USB 已拔出 · 等待 Kindle 通过 Wi-Fi 连接...");
+                }
+            }
+            if let Ok(mut ks) = self.kindle_state.lock() {
+                *ks = KindleUsbState::default();
+            }
+            return;
+        };
+
+        let lan_ip = detect_primary_lan_ipv4()
+            .unwrap_or(self.cfg.advertise_ip)
+            .to_string();
+        let alt_ip = detect_alt_ipv4(&lan_ip).unwrap_or_default();
+        let tcp_port: u16 = self
+            .cfg
+            .tcp_bind
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(8766);
+
+        let token = match load_or_create_token(&self.cfg.token_file) {
+            Ok(t) => t,
+            Err(_) => return,
+        };
+        let token_hex: String = token.as_bytes().iter().map(|b| format!("{:02x}", b)).collect();
+        let cur_sig = format!(
+            "{}|{}|{}|{}|{}|{}",
+            mount_path.display(),
+            lan_ip,
+            alt_ip,
+            tcp_port,
+            &token_hex[..12],
+            self.is_running()
+        );
+
+        let need_sync = force_sync
+            || self
+                .last_usb_sig
+                .lock()
+                .map(|g| g.as_deref() != Some(cur_sig.as_str()))
+                .unwrap_or(true);
+        if !need_sync {
+            return;
+        }
+
+        match sync_kindle_usb(&mount_path, &lan_ip, &alt_ip, tcp_port, &token_hex, force_sync) {
+            Ok(rep) => {
+                if let Ok(mut sig) = self.last_usb_sig.lock() {
+                    *sig = Some(cur_sig);
+                }
+                let summary = if rep.net_ok {
+                    format!("Kindle USB 已同步 ({}:{} · 网络自检 OK)", lan_ip, tcp_port)
+                } else {
+                    format!("Kindle USB 已写配置 ({}:{} · 服务端启动中)", lan_ip, tcp_port)
+                };
+                if let Ok(mut ks) = self.kindle_state.lock() {
+                    *ks = KindleUsbState {
+                        mounted_path: Some(mount_path.clone()),
+                        net_ok: rep.net_ok,
+                        summary,
+                    };
+                }
+                self.log(format!(
+                    "✓ 检测到 Kindle ({}) · {} · 更新 {} 个文件 · {}",
+                    mount_path.display(),
+                    rep.net_detail,
+                    rep.updated_files,
+                    if rep.net_ok { "可安全弹出拔线" } else { "等待服务端就绪" }
+                ));
+                if let Some(hint) = rep.last_run_hint {
+                    self.log(format!("  ↳ 上次 Kindle 日志: {}", hint));
+                }
+            }
+            Err(e) => {
+                self.log(format!("✗ 自动同步 Kindle USB 失败: {}", e));
+            }
+        }
+    }
+
+    pub fn sync_kindle_now_async(self: &Arc<Self>) {
+        let eng = Arc::clone(self);
+        std::thread::spawn(move || eng.poll_kindle_usb(true));
+    }
+
+    pub fn eject_kindle_async(self: &Arc<Self>) {
+        let eng = Arc::clone(self);
+        std::thread::spawn(move || {
+            let Some(mount) = eng.kindle_usb_snapshot().mounted_path else {
+                eng.log("未检测到已挂载的 Kindle USB");
+                return;
+            };
+            eng.log(format!("正在安全弹出 Kindle ({}) ...", mount.display()));
+            match safe_eject_kindle(&mount) {
+                Ok(msg) => {
+                    eng.log(format!("✓ {}", msg));
+                    if let Ok(mut sig) = eng.last_usb_sig.lock() {
+                        *sig = None;
+                    }
+                    if let Ok(mut ks) = eng.kindle_state.lock() {
+                        *ks = KindleUsbState::default();
+                    }
+                }
+                Err(err) => eng.log(format!("✗ {}", err)),
+            }
+        });
+    }
+
+    pub fn is_running(&self) -> bool {
+        self.running.lock().map(|g| g.is_some()).unwrap_or(false)
+    }
+
+    pub fn is_starting(&self) -> bool {
+        self.starting.load(Ordering::Relaxed)
+    }
+
+    pub fn is_prebuild_running(&self) -> bool {
+        self.prebuild_running.load(Ordering::Relaxed)
+    }
+
+    pub fn log(&self, msg: impl Into<String>) {
+        let now_s = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        // UTC+8 local wall-clock HH:MM:SS fallback without extra chrono crate
+        let local_s = now_s + 8 * 3600;
+        let h = (local_s / 3600) % 24;
+        let m = (local_s / 60) % 60;
+        let s = local_s % 60;
+        let line = format!("[{:02}:{:02}:{:02}] {}", h, m, s, msg.into());
+        if let Ok(mut g) = self.logs.lock() {
+            if g.len() >= MAX_LOG_LINES {
+                g.pop_front();
+            }
+            g.push_back(line);
+        }
+    }
+
+    pub fn logs_snapshot(&self) -> Vec<String> {
+        self.logs
+            .lock()
+            .map(|g| g.iter().cloned().collect())
+            .unwrap_or_default()
+    }
+
+    pub fn collect_snapshot(&self, force_refresh: bool) -> PanelSnapshot {
+        if let Ok(g) = self.running.lock() {
+            if let Some(ref rs) = *g {
+                let snap = collect_snapshot(&rs.panel_ctx, force_refresh);
+                // Safe Fanqie Kiosk Watchdog:
+                // - Dismiss NotificationShade cleanly via swipe-up (never resets reading page).
+                // - ONLY recover from Launcher if focus stays on Launcher for 2 consecutive ticks,
+                //   and resume the existing Fanqie task (NEVER SplashActivity, which kicks reader back to Bookstore!).
+                let focus = snap.android.focused_app.as_str();
+                if snap.android.online && !focus.is_empty() {
+                    if focus.contains("NotificationShade") {
+                        self.launcher_streak.store(0, Ordering::Relaxed);
+                        let serial = self.cfg.adb_serial.clone();
+                        let ctx_ref = Arc::clone(&rs.panel_ctx);
+                        std::thread::spawn(move || {
+                            let _ = adb_cmd()
+                                .args(["-s", &serial, "shell", "input swipe 536 1350 536 100 100; cmd statusbar collapse 2>/dev/null || true"])
+                                .output();
+                            ctx_ref.invalidate_cache();
+                        });
+                    } else if focus.contains("launcher") || focus.contains("Launcher") || snap.android.fanqie_pid == "-" {
+                        let streak = self.launcher_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                        if streak >= 2 {
+                            self.launcher_streak.store(0, Ordering::Relaxed);
+                            let serial = self.cfg.adb_serial.clone();
+                            let ctx_ref = Arc::clone(&rs.panel_ctx);
+                            std::thread::spawn(move || {
+                                let _ = adb_cmd()
+                                    .args([
+                                        "-s",
+                                        &serial,
+                                        "shell",
+                                        "am force-stop com.android.launcher3 >/dev/null 2>&1 || true; am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true",
+                                    ])
+                                    .output();
+                                ctx_ref.invalidate_cache();
+                            });
+                        }
+                    } else {
+                        self.launcher_streak.store(0, Ordering::Relaxed);
+                    }
+                }
+                return snap;
+            }
+        }
+        // Offline fallback: still probe Redroid container status directly via ADB
+        let mut snap = PanelSnapshot {
+            backend: "stopped".to_string(),
+            adb_serial: self.cfg.adb_serial.clone(),
+            ..Default::default()
+        };
+        if force_refresh {
+            snap.android = probe_android_live(&self.cfg.adb_serial);
+        }
+        snap
+    }
+
+    pub fn apply_tone_preset(&self, preset: TonePreset) {
+        self.live_cfg.set_tone_preset(preset);
+        if let Ok(g) = self.running.lock() {
+            if let Some(ref rs) = *g {
+                let _ = rs.backend.sync_tone_lut(lut_bytes(preset));
+            }
+        }
+        let name = match preset {
+            TonePreset::Reading => "阅读高对比",
+            TonePreset::Standard => "标准 LUT",
+            TonePreset::DarkInvert => "夜间反色",
+        };
+        self.log(format!("✓ 切换画质色调 -> {} (已通过 CMD_LUT 同步至 Agent)", name));
+    }
+
+    pub fn start_async(self: &Arc<Self>) {
+        if self.is_running() || self.starting.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let eng = Arc::clone(self);
+        std::thread::spawn(move || {
+            let res = eng.start_blocking();
+            if let Err(e) = res {
+                eng.log(format!("✗ 启动失败: {}", e));
+            }
+            eng.starting.store(false, Ordering::SeqCst);
+        });
+    }
+
+    pub fn start_blocking(&self) -> io::Result<()> {
+        if self.is_running() {
+            return Ok(());
+        }
+        let serial = &self.cfg.adb_serial;
+        self.log(format!("正在初始化 Redroid ({}) 并拉起进程内 InkCast 服务端...", serial));
+
+        // Clean any stale standalone inkcast_server on Linux so ports 8766/8765/9766 bind cleanly
+        #[cfg(target_os = "linux")]
+        let _ = Command::new("pkill").args(["-x", "inkcast_server"]).status();
+        let _ = adb_cmd().args(["connect", serial]).output();
+        let _ = adb_cmd().args(["-s", serial, "root"]).output();
+        std::thread::sleep(Duration::from_millis(350));
+        let _ = adb_cmd().args(["connect", serial]).output();
+
+        // Verify ADB device online
+        let state_out = adb_cmd().args(["-s", serial, "get-state"]).output()?;
+        if String::from_utf8_lossy(&state_out.stdout).trim() != "device" {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!("ADB 设备 {} 未在线，请确认 Redroid 容器已启动", serial),
+            ));
+        }
+
+        // Fast idempotent display/network/IME/timezone tune:
+        // - Disable Android Private DNS (DoT) & prioritize local LAN router DNS (eliminates 3.5-5s Bookstore/chapter stalls!)
+        // - Enable visual LatinIME + show_ime_with_hard_keyboard=1 so Kindle touch keyboard always pops up!
+        // - Set Asia/Shanghai timezone & clear broken Android 12 policy_control so reading status bar is crisp & accurate!
+        let gw_dns = detect_lan_gateway_ipv4().unwrap_or_else(|| "192.168.1.1".to_string());
+        let tune_cmd = format!(
+            "ip link set eth0 mtu 1280 2>/dev/null || true; \
+             settings put global private_dns_mode off 2>/dev/null || true; \
+             ndc resolver setnetdns 100 '' {gw} 223.5.5.5 119.29.29.29 >/dev/null 2>&1 || true; \
+             setprop persist.sys.timezone Asia/Shanghai 2>/dev/null || true; \
+             wm size 1072x1448; wm density 300; \
+             settings put global window_animation_scale 0; \
+             settings put global transition_animation_scale 0; \
+             settings put global animator_duration_scale 0; \
+             settings delete global policy_control 2>/dev/null || true; \
+             cmd statusbar collapse 2>/dev/null || true; \
+             svc power stayon true; \
+             cmd deviceidle whitelist +com.dragon.read >/dev/null 2>&1 || true; \
+             pm disable-user --user 0 com.android.launcher3 >/dev/null 2>&1 || true; \
+             am force-stop com.android.launcher3 >/dev/null 2>&1 || true; \
+             pm enable --user 0 com.android.inputmethod.latin >/dev/null 2>&1 || true; \
+             ime enable com.android.inputmethod.latin/.LatinIME >/dev/null 2>&1 || true; \
+             ime enable com.android.adbkeyboard/.AdbIME >/dev/null 2>&1 || true; \
+             ime set com.android.inputmethod.latin/.LatinIME >/dev/null 2>&1 || true; \
+             settings put secure show_ime_with_hard_keyboard 1 2>/dev/null || true; \
+             pidof com.dragon.read >/dev/null 2>&1 || am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true",
+            gw = gw_dns
+        );
+        let _ = adb_cmd().args(["-s", serial, "shell", &tune_cmd]).output();
+
+        // Background zero-ms Fanqie DNS pre-warm + ByteDance telemetry block (inspired by VeraDroid vdshim):
+        // resolves Fanqie Bookstore/chapter/cover CDN domains on host and writes /etc/hosts in Redroid.
+        {
+            let ser_dns = serial.clone();
+            std::thread::spawn(move || {
+                warm_fanqie_hosts(&ser_dns);
+            });
+        }
+
+        // Extract embedded precompiled InkcastAgent DEX and push to Redroid
+        let tmp_jar = std::env::temp_dir().join("inkcast-embedded-agent.jar");
+        fs::write(&tmp_jar, EMBEDDED_AGENT_JAR)?;
+        let push_status = adb_cmd()
+            .args(["-s", serial, "push", tmp_jar.to_str().unwrap_or(""), "/data/local/tmp/inkcast-agent.jar"])
+            .output()?;
+        if !push_status.status.success() {
+            return Err(io::Error::new(io::ErrorKind::Other, "adb push embedded InkcastAgent failed"));
+        }
+
+        let agent_port: u16 = self
+            .cfg
+            .agent_listen
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(9766);
+        let _ = adb_cmd()
+            .args(["-s", serial, "reverse", "--remove", &format!("tcp:{}", agent_port)])
+            .output();
+        let _ = adb_cmd()
+            .args(["-s", serial, "reverse", &format!("tcp:{}", agent_port), &format!("tcp:{}", agent_port)])
+            .output();
+        let _ = adb_cmd()
+            .args(["-s", serial, "shell", "pkill -f '[I]nkcastAgent' >/dev/null 2>&1 || true"])
+            .output();
+
+        let token = load_or_create_token(&self.cfg.token_file)?;
+        let token_hex: String = token.as_bytes().iter().map(|b| format!("{:02x}", b)).collect();
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+
+        // Spawn InkcastAgent in Redroid right after binding the TCP accept socket on a helper thread
+        let serial_s = serial.clone();
+        let tok_s = token_hex.clone();
+        let agent_spawn = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(220));
+            adb_cmd()
+                .args([
+                    "-s",
+                    &serial_s,
+                    "shell",
+                    &format!(
+                        "CLASSPATH=/data/local/tmp/inkcast-agent.jar app_process / InkcastAgent 127.0.0.1 {} {}",
+                        agent_port, tok_s
+                    ),
+                ])
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .spawn()
+        });
+
+        let backend = RedroidAgentBackend::bind_and_wait_stoppable(
+            &self.cfg.agent_listen,
+            serial,
+            &token_hex,
+            Duration::from_secs(20),
+            Arc::clone(&stop_flag),
+        )?;
+        let agent_child = agent_spawn.join().ok().and_then(|r| r.ok());
+
+        // Push currently selected tone preset immediately
+        let cur_tone = TonePreset::from_u8(self.live_cfg.tone_preset.load(Ordering::Relaxed));
+        let _ = backend.sync_tone_lut(lut_bytes(cur_tone));
+
+        let backend_dyn: Arc<dyn AndroidBackend> = backend.clone();
+        let rate_limiter = Arc::new(Mutex::new(AuthRateLimiter::new()));
+        let tele = Arc::new(Mutex::new(Telemetry::default()));
+        let active_clients = Arc::new(AtomicUsize::new(0));
+        let panel_ctx = PanelContext::new(
+            Arc::clone(&backend_dyn),
+            Arc::clone(&tele),
+            Arc::clone(&active_clients),
+        );
+
+        let web_port: u16 = self
+            .cfg
+            .control_bind
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(8765);
+        let tcp_port: u16 = self
+            .cfg
+            .tcp_bind
+            .rsplit(':')
+            .next()
+            .and_then(|p| p.parse().ok())
+            .unwrap_or(8766);
+
+        // Local authenticated Control / Chinese-text companion API (no web UI)
+        {
+            let wb = self.cfg.control_bind.clone();
+            let be = Arc::clone(&backend_dyn);
+            let pc = Arc::clone(&panel_ctx);
+            let st = Arc::clone(&stop_flag);
+            std::thread::spawn(move || {
+                let _ = run_web_input_server_stoppable(&wb, token, be, Some(pc), st);
+            });
+        }
+
+        if self.cfg.enable_discovery {
+            let adv = self.cfg.advertise_ip;
+            std::thread::spawn(move || {
+                let _ = run_discovery_responder("0.0.0.0:8767", adv, tcp_port, web_port, token);
+            });
+        }
+
+        // Main InkCast v1 KPW4 TCP server loop (stoppable)
+        let listener = TcpListener::bind(&self.cfg.tcp_bind)?;
+        listener.set_nonblocking(true)?;
+        {
+            let be = Arc::clone(&backend_dyn);
+            let rl = Arc::clone(&rate_limiter);
+            let tl = Arc::clone(&tele);
+            let ac = Arc::clone(&active_clients);
+            let lc = Arc::clone(&self.live_cfg);
+            let st = Arc::clone(&stop_flag);
+            std::thread::spawn(move || {
+                while !st.load(Ordering::Relaxed) {
+                    let stream = match listener.accept() {
+                        Ok((s, _)) => s,
+                        Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                            std::thread::sleep(Duration::from_millis(50));
+                            continue;
+                        }
+                        Err(_) => continue,
+                    };
+                    let _ = stream.set_nonblocking(false);
+                    let peer_ip = stream
+                        .peer_addr()
+                        .map(|a| a.ip().to_string())
+                        .unwrap_or_else(|_| "unknown".to_string());
+                    let be2 = Arc::clone(&be);
+                    let rl2 = Arc::clone(&rl);
+                    let tl2 = Arc::clone(&tl);
+                    let ac2 = Arc::clone(&ac);
+                    let lc2 = Arc::clone(&lc);
+                    std::thread::spawn(move || {
+                        ac2.fetch_add(1, Ordering::Relaxed);
+                        let _ = handle_client_session_with_config(
+                            stream,
+                            peer_ip,
+                            token,
+                            web_port,
+                            RefreshProfile::Adaptive,
+                            be2,
+                            rl2,
+                            Some(tl2),
+                            Some(lc2),
+                        );
+                        ac2.fetch_sub(1, Ordering::Relaxed);
+                    });
+                }
+            });
+        }
+
+        if let Ok(mut g) = self.running.lock() {
+            *g = Some(RunningState {
+                stop_flag,
+                backend,
+                panel_ctx,
+                agent_child,
+            });
+        }
+
+        self.log(format!(
+            "✓ 进程内服务端已启动 · TCP {} · LAN 发现 {}:8767 · 4-bit Y4 RLE Agent 已连接",
+            self.cfg.tcp_bind, self.cfg.advertise_ip
+        ));
+        Ok(())
+    }
+
+    pub fn stop(&self) {
+        let taken = self.running.lock().ok().and_then(|mut g| g.take());
+        if let Some(mut rs) = taken {
+            rs.stop_flag.store(true, Ordering::SeqCst);
+            rs.backend.close_agent_stream();
+            if let Some(mut ch) = rs.agent_child.take() {
+                let _ = ch.kill();
+                let _ = ch.wait();
+            }
+            let _ = adb_cmd()
+                .args(["-s", &self.cfg.adb_serial, "shell", "pkill -f '[I]nkcastAgent' >/dev/null 2>&1 || true"])
+                .output();
+            self.log("✓ 服务已停止");
+        }
+    }
+
+    pub fn run_action_async(self: &Arc<Self>, action: String) {
+        let eng = Arc::clone(self);
+        eng.log(format!("执行操作: {} ...", action));
+        std::thread::spawn(move || {
+            if action == "debloat" {
+                // Use embedded debloat script so the binary is 100% self-contained!
+                let tmp = PathBuf::from("/tmp/inkcast-embedded-debloat.sh");
+                if fs::write(&tmp, EMBEDDED_DEBLOAT_SH).is_ok() {
+                    let res = Command::new("bash").arg(&tmp).arg(&eng.cfg.adb_serial).output();
+                    match res {
+                        Ok(o) if o.status.success() => {
+                            let tail = String::from_utf8_lossy(&o.stdout)
+                                .lines()
+                                .last()
+                                .unwrap_or("REDROID_DEBLOAT_OK")
+                                .to_string();
+                            eng.log(format!("✓ 极简去臃肿完成: {}", tail));
+                        }
+                        Ok(o) => eng.log(format!("✗ 去臃肿失败: {}", String::from_utf8_lossy(&o.stderr).trim())),
+                        Err(e) => eng.log(format!("✗ 执行异常: {}", e)),
+                    }
+                    if let Ok(g) = eng.running.lock() {
+                        if let Some(ref rs) = *g {
+                            rs.panel_ctx.invalidate_cache();
+                        }
+                    }
+                    return;
+                }
+            }
+
+            let panel_ctx = eng.running.lock().ok().and_then(|g| g.as_ref().map(|r| Arc::clone(&r.panel_ctx)));
+            if let Some(ctx) = panel_ctx {
+                let body = format!("{{\"action\":\"{}\"}}", action);
+                let (code, resp) = execute_action(&ctx, &body);
+                if code == 200 {
+                    // Extract message field simply
+                    let msg = extract_json_str(&resp, "message").unwrap_or_else(|| "操作完成".to_string());
+                    eng.log(format!("✓ {}", msg));
+                } else {
+                    let err = extract_json_str(&resp, "error").unwrap_or(resp);
+                    eng.log(format!("✗ {}", err));
+                }
+            } else {
+                eng.log("✗ 请先点击「启动服务端」");
+            }
+        });
+    }
+
+    pub fn inject_chinese_async(self: &Arc<Self>, text: String) {
+        let eng = Arc::clone(self);
+        eng.log(format!("直发中文到番茄: 「{}」", text));
+        std::thread::spawn(move || {
+            let be = eng.running.lock().ok().and_then(|g| g.as_ref().map(|r| Arc::clone(&r.backend)));
+            if let Some(backend) = be {
+                match backend.inject_utf8_text(&text) {
+                    Ok(()) => eng.log(format!("✓ 已通过进程内 InkcastAgent 注入 ({} B)", text.len())),
+                    Err(e) => eng.log(format!("✗ 注入失败: {}", e)),
+                }
+            } else {
+                let b64 = inkcast_server::backend::base64_encode(text.as_bytes());
+                let sh = format!(
+                    "PREV=$(settings get secure default_input_method); \
+                     ime enable com.android.adbkeyboard/.AdbIME >/dev/null 2>&1 || true; \
+                     ime set com.android.adbkeyboard/.AdbIME >/dev/null 2>&1 || true; \
+                     sleep 0.08; \
+                     cmd activity broadcast -a ADB_INPUT_B64 --es msg '{}' >/dev/null 2>&1 || true; \
+                     if [ -n \"$PREV\" ] && [ \"$PREV\" != \"com.android.adbkeyboard/.AdbIME\" ]; then \
+                       sleep 0.06; ime set \"$PREV\" >/dev/null 2>&1 || true; \
+                     fi",
+                    b64.replace('\'', "")
+                );
+                let res = adb_cmd()
+                    .args(["-s", &eng.cfg.adb_serial, "shell", &sh])
+                    .output();
+                match res {
+                    Ok(o) if o.status.success() => eng.log("✓ 已发送中文到番茄小说"),
+                    _ => eng.log("✗ 发送失败（请先确认服务已启动）"),
+                }
+            }
+        });
+    }
+
+    pub fn run_full_precompile_async(self: &Arc<Self>, full_aot: bool) {
+        if self.prebuild_running.swap(true, Ordering::SeqCst) {
+            self.log("预编译任务已在后台运行中...");
+            return;
+        }
+        let eng = Arc::clone(self);
+        let mode = if full_aot { "speed" } else { "speed-profile" };
+        eng.log(format!("启动优化预编译（ART AOT {} + 布局 + 本地缓存增量编译）...", mode));
+        std::thread::spawn(move || {
+            let script = eng.repo_root.join("tools/prebuild.sh");
+            let mut cmd = Command::new("bash");
+            cmd.arg(&script).arg("--serial").arg(&eng.cfg.adb_serial);
+            if full_aot {
+                cmd.arg("--full-aot");
+            }
+            match cmd.output() {
+                Ok(o) if o.status.success() => {
+                    let out = String::from_utf8_lossy(&o.stdout);
+                    for line in out.lines() {
+                        let s = line.trim();
+                        if s.starts_with("===") || s.contains("OK") || s.contains("CACHED") || s.contains("status=") {
+                            eng.log(s.to_string());
+                        }
+                    }
+                    eng.log(format!("✓ 全链路优化预编译完成 ({})", mode));
+                }
+                Ok(o) => {
+                    eng.log(format!("✗ 预编译失败: {}", String::from_utf8_lossy(&o.stderr).trim()));
+                }
+                Err(e) => eng.log(format!("✗ 无法执行 prebuild.sh: {}", e)),
+            }
+            if let Ok(g) = eng.running.lock() {
+                if let Some(ref rs) = *g {
+                    rs.panel_ctx.invalidate_cache();
+                }
+            }
+            eng.prebuild_running.store(false, Ordering::SeqCst);
+        });
+    }
+}
+
+fn adb_cmd() -> Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new("adb.exe");
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new("adb")
+    }
+}
+
+/// Detect the host's local LAN router IPv4 gateway (e.g. 192.168.1.1) so Redroid DNS resolves
+/// in ~2ms over local Wi-Fi/Ethernet instead of 400ms+ over Tailscale/overseas DNS!
+fn detect_lan_gateway_ipv4() -> Option<String> {
+    #[cfg(target_os = "linux")]
+    {
+        if let Ok(content) = fs::read_to_string("/proc/net/route") {
+            for line in content.lines().skip(1) {
+                let cols: Vec<&str> = line.split_whitespace().collect();
+                if cols.len() >= 3 && cols[1] == "00000000" && cols[0] != "tailscale0" {
+                    if let Ok(gw_le) = u32::from_str_radix(cols[2], 16) {
+                        let ip = Ipv4Addr::from(u32::from_be(gw_le));
+                        if !ip.is_unspecified() && !ip.is_loopback() {
+                            return Some(ip.to_string());
+                        }
+                    }
+                }
+            }
+        }
+    }
+    // Derive `<lan_prefix>.1` fallback from local LAN IPv4
+    let lan = detect_primary_lan_ipv4()?;
+    let oct = lan.octets();
+    Some(format!("{}.{}.{}.1", oct[0], oct[1], oct[2]))
+}
+
+/// Pre-warm Redroid `/etc/hosts` with Fanqie Bookstore/chapter/cover CDN IPs and block pure
+/// ByteDance telemetry/log endpoints (inspired by VeraDroid vdshim), eliminating 1-5s Android DNS stalls.
+fn warm_fanqie_hosts(serial: &str) {
+    use std::net::ToSocketAddrs;
+    const FANQIE_DOMAINS: &[&str] = &[
+        "novel.snssdk.com",
+        "reading.snssdk.com",
+        "is.snssdk.com",
+        "security.snssdk.com",
+        "api5-normal-sinfonlineb.fqnovel.com",
+        "api5-normal-sinfonlinec.fqnovel.com",
+        "api3-normal-sinfonlineb.fqnovel.com",
+        "api3-normal-sinfonlinec.fqnovel.com",
+        "p3-novel.byteimg.com",
+        "p6-novel.byteimg.com",
+        "p9-novel.byteimg.com",
+        "p3-reading-sign.fqnovelpic.com",
+        "p6-reading-sign.fqnovelpic.com",
+        "p9-reading-sign.fqnovelpic.com",
+        "sf3-cdn-tos.douyinstatic.com",
+        "lf3-static.bytednsdoc.com",
+        "lf6-static.bytednsdoc.com",
+    ];
+    const TELEMETRY_BLOCK: &[&str] = &[
+        "mon.snssdk.com",
+        "log.snssdk.com",
+        "mcs.snssdk.com",
+        "toblog.ctobsnssdk.com",
+    ];
+
+    let mut lines = vec![
+        "127.0.0.1 localhost".to_string(),
+        "::1 ip6-localhost".to_string(),
+    ];
+    for d in TELEMETRY_BLOCK {
+        lines.push(format!("0.0.0.0 {}", d));
+    }
+    #[cfg(not(target_os = "windows"))]
+    let gw_dns = detect_lan_gateway_ipv4();
+    for d in FANQIE_DOMAINS {
+        let mut resolved: Option<Ipv4Addr> = None;
+        #[cfg(not(target_os = "windows"))]
+        if let Some(ref gw) = gw_dns {
+            if let Ok(out) = Command::new("dig")
+                .args(["+short", "+time=2", "+tries=1", &format!("@{}", gw), d, "A"])
+                .output()
+            {
+                if out.status.success() {
+                    for ln in String::from_utf8_lossy(&out.stdout).lines() {
+                        if let Ok(ip) = ln.trim().parse::<Ipv4Addr>() {
+                            if !ip.is_loopback() && !ip.is_unspecified() {
+                                resolved = Some(ip);
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if resolved.is_none() {
+            if let Ok(addrs) = (*d, 443u16).to_socket_addrs() {
+                for sa in addrs {
+                    if let SocketAddr::V4(v4) = sa {
+                        if !v4.ip().is_loopback() && !v4.ip().is_unspecified() {
+                            resolved = Some(*v4.ip());
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if let Some(ip) = resolved {
+            lines.push(format!("{} {}", ip, d));
+        }
+    }
+    if lines.len() <= 6 {
+        return;
+    }
+    let body = lines.join("\n") + "\n";
+    let tmp = std::env::temp_dir().join("inkcast-redroid-hosts");
+    if fs::write(&tmp, body).is_ok() {
+        let _ = adb_cmd()
+            .args(["-s", serial, "push", tmp.to_str().unwrap_or(""), "/etc/hosts"])
+            .output();
+    }
+}
+
+fn detect_repo_root() -> PathBuf {
+    if let Ok(exe) = std::env::current_exe() {
+        for anc in exe.ancestors() {
+            if anc.join("tools/prebuild.sh").is_file() {
+                return anc.to_path_buf();
+            }
+        }
+    }
+    PathBuf::from("/home/aaa/Projects/v_mini2")
+}
+
+fn load_or_create_token(path: &Path) -> io::Result<Token> {
+    if let Ok(content) = fs::read_to_string(path) {
+        let s = content.trim();
+        if s.len() == 64 {
+            let mut out = [0u8; 32];
+            let mut ok = true;
+            for i in 0..32 {
+                if let Ok(b) = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16) {
+                    out[i] = b;
+                } else {
+                    ok = false;
+                    break;
+                }
+            }
+            if ok {
+                return Ok(Token(out));
+            }
+        }
+    }
+    let mut raw = [0u8; 32];
+    fill_csprng(&mut raw)?;
+    let hex: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
+    fs::write(path, format!("{}\n", hex))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
+    }
+    Ok(Token(raw))
+}
+
+fn extract_json_str(json: &str, key: &str) -> Option<String> {
+    let needle = format!("\"{}\"", key);
+    let pos = json.find(&needle)?;
+    let rest = &json[pos + needle.len()..];
+    let colon = rest.find(':')?;
+    let after = rest[colon + 1..].trim_start();
+    let val = after.strip_prefix('"')?;
+    let end = val.find('"')?;
+    Some(val[..end].to_string())
+}

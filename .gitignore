@@ -1,5 +1,11 @@
 /server/target/
+/server-app/target/
+/dist/
+/.prebuild-cache/
 /client-kpw4/build/
+/android-agent/build/
+/deploy/apks/
+/deploy/houdini-build/
 *.rle
 *.tmp
 inkcast.conf

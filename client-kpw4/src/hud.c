@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "hud.h"
+#include "hud_zh_font.h"
 #include "../../proto/inkcast_proto.h"
 
 #include <fcntl.h>
@@ -8,9 +9,11 @@
 #include <string.h>
 #include <unistd.h>
 
-/* 6 evenly spaced touch buttons across 1072px top bar (each 176px wide, 8px left margin) */
+/* 6 evenly spaced touch buttons across 1072px top bar (each 172px wide, 8px left margin) */
 static const uint16_t BTN_X0[6] = { 8u, 184u, 360u, 536u, 712u, 888u };
 static const uint16_t BTN_W = 172u;
+static const uint16_t BTN_Y0 = 16u;
+static const uint16_t BTN_H = 92u;
 
 static void fill_rect(uint8_t *y8, uint16_t x0, uint16_t y0, uint16_t w, uint16_t h, uint8_t val) {
     for (uint16_t r = 0u; r < h; ++r) {
@@ -30,47 +33,24 @@ static void draw_box(uint8_t *y8, uint16_t x0, uint16_t y0, uint16_t w, uint16_t
     }
 }
 
-/* Minimal 5x7 uppercase glyph bitmaps for clean zero-dependency HUD labels */
-static uint8_t glyph_row(char c, int r) {
-    switch (c) {
-    case 'A': { static const uint8_t g[7]={0x0E,0x11,0x11,0x1F,0x11,0x11,0x11}; return g[r]; }
-    case 'B': { static const uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x11,0x11,0x1E}; return g[r]; }
-    case 'C': { static const uint8_t g[7]={0x0E,0x11,0x10,0x10,0x10,0x11,0x0E}; return g[r]; }
-    case 'D': { static const uint8_t g[7]={0x1E,0x11,0x11,0x11,0x11,0x11,0x1E}; return g[r]; }
-    case 'E': { static const uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x1F}; return g[r]; }
-    case 'F': { static const uint8_t g[7]={0x1F,0x10,0x10,0x1E,0x10,0x10,0x10}; return g[r]; }
-    case 'G': { static const uint8_t g[7]={0x0E,0x11,0x10,0x17,0x11,0x11,0x0E}; return g[r]; }
-    case 'I': { static const uint8_t g[7]={0x0E,0x04,0x04,0x04,0x04,0x04,0x0E}; return g[r]; }
-    case 'K': { static const uint8_t g[7]={0x11,0x12,0x14,0x18,0x14,0x12,0x11}; return g[r]; }
-    case 'L': { static const uint8_t g[7]={0x10,0x10,0x10,0x10,0x10,0x10,0x1F}; return g[r]; }
-    case 'M': { static const uint8_t g[7]={0x11,0x1B,0x15,0x11,0x11,0x11,0x11}; return g[r]; }
-    case 'O': { static const uint8_t g[7]={0x0E,0x11,0x11,0x11,0x11,0x11,0x0E}; return g[r]; }
-    case 'P': { static const uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x10,0x10,0x10}; return g[r]; }
-    case 'R': { static const uint8_t g[7]={0x1E,0x11,0x11,0x1E,0x14,0x12,0x11}; return g[r]; }
-    case 'S': { static const uint8_t g[7]={0x0F,0x10,0x10,0x0E,0x01,0x01,0x1E}; return g[r]; }
-    case 'T': { static const uint8_t g[7]={0x1F,0x04,0x04,0x04,0x04,0x04,0x04}; return g[r]; }
-    case 'X': { static const uint8_t g[7]={0x11,0x11,0x0A,0x04,0x0A,0x11,0x11}; return g[r]; }
-    case '1': { static const uint8_t g[7]={0x04,0x0C,0x04,0x04,0x04,0x04,0x0E}; return g[r]; }
-    case '6': { static const uint8_t g[7]={0x0E,0x10,0x10,0x1E,0x11,0x11,0x0E}; return g[r]; }
-    case '+': { static const uint8_t g[7]={0x00,0x04,0x04,0x1F,0x04,0x04,0x00}; return g[r]; }
-    case '-': { static const uint8_t g[7]={0x00,0x00,0x00,0x1F,0x00,0x00,0x00}; return g[r]; }
-    default:  return 0u;
-    }
-}
-
-static void draw_label(uint8_t *y8, uint16_t x0, uint16_t y0, const char *s) {
-    uint16_t cx = x0;
-    for (; *s; ++s) {
-        for (int r = 0; r < 7; ++r) {
-            uint8_t bits = glyph_row(*s, r);
-            for (int c = 0; c < 5; ++c) {
-                if ((bits & (0x10u >> c)) != 0u) {
-                    fill_rect(y8, (uint16_t)(cx + (uint16_t)(c * 4)),
-                              (uint16_t)(y0 + (uint16_t)(r * 4)), 4u, 4u, 0x00u);
+/* Blit pre-rendered 1-bit Chinese Noto Sans CJK Bold bitmap centered in button (IDIV=0) */
+static void draw_bmp_centered(uint8_t *y8, uint16_t bx, uint16_t by, uint16_t bw, uint16_t bh,
+                              const ink_hud_bmp_t *bmp, uint8_t ink) {
+    uint16_t ox = (bw > bmp->w) ? (uint16_t)(bx + ((bw - bmp->w) >> 1)) : bx;
+    uint16_t oy = (bh > bmp->h) ? (uint16_t)(by + ((bh - bmp->h) >> 1)) : by;
+    for (uint16_t r = 0u; r < bmp->h; ++r) {
+        uint16_t py = (uint16_t)(oy + r);
+        if (py >= INKCAST_GRID_H) break;
+        const uint8_t *src_row = bmp->bits + (size_t)r * (size_t)bmp->stride;
+        uint8_t *dst_row = y8 + (size_t)py * INKCAST_GRID_W;
+        for (uint16_t c = 0u; c < bmp->w; ++c) {
+            if ((src_row[c >> 3] & (uint8_t)(0x80u >> (c & 7u))) != 0u) {
+                uint16_t px = (uint16_t)(ox + c);
+                if (px < INKCAST_GRID_W) {
+                    dst_row[px] = ink;
                 }
             }
         }
-        cx = (uint16_t)(cx + 24u);
     }
 }
 
@@ -87,12 +67,30 @@ void ink_hud_open(ink_hud_t *h, uint8_t *shadow_y8) {
     fill_rect(shadow_y8, 0u, 0u, INKCAST_GRID_W, INK_HUD_HEIGHT, 0xF0u);
     fill_rect(shadow_y8, 0u, (uint16_t)(INK_HUD_HEIGHT - 4u), INKCAST_GRID_W, 4u, 0x00u);
 
-    const char *mode_lbl = (h->mode == 1u) ? "FAST" : (h->mode == 2u ? "CRISP" : "ADAPT");
-    const char *labels[6] = { "GC16", "BL-", "BL+", mode_lbl, "BACK", "EXIT" };
+    const ink_hud_bmp_t *mode_bmp =
+        (h->mode == 1u) ? &HUD_LBL_Y1 :
+        (h->mode == 2u) ? &HUD_LBL_FAST :
+        (h->mode == 3u) ? &HUD_LBL_CRISP : &HUD_LBL_ADAPT;
+    const ink_hud_bmp_t *bmps[6] = {
+        &HUD_LBL_GC16, &HUD_LBL_BL_DN, &HUD_LBL_BL_UP, mode_bmp, &HUD_LBL_BACK, &HUD_LBL_EXIT
+    };
     for (int i = 0; i < 6; ++i) {
-        draw_box(shadow_y8, BTN_X0[i], 16u, BTN_W, 92u, 0x00u, 0xFFu);
-        draw_label(shadow_y8, (uint16_t)(BTN_X0[i] + 20u), 48u, labels[i]);
+        /* High-contrast solid black button with crisp white Chinese text for "回Kindle" */
+        if (i == 5) {
+            draw_box(shadow_y8, BTN_X0[i], BTN_Y0, BTN_W, BTN_H, 0x00u, 0x00u);
+            draw_bmp_centered(shadow_y8, BTN_X0[i], BTN_Y0, BTN_W, BTN_H, bmps[i], 0xFFu);
+        } else {
+            draw_box(shadow_y8, BTN_X0[i], BTN_Y0, BTN_W, BTN_H, 0x00u, 0xFFu);
+            draw_bmp_centered(shadow_y8, BTN_X0[i], BTN_Y0, BTN_W, BTN_H, bmps[i], 0x00u);
+        }
     }
+}
+
+void ink_hud_on_remote_frame(ink_hud_t *h, uint8_t *shadow_y8) {
+    if (!h || !h->visible || !shadow_y8) return;
+    /* Preserve fresh remote pixels underneath the HUD before re-compositing the HUD bar */
+    memcpy(h->saved_top, shadow_y8, (size_t)INKCAST_GRID_W * INK_HUD_HEIGHT);
+    ink_hud_open(h, shadow_y8);
 }
 
 void ink_hud_close(ink_hud_t *h, uint8_t *shadow_y8) {

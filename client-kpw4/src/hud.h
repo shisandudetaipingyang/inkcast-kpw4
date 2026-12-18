@@ -22,13 +22,14 @@ typedef enum {
 
 typedef struct {
     int     visible;
-    uint8_t mode;       /* 0=Adaptive, 1=Fast, 2=Crisp */
+    uint8_t mode;       /* 0=ADAPT(DU4), 1=Y1(UltraLite), 2=FAST, 3=CRISP */
     int     frontlight; /* 0..24 */
     uint8_t saved_top[1072 * INK_HUD_HEIGHT];
 } ink_hud_t;
 
 void ink_hud_init(ink_hud_t *h);
 void ink_hud_open(ink_hud_t *h, uint8_t *shadow_y8);
+void ink_hud_on_remote_frame(ink_hud_t *h, uint8_t *shadow_y8);
 void ink_hud_close(ink_hud_t *h, uint8_t *shadow_y8);
 ink_hud_action_t ink_hud_hit(const ink_hud_t *h, uint16_t x, uint16_t y);
 void ink_hud_adjust_frontlight(ink_hud_t *h, int delta, int dry_run);

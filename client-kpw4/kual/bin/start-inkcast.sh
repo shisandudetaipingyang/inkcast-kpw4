@@ -10,6 +10,7 @@ RUN_DIR="/var/tmp/inkcast-run"
 SNAP_DIR="/var/local/inkcast"
 
 HOST=""
+ALT_HOST=""
 PORT="8766"
 TOKEN_HEX=""
 if [ -f "$CONF" ]; then
@@ -26,7 +27,9 @@ if [ "${1:-}" = "--probe" ]; then
     chmod 755 "$RUN_DIR/kpw4-probe"
     cd / || exit 1
     "$RUN_DIR/kpw4-probe" > "$SNAP_DIR/probe_report.json" 2>&1
-    exit $?
+    rc=$?
+    cp -f "$SNAP_DIR/probe_report.json" "$HERE/probe_report.json" 2>/dev/null || true
+    exit $rc
 fi
 
 if [ -z "$TOKEN_HEX" ]; then
@@ -44,25 +47,40 @@ RESTORED=0
 restore_kindle() {
     if [ "$RESTORED" -eq 0 ]; then
         RESTORED=1
-        killall -CONT cvm awesome Xorg 2>/dev/null || true
+        killall -CONT awesome cvm 2>/dev/null || true
         lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true
+        sleep 0.3
+        lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home 2>/dev/null || true
     fi
 }
 trap restore_kindle EXIT INT TERM HUP
 
+sleep 1
+# Ensure Kindle Wi-Fi is awake and has an IPv4 address (especially after wake from sleep)
+lipc-set-prop com.lab126.cmd wirelessEnable 1 2>/dev/null || true
 lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null || true
-killall -STOP cvm awesome Xorg 2>/dev/null || true
+for _w in 1 2 3 4 5 6; do
+    if ip -4 addr show wlan0 2>/dev/null | grep -q 'inet '; then
+        break
+    fi
+    sleep 0.5
+done
+killall -STOP awesome cvm 2>/dev/null || true
 
 ARGS="--token-hex $TOKEN_HEX --port $PORT --snapshot $SNAP_DIR/last_frame.rle"
 if [ -n "$HOST" ]; then
     ARGS="$ARGS --host $HOST"
+fi
+if [ -n "$ALT_HOST" ]; then
+    ARGS="$ARGS --alt-host $ALT_HOST"
 fi
 if [ "${1:-}" = "--discover" ] || [ -z "$HOST" ]; then
     ARGS="$ARGS --discover"
 fi
 
 # shellcheck disable=SC2086
-"$RUN_DIR/inkcast-kpw4" $ARGS
+"$RUN_DIR/inkcast-kpw4" $ARGS > "$RUN_DIR/inkcast.log" 2>&1
 rc=$?
 restore_kindle
+cp -f "$RUN_DIR/inkcast.log" "$HERE/last_run.log" 2>/dev/null || true
 exit $rc

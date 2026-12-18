@@ -3,10 +3,17 @@
 # Pin the exact image digest from `docker pull redroid/redroid:12.0.0-latest` in production.
 services:
   redroid-fanqie:
-    image: redroid/redroid:12.0.0-latest
+    image: inkcast-redroid:12.0.0-houdini
+    build:
+      context: ./houdini-build
+      dockerfile: Dockerfile
     container_name: inkcast-redroid-main
     privileged: true
     restart: unless-stopped
+    # Use Docker's default bridge (docker0: 172.17.0.0/16), which Tailscale table 52
+    # already bypasses (`throw 172.17.0.0/16`), giving Redroid an isolated eth0 + DNS
+    # so Android ConnectivityManager is online and netd never mutates host ip rules.
+    network_mode: bridge
     ports:
       - "127.0.0.1:5550:5555"
     volumes:
@@ -15,10 +22,21 @@ services:
       - androidboot.redroid_width=1072
       - androidboot.redroid_height=1448
       - androidboot.redroid_dpi=300
-      - androidboot.redroid_fps=30
+      - androidboot.redroid_fps=15
       - androidboot.redroid_gpu_mode=guest
+      - androidboot.redroid_net_ndns=2
+      - androidboot.redroid_net_dns1=192.168.1.1
+      - androidboot.redroid_net_dns2=223.5.5.5
+      - persist.sys.timezone=Asia/Shanghai
+      - persist.logd.size=256K
+      - ro.product.cpu.abilist=x86_64,arm64-v8a,x86,armeabi-v7a,armeabi
+      - ro.product.cpu.abilist64=x86_64,arm64-v8a
+      - ro.product.cpu.abilist32=x86,armeabi-v7a,armeabi
+      - ro.dalvik.vm.isa.arm=x86
+      - ro.dalvik.vm.isa.arm64=x86_64
       - ro.enable.native.bridge.exec=1
-      - ro.dalvik.vm.native.bridge=libndk_translation.so
+      - ro.enable.native.bridge.exec64=1
+      - ro.dalvik.vm.native.bridge=libhoudini.so
 
 volumes:
   redroid_data:

@@ -3,6 +3,7 @@ pub mod backend;
 pub mod discovery;
 pub mod lut_v1;
 pub mod lz4_block;
+pub mod panel;
 pub mod pipeline;
 pub mod proto;
 pub mod scheduler;
