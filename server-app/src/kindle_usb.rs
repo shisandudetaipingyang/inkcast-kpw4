@@ -90,10 +90,28 @@ pub fn detect_alt_ipv4(primary: &str) -> Option<String> {
         .output()
         .ok()?;
     let text = String::from_utf8_lossy(&out.stdout);
+    let mut skip_adapter = false;
     for line in text.lines() {
+        let trimmed = line.trim_end();
+        if !trimmed.is_empty() && !trimmed.starts_with(char::is_whitespace) && trimmed.ends_with(':') {
+            let lower = trimmed.to_ascii_lowercase();
+            skip_adapter = lower.contains("vethernet")
+                || lower.contains("wsl")
+                || lower.contains("hyper-v")
+                || lower.contains("docker")
+                || lower.contains("vmware")
+                || lower.contains("virtualbox")
+                || lower.contains("loopback")
+                || lower.contains("npcap");
+            continue;
+        }
+        if skip_adapter {
+            continue;
+        }
         if line.contains("IPv4") || line.contains("IP Address") {
             if let Some((_, rhs)) = line.rsplit_once(':') {
-                let ip = rhs.trim().trim_end_matches("(Preferred)").trim();
+                // Works across all Windows locales: strips "(Preferred)", "(首选)", etc.
+                let ip = rhs.trim().split('(').next().unwrap_or("").trim();
                 if let Ok(v4) = ip.parse::<Ipv4Addr>() {
                     if !v4.is_loopback() && ip != primary && !ip.starts_with("169.254.") {
                         return Some(ip.to_string());

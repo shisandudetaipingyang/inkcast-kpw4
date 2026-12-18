@@ -491,7 +491,7 @@ int main(int argc, char **argv) {
     }
 
     /* On real Kindle hardware exit, perform a clean full-white GC16 wipe so Fanqie vanishes before Home repaints */
-    if (!dry_run && sim_turns == 0) {
+    if (!dry_run && sim_turns == 0 && g_epdc_ptr != NULL && epdc.fb_wc != NULL) {
         for (int wait_i = 0; wait_i < 25 && ink_epdc_is_busy(&epdc); ++wait_i) {
             ink_epdc_done_t d;
             (void)ink_epdc_poll_done(&epdc, &d);

@@ -223,10 +223,17 @@ entry.s-entry {
             .unwrap_or_default();
         let running = ui.engine.is_running();
         let starting = ui.engine.is_starting();
+        let stopping = ui.engine.is_stopping();
         let usb = ui.engine.kindle_usb_snapshot();
 
         // 1. Service state label + start/stop button
-        if running {
+        if stopping {
+            set_label(ui.lbl_status, "● 正在停止...");
+            remove_css(ui.lbl_status, "status-ok");
+            add_css(ui.lbl_status, "status-warn");
+            let s = cstr("停止中...");
+            gtk_button_set_label(ui.btn_toggle, s.as_ptr());
+        } else if running {
             set_label(ui.lbl_status, "● 正在运行");
             remove_css(ui.lbl_status, "status-warn");
             add_css(ui.lbl_status, "status-ok");
@@ -255,9 +262,9 @@ entry.s-entry {
                 add_css(ui.btn_toggle, "s-primary");
             }
         }
-        gtk_widget_set_sensitive(ui.btn_toggle, if starting { 0 } else { 1 });
-        gtk_widget_set_sensitive(ui.btn_gc16, if running { 1 } else { 0 });
-        gtk_widget_set_sensitive(ui.btn_fanqie, if running { 1 } else { 0 });
+        gtk_widget_set_sensitive(ui.btn_toggle, if starting || stopping { 0 } else { 1 });
+        gtk_widget_set_sensitive(ui.btn_gc16, if running && !stopping { 1 } else { 0 });
+        gtk_widget_set_sensitive(ui.btn_fanqie, if running && !stopping { 1 } else { 0 });
 
         // 2. Plain-language Kindle connection status
         let kindle_txt = if snap.active_clients > 0 {
@@ -415,8 +422,8 @@ entry.s-entry {
             let eng = Arc::clone(&engine);
             connect_clicked(btn_toggle, Box::new(move || {
                 if eng.is_running() {
-                    eng.stop();
-                } else {
+                    eng.stop_async();
+                } else if !eng.is_stopping() {
                     eng.start_async();
                 }
             }));

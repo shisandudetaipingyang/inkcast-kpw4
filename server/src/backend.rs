@@ -6,7 +6,40 @@ use std::net::{TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
+
+/// Construct a platform-aware `adb` `Command`:
+/// - Prefers an `adb`/`adb.exe` bundled beside the current executable, falling back to `PATH`.
+/// - On Windows, applies `CREATE_NO_WINDOW` so background polling never flashes console windows.
+pub fn adb_command() -> Command {
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let exe_adb = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("adb.exe")))
+            .filter(|p| p.is_file());
+        let mut cmd = match exe_adb {
+            Some(path) => Command::new(path),
+            None => Command::new("adb.exe"),
+        };
+        cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        let exe_adb = std::env::current_exe()
+            .ok()
+            .and_then(|p| p.parent().map(|d| d.join("adb")))
+            .filter(|p| p.is_file());
+        match exe_adb {
+            Some(path) => Command::new(path),
+            None => Command::new("adb"),
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum FrameColorSpace {
@@ -161,6 +194,8 @@ pub struct RedroidAgentBackend {
     active_lut: Arc<Mutex<[u8; 256]>>,
     latest: Arc<(Mutex<LatestSlot>, Condvar)>,
     counters: Arc<AgentCounters>,
+    stop_flag: Arc<AtomicBool>,
+    rx_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
 fn authenticate_agent_stream(
@@ -505,7 +540,7 @@ impl RedroidAgentBackend {
         let stop_bg = Arc::clone(&stop);
 
         // Single owner thread drives current agent RX, then loops accepting hot-reconnecting agents!
-        std::thread::spawn(move || {
+        let rx_handle = std::thread::spawn(move || {
             let mut y8_canvas = vec![0xFFu8; FRAME_PIXELS];
             let mut rle_scratch = Vec::with_capacity(GRID_W as usize * BAND_HEIGHT + 64);
             let mut y4_scratch = Vec::with_capacity((GRID_W as usize / 2) * BAND_HEIGHT);
@@ -531,7 +566,7 @@ impl RedroidAgentBackend {
                 let mut next = match listener.accept() {
                     Ok((s, _)) => s,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
-                        std::thread::sleep(Duration::from_millis(120));
+                        std::thread::sleep(Duration::from_millis(40));
                         continue;
                     }
                     Err(_) => break,
@@ -575,13 +610,21 @@ impl RedroidAgentBackend {
             active_lut,
             latest,
             counters,
+            stop_flag: stop,
+            rx_thread: Mutex::new(Some(rx_handle)),
         }))
     }
 
     pub fn close_agent_stream(&self) {
+        self.stop_flag.store(true, Ordering::Relaxed);
         if let Ok(mut g) = self.agent_stream.lock() {
             if let Some(s) = g.take() {
                 let _ = s.shutdown(std::net::Shutdown::Both);
+            }
+        }
+        if let Ok(mut g) = self.rx_thread.lock() {
+            if let Some(h) = g.take() {
+                let _ = h.join();
             }
         }
     }
@@ -645,7 +688,7 @@ impl AndroidBackend for RedroidAgentBackend {
                 // so a slow ADB daemon never stalls the KPW4 session event loop.
                 let serial = self.adb_serial.clone();
                 std::thread::spawn(move || {
-                    let _ = Command::new("adb")
+                    let _ = adb_command()
                         .args([
                             "-s",
                             &serial,
@@ -690,7 +733,7 @@ impl AndroidBackend for RedroidAgentBackend {
             }
         }
         // Fallback path: native `cmd activity broadcast` via ADB
-        let status = Command::new("adb")
+        let status = adb_command()
             .args([
                 "-s",
                 &self.adb_serial,

@@ -166,6 +166,18 @@ fn maybe_sleep_backend(backend: &Arc<dyn AndroidBackend>, active_clients: &Optio
     }
 }
 
+fn finish_session(
+    backend: &Arc<dyn AndroidBackend>,
+    active_clients: &Option<Arc<AtomicUsize>>,
+    telemetry_out: &Option<Arc<Mutex<Telemetry>>>,
+    tele: &Telemetry,
+) {
+    maybe_sleep_backend(backend, active_clients);
+    if let Some(ref out) = telemetry_out {
+        *out.lock().unwrap_or_else(|e| e.into_inner()) = tele.clone();
+    }
+}
+
 fn read_wire_frame(stream: &mut TcpStream, authenticated: bool) -> Result<Vec<u8>, (io::Error, Option<ProtoError>)> {
     let mut hdr_buf = [0u8; HEADER_SIZE];
     if let Err(e) = stream.read_exact(&mut hdr_buf) {
@@ -560,10 +572,17 @@ pub fn handle_client_session_managed(
                         }
                         MsgType::Ping => {
                             if payload.len() == 8 {
-                                let pong = codec
-                                    .encode_frame(MsgType::Pong, 0, &payload)
-                                    .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
-                                write_all_blocking(&mut stream, &pong)?;
+                                let pong = match codec.encode_frame(MsgType::Pong, 0, &payload) {
+                                    Ok(f) => f,
+                                    Err(e) => {
+                                        finish_session(&backend, &active_clients, &telemetry_out, &tele);
+                                        return Err(io::Error::new(io::ErrorKind::Other, format!("{:?}", e)));
+                                    }
+                                };
+                                if let Err(e) = write_all_blocking(&mut stream, &pong) {
+                                    finish_session(&backend, &active_clients, &telemetry_out, &tele);
+                                    return Err(e);
+                                }
                             }
                         }
                         MsgType::Pong => {
@@ -741,26 +760,29 @@ pub fn handle_client_session_managed(
                     let enc_us = t_enc.elapsed().as_micros() as u32;
 
                     pay_buf.clear();
-                    let meta_bytes = delta
-                        .meta
-                        .encode()
-                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)))?;
+                    let meta_bytes = match delta.meta.encode() {
+                        Ok(b) => b,
+                        Err(e) => {
+                            finish_session(&backend, &active_clients, &telemetry_out, &tele);
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)));
+                        }
+                    };
                     pay_buf.extend_from_slice(&meta_bytes);
                     pay_buf.extend_from_slice(&delta.body);
                     let flags = if keyframe_flag { FLAG_KEYFRAME } else { 0 };
                     let wire = match codec.encode_frame(MsgType::FrameDelta, flags, &pay_buf) {
                         Ok(w) => w,
                         Err(ProtoError::RekeyRequired) => {
-                            maybe_sleep_backend(&backend, &active_clients);
+                            finish_session(&backend, &active_clients, &telemetry_out, &tele);
                             return Ok(());
                         }
                         Err(e) => {
-                            maybe_sleep_backend(&backend, &active_clients);
+                            finish_session(&backend, &active_clients, &telemetry_out, &tele);
                             return Err(io::Error::new(io::ErrorKind::Other, format!("{:?}", e)));
                         }
                     };
                     if let Err(e) = write_all_blocking(&mut stream, &wire) {
-                        maybe_sleep_backend(&backend, &active_clients);
+                        finish_session(&backend, &active_clients, &telemetry_out, &tele);
                         return Err(e);
                     }
                     sched.mark_sent(Instant::now());

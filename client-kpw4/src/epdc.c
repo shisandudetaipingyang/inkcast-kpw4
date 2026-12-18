@@ -531,7 +531,7 @@ int ink_epdc_submit_tiles(ink_epdc_t *e, const uint8_t *shadow_y8,
                           const ink_tile_mask_t *dirty_mask,
                           uint16_t x0, uint16_t y0, uint16_t w, uint16_t h,
                           uint8_t wfm, uint32_t frame_id, int full_flash) {
-    if (!e || !shadow_y8 || w == 0u || h == 0u) return -EINVAL;
+    if (!e || !e->fb_wc || !shadow_y8 || w == 0u || h == 0u) return -EINVAL;
     if ((uint32_t)x0 + w > INKCAST_GRID_W || (uint32_t)y0 + h > INKCAST_GRID_H) return -EINVAL;
     /* Strict write barrier: NEVER touch /dev/fb0 while an update is in flight */
     if (ink_epdc_is_busy(e)) return -EBUSY;

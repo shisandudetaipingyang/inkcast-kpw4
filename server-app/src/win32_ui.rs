@@ -7,6 +7,7 @@ use crate::kindle_usb::detect_primary_lan_ipv4;
 use inkcast_server::panel::PanelSnapshot;
 use inkcast_server::pipeline::TonePreset;
 use std::ffi::c_void;
+use std::net::Ipv4Addr;
 use std::ptr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -39,6 +40,14 @@ struct WNDCLASSW {
 }
 
 #[repr(C)]
+struct RECT {
+    left: i32,
+    top: i32,
+    right: i32,
+    bottom: i32,
+}
+
+#[repr(C)]
 struct POINT {
     x: i32,
     y: i32,
@@ -62,6 +71,8 @@ extern "system" {
 #[link(name = "user32")]
 extern "system" {
     fn RegisterClassW(lp_wnd_class: *const WNDCLASSW) -> u16;
+    fn UnregisterClassW(lp_class_name: *const u16, h_instance: HINSTANCE) -> i32;
+    fn AdjustWindowRect(lp_rect: *mut RECT, dw_style: u32, b_menu: i32) -> i32;
     fn CreateWindowExW(
         dw_ex_style: u32,
         lp_class_name: *const u16,
@@ -169,11 +180,10 @@ struct UiTextCache {
 struct WinApp {
     engine: Arc<ServerEngine>,
     latest_snap: Arc<Mutex<PanelSnapshot>>,
+    cached_lan_ip: Arc<Mutex<Ipv4Addr>>,
     stop_bg: Arc<AtomicBool>,
     cache: Mutex<UiTextCache>,
     bg_brush: usize,
-    font_big: usize,
-    font_ui: usize,
     lbl_status: usize,
     lbl_kindle: usize,
     lbl_addr: usize,
@@ -227,10 +237,14 @@ unsafe fn refresh_ui() {
         .unwrap_or_default();
     let running = app.engine.is_running();
     let starting = app.engine.is_starting();
+    let stopping = app.engine.is_stopping();
     let usb = app.engine.kindle_usb_snapshot();
 
     let mut cache = app.cache.lock().unwrap_or_else(|e| e.into_inner());
-    if running {
+    if stopping {
+        set_text_if_changed(app.lbl_status, &mut cache.status, "● 正在停止...");
+        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "停止中...");
+    } else if running {
         set_text_if_changed(app.lbl_status, &mut cache.status, "● 正在运行");
         set_text_if_changed(app.btn_toggle, &mut cache.toggle, "停止服务");
     } else if starting {
@@ -240,9 +254,9 @@ unsafe fn refresh_ui() {
         set_text_if_changed(app.lbl_status, &mut cache.status, "○ 未启动");
         set_text_if_changed(app.btn_toggle, &mut cache.toggle, "启动服务");
     }
-    EnableWindow(app.btn_toggle as HWND, if starting { 0 } else { 1 });
-    EnableWindow(app.btn_gc16 as HWND, if running { 1 } else { 0 });
-    EnableWindow(app.btn_fanqie as HWND, if running { 1 } else { 0 });
+    EnableWindow(app.btn_toggle as HWND, if starting || stopping { 0 } else { 1 });
+    EnableWindow(app.btn_gc16 as HWND, if running && !stopping { 1 } else { 0 });
+    EnableWindow(app.btn_fanqie as HWND, if running && !stopping { 1 } else { 0 });
 
     let kindle_txt = if snap.active_clients > 0 {
         format!("Kindle 已连接（{} 台设备正在看书）", snap.active_clients)
@@ -259,7 +273,11 @@ unsafe fn refresh_ui() {
     };
     set_text_if_changed(app.lbl_kindle, &mut cache.kindle, &kindle_txt);
 
-    let ip = detect_primary_lan_ipv4().unwrap_or(app.engine.cfg.advertise_ip);
+    let ip = app
+        .cached_lan_ip
+        .lock()
+        .map(|g| *g)
+        .unwrap_or(app.engine.cfg.advertise_ip);
     set_text_if_changed(app.lbl_addr, &mut cache.addr, &format!("本机局域网地址：{}", ip));
 
     let lite = app.engine.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
@@ -318,12 +336,17 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
         }
         WM_COMMAND => {
             let id = wparam & 0xFFFF;
+            let notify_code = (wparam >> 16) & 0xFFFF;
+            // Ignore EDIT notifications (EN_CHANGE/EN_UPDATE/etc.); only handle BN_CLICKED (0)
+            if notify_code != 0 {
+                return 0;
+            }
             if let Some(app) = WIN_APP.get() {
                 match id {
                     ID_BTN_TOGGLE => {
                         if app.engine.is_running() {
-                            app.engine.stop();
-                        } else {
+                            app.engine.stop_async();
+                        } else if !app.engine.is_stopping() {
                             app.engine.start_async();
                         }
                     }
@@ -370,10 +393,6 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             KillTimer(hwnd, TIMER_REFRESH);
             if let Some(app) = WIN_APP.get() {
                 app.stop_bg.store(true, Ordering::Relaxed);
-                app.engine.stop();
-                DeleteObject(app.font_big as *mut c_void);
-                DeleteObject(app.font_ui as *mut c_void);
-                DeleteObject(app.bg_brush as *mut c_void);
             }
             PostQuitMessage(0);
             0
@@ -401,16 +420,24 @@ pub fn run(engine: Arc<ServerEngine>) {
         };
         RegisterClassW(&wc);
 
+        let style = WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE;
+        let mut wr = RECT {
+            left: 0,
+            top: 0,
+            right: 504,
+            bottom: 384,
+        };
+        AdjustWindowRect(&mut wr, style, 0);
         let title = to_wide("InkCast 番茄阅读助手 (Windows)");
         let hwnd = CreateWindowExW(
             0,
             class_name.as_ptr(),
             title.as_ptr(),
-            WS_OVERLAPPED | WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX | WS_VISIBLE,
+            style,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
-            520,
-            420,
+            wr.right - wr.left,
+            wr.bottom - wr.top,
             ptr::null_mut(),
             ptr::null_mut(),
             hinst,
@@ -497,10 +524,14 @@ pub fn run(engine: Arc<ServerEngine>) {
         let lbl_hint = mk_static("提示：上方输入框可输入中文直接发送到 Kindle 搜索框", 22, 338, 460, 24, font_ui);
 
         let latest_snap = Arc::new(Mutex::new(PanelSnapshot::default()));
+        let cached_lan_ip = Arc::new(Mutex::new(
+            detect_primary_lan_ipv4().unwrap_or(engine.cfg.advertise_ip),
+        ));
         let stop_bg = Arc::new(AtomicBool::new(false));
         {
             let eng = Arc::clone(&engine);
             let sn = Arc::clone(&latest_snap);
+            let ip_slot = Arc::clone(&cached_lan_ip);
             let sb = Arc::clone(&stop_bg);
             std::thread::spawn(move || {
                 while !sb.load(Ordering::Relaxed) {
@@ -508,6 +539,11 @@ pub fn run(engine: Arc<ServerEngine>) {
                     let cur = eng.collect_snapshot(false);
                     if let Ok(mut g) = sn.lock() {
                         *g = cur;
+                    }
+                    if let Some(ip) = detect_primary_lan_ipv4() {
+                        if let Ok(mut g) = ip_slot.lock() {
+                            *g = ip;
+                        }
                     }
                     std::thread::sleep(Duration::from_millis(1200));
                 }
@@ -517,11 +553,10 @@ pub fn run(engine: Arc<ServerEngine>) {
         let _ = WIN_APP.set(WinApp {
             engine: Arc::clone(&engine),
             latest_snap,
-            stop_bg,
+            cached_lan_ip,
+            stop_bg: Arc::clone(&stop_bg),
             cache: Mutex::new(UiTextCache::default()),
             bg_brush: bg_brush as usize,
-            font_big: font_big as usize,
-            font_ui: font_ui as usize,
             lbl_status,
             lbl_kindle,
             lbl_addr,
@@ -557,5 +592,13 @@ pub fn run(engine: Arc<ServerEngine>) {
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }
+
+        // Clean shutdown & GDI teardown AFTER window destruction and UnregisterClassW (zero GDI UAF)
+        stop_bg.store(true, Ordering::Relaxed);
+        engine.stop();
+        UnregisterClassW(class_name.as_ptr(), hinst);
+        DeleteObject(font_big as *mut c_void);
+        DeleteObject(font_ui as *mut c_void);
+        DeleteObject(bg_brush as *mut c_void);
     }
 }

@@ -1,7 +1,15 @@
 use std::env;
 use std::fs;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::Command;
+
+fn copy_lf_normalized(src: &Path, dst: &Path) {
+    let raw = fs::read_to_string(src)
+        .unwrap_or_else(|e| panic!("failed to read {}: {}", src.display(), e));
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "");
+    fs::write(dst, normalized)
+        .unwrap_or_else(|e| panic!("failed to write {}: {}", dst.display(), e));
+}
 
 fn main() {
     let manifest_dir = PathBuf::from(env::var("CARGO_MANIFEST_DIR").unwrap());
@@ -32,11 +40,27 @@ fn main() {
         println!("cargo:rerun-if-changed={}", p.display());
     }
 
-    let need_agent_build = match (fs::metadata(&agent_src), fs::metadata(&agent_jar)) {
-        (Ok(sm), Ok(jm)) => sm.modified().ok() > jm.modified().ok(),
-        _ => true,
+    println!("cargo:rerun-if-env-changed=INKCAST_USE_PREBUILT");
+    let use_prebuilt = env::var("INKCAST_USE_PREBUILT").ok().as_deref() == Some("1");
+    let host_windows = cfg!(target_os = "windows");
+
+    let need_agent_build = if !agent_jar.is_file() {
+        true
+    } else if use_prebuilt || host_windows {
+        false
+    } else {
+        match (fs::metadata(&agent_src), fs::metadata(&agent_jar)) {
+            (Ok(sm), Ok(jm)) => sm.modified().ok() > jm.modified().ok(),
+            _ => true,
+        }
     };
     if need_agent_build {
+        if host_windows {
+            panic!(
+                "missing prebuilt {} (build android-agent on Linux/CI first or place inkcast-agent.jar there)",
+                agent_jar.display()
+            );
+        }
         let status = Command::new("bash")
             .arg(&agent_build_sh)
             .status()
@@ -45,6 +69,13 @@ fn main() {
     }
 
     if !kpw4_arm.is_file() || !kpw4_probe.is_file() {
+        if host_windows {
+            panic!(
+                "missing prebuilt Kindle ARMv7 binaries ({} / {}); build client-kpw4 on Linux/CI first",
+                kpw4_arm.display(),
+                kpw4_probe.display()
+            );
+        }
         let status = Command::new("make")
             .args(["-C", root.join("client-kpw4").to_str().unwrap(), "all"])
             .status()
@@ -54,18 +85,14 @@ fn main() {
 
     fs::copy(&agent_jar, out_dir.join("inkcast-agent.jar"))
         .expect("failed to copy inkcast-agent.jar into OUT_DIR");
-    fs::copy(&debloat_sh, out_dir.join("debloat-redroid.sh"))
-        .expect("failed to copy debloat-redroid.sh into OUT_DIR");
+    copy_lf_normalized(&debloat_sh, &out_dir.join("debloat-redroid.sh"));
     fs::copy(&kpw4_arm, out_dir.join("inkcast-kpw4-arm"))
         .expect("failed to copy inkcast-kpw4-arm into OUT_DIR");
     fs::copy(&kpw4_probe, out_dir.join("kpw4-probe-arm"))
         .expect("failed to copy kpw4-probe-arm into OUT_DIR");
-    fs::copy(&kpw4_start_sh, out_dir.join("start-inkcast.sh"))
-        .expect("failed to copy start-inkcast.sh into OUT_DIR");
-    fs::copy(&kpw4_config_xml, out_dir.join("config.xml"))
-        .expect("failed to copy config.xml into OUT_DIR");
-    fs::copy(&kpw4_menu_json, out_dir.join("menu.json"))
-        .expect("failed to copy menu.json into OUT_DIR");
+    copy_lf_normalized(&kpw4_start_sh, &out_dir.join("start-inkcast.sh"));
+    copy_lf_normalized(&kpw4_config_xml, &out_dir.join("config.xml"));
+    copy_lf_normalized(&kpw4_menu_json, &out_dir.join("menu.json"));
 
     let target_os = env::var("CARGO_CFG_TARGET_OS").unwrap_or_else(|_| "linux".to_string());
     if target_os == "windows" {

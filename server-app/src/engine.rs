@@ -5,7 +5,7 @@ use crate::kindle_usb::{
     sync_kindle_usb, KindleUsbState,
 };
 use inkcast_server::auth::{default_token_path, load_or_create_token_file, AuthRateLimiter};
-use inkcast_server::backend::{AndroidBackend, RedroidAgentBackend};
+use inkcast_server::backend::{adb_command, AndroidBackend, RedroidAgentBackend};
 use inkcast_server::discovery::run_discovery_responder_stoppable;
 use inkcast_server::panel::{collect_snapshot, execute_action, probe_android_live, PanelContext, PanelSnapshot};
 use inkcast_server::pipeline::{lut_bytes, TonePreset};
@@ -87,6 +87,7 @@ pub struct ServerEngine {
     pub repo_root: PathBuf,
     running: Mutex<Option<RunningState>>,
     starting: AtomicBool,
+    stopping: AtomicBool,
     prebuild_running: AtomicBool,
     launcher_streak: AtomicUsize,
     kindle_state: Mutex<KindleUsbState>,
@@ -103,6 +104,7 @@ impl ServerEngine {
             repo_root,
             running: Mutex::new(None),
             starting: AtomicBool::new(false),
+            stopping: AtomicBool::new(false),
             prebuild_running: AtomicBool::new(false),
             launcher_streak: AtomicUsize::new(0),
             kindle_state: Mutex::new(KindleUsbState::default()),
@@ -462,6 +464,10 @@ impl ServerEngine {
         let token = load_or_create_token_file(&self.cfg.token_file)?;
         let token_hex: String = token.as_bytes().iter().map(|b| format!("{:02x}", b)).collect();
 
+        // Bind KPW4 TCP port BEFORE spawning agent or companion threads so AddrInUse fails cleanly with 0 leaks.
+        let listener = TcpListener::bind(&self.cfg.tcp_bind)?;
+        listener.set_nonblocking(true)?;
+
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         // Spawn InkcastAgent in Redroid right after binding the TCP accept socket on a helper thread
@@ -484,13 +490,26 @@ impl ServerEngine {
                 .spawn()
         });
 
-        let backend = RedroidAgentBackend::bind_and_wait_stoppable(
+        let backend = match RedroidAgentBackend::bind_and_wait_stoppable(
             &self.cfg.agent_listen,
             serial,
             &token_hex,
             Duration::from_secs(20),
             Arc::clone(&stop_flag),
-        )?;
+        ) {
+            Ok(b) => b,
+            Err(e) => {
+                stop_flag.store(true, Ordering::SeqCst);
+                if let Some(mut ch) = agent_spawn.join().ok().and_then(|r| r.ok()) {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+                let _ = adb_cmd()
+                    .args(["-s", serial, "shell", "pkill -f '[I]nkcastAgent' >/dev/null 2>&1 || true"])
+                    .output();
+                return Err(e);
+            }
+        };
         let agent_child = agent_spawn.join().ok().and_then(|r| r.ok());
 
         // Push currently selected tone preset immediately
@@ -543,9 +562,7 @@ impl ServerEngine {
             }));
         }
 
-        // Main InkCast v1 KPW4 TCP server loop (stoppable)
-        let listener = TcpListener::bind(&self.cfg.tcp_bind)?;
-        listener.set_nonblocking(true)?;
+        // Main InkCast v1 KPW4 TCP server loop (stoppable; listener already bound above)
         {
             let be = Arc::clone(&backend_dyn);
             let rl = Arc::clone(&rate_limiter);
@@ -615,6 +632,21 @@ impl ServerEngine {
         Ok(())
     }
 
+    pub fn is_stopping(&self) -> bool {
+        self.stopping.load(Ordering::Relaxed)
+    }
+
+    pub fn stop_async(self: &Arc<Self>) {
+        if self.stopping.swap(true, Ordering::SeqCst) {
+            return;
+        }
+        let eng = Arc::clone(self);
+        std::thread::spawn(move || {
+            eng.stop();
+            eng.stopping.store(false, Ordering::SeqCst);
+        });
+    }
+
     pub fn stop(&self) {
         let taken = self.running.lock().ok().and_then(|mut g| g.take());
         if let Some(mut rs) = taken {
@@ -642,7 +674,14 @@ impl ServerEngine {
                 // Use embedded debloat script in PID-scoped temp file so the binary is 100% self-contained!
                 let tmp = std::env::temp_dir().join(format!("inkcast-debloat-{}.sh", std::process::id()));
                 if fs::write(&tmp, EMBEDDED_DEBLOAT_SH).is_ok() {
-                    let res = Command::new("bash").arg(&tmp).arg(&eng.cfg.adb_serial).output();
+                    let mut cmd = Command::new("bash");
+                    cmd.arg(&tmp).arg(&eng.cfg.adb_serial);
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    let res = cmd.output();
                     let _ = fs::remove_file(&tmp);
                     match res {
                         Ok(o) if o.status.success() => {
@@ -729,6 +768,11 @@ impl ServerEngine {
             let script = eng.repo_root.join("tools/prebuild.sh");
             let mut cmd = Command::new("bash");
             cmd.arg(&script).arg("--serial").arg(&eng.cfg.adb_serial);
+            #[cfg(target_os = "windows")]
+            {
+                use std::os::windows::process::CommandExt;
+                cmd.creation_flags(0x0800_0000);
+            }
             if full_aot {
                 cmd.arg("--full-aot");
             }
@@ -759,18 +803,7 @@ impl ServerEngine {
 }
 
 fn adb_cmd() -> Command {
-    #[cfg(target_os = "windows")]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let mut cmd = Command::new("adb.exe");
-        cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Command::new("adb")
-    }
+    adb_command()
 }
 
 /// Detect the host's local LAN router IPv4 gateway (e.g. 192.168.1.1) so Redroid DNS resolves

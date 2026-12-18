@@ -1,4 +1,4 @@
-use crate::backend::AndroidBackend;
+use crate::backend::{adb_command, AndroidBackend};
 use crate::session::Telemetry;
 use std::path::PathBuf;
 use std::process::Command;
@@ -144,7 +144,7 @@ echo "OAT_VDEX=$(stat -c %s /data/app/*/com.dragon.read-*/oat/*/base.vdex 2>/dev
 echo "---PROCS---"
 ps -A -o USER,PID,RSS,NAME 2>/dev/null | grep -E '^u0_a|^system|^radio|^bluetoo' | sort -k3 -nr | head -n 10
 "#;
-    let out = match Command::new("adb")
+    let out = match adb_command()
         .args(["-s", serial, "shell", script])
         .output()
     {
@@ -390,7 +390,7 @@ pub fn execute_action(ctx: &Arc<PanelContext>, body: &str) -> (u16, String) {
             };
             match action.as_str() {
                 "launch_fanqie" => {
-                    let _ = Command::new("adb")
+                    let _ = adb_command()
                         .args([
                             "-s",
                             &serial,
@@ -402,21 +402,21 @@ pub fn execute_action(ctx: &Arc<PanelContext>, body: &str) -> (u16, String) {
                     (200, "{\"ok\":true,\"message\":\"已切回番茄小说（保留当前阅读页）\"}".to_string())
                 }
                 "restart_fanqie" => {
-                    let _ = Command::new("adb")
+                    let _ = adb_command()
                         .args(["-s", &serial, "shell", "am force-stop com.dragon.read && am start -n com.dragon.read/.pages.splash.SplashActivity"])
                         .output();
                     ctx.invalidate_cache();
                     (200, "{\"ok\":true,\"message\":\"已重启番茄小说进程\"}".to_string())
                 }
                 "trim_memory" => {
-                    let _ = Command::new("adb")
+                    let _ = adb_command()
                         .args(["-s", &serial, "shell", "am send-trim-memory com.dragon.read RUNNING_CRITICAL && am send-trim-memory com.dragon.read COMPLETE"])
                         .output();
                     ctx.invalidate_cache();
                     (200, "{\"ok\":true,\"message\":\"已无感触发番茄小说内存缓存回收（不断开阅读页）\"}".to_string())
                 }
                 "fix_mtu" => {
-                    let _ = Command::new("adb")
+                    let _ = adb_command()
                         .args(["-s", &serial, "shell", "ip link set eth0 mtu 1280"])
                         .output();
                     ctx.invalidate_cache();
@@ -427,7 +427,14 @@ pub fn execute_action(ctx: &Arc<PanelContext>, body: &str) -> (u16, String) {
                     if !script.is_file() {
                         return (404, "{\"ok\":false,\"error\":\"debloat-redroid.sh 未找到\"}".to_string());
                     }
-                    let res = Command::new("bash").arg(&script).arg(&serial).output();
+                    let mut cmd = Command::new("bash");
+                    cmd.arg(&script).arg(&serial);
+                    #[cfg(target_os = "windows")]
+                    {
+                        use std::os::windows::process::CommandExt;
+                        cmd.creation_flags(0x0800_0000);
+                    }
+                    let res = cmd.output();
                     ctx.invalidate_cache();
                     match res {
                         Ok(o) if o.status.success() => {
@@ -456,7 +463,7 @@ pub fn execute_action(ctx: &Arc<PanelContext>, body: &str) -> (u16, String) {
                             "cmd package compile -m {} -f com.dragon.read && cmd package compile -m {} -f com.android.adbkeyboard && cmd package compile --compile-layouts com.dragon.read; touch /data/local/tmp/.fanqie_aot_done",
                             mode, mode
                         );
-                        let res = Command::new("adb")
+                        let res = adb_command()
                             .args(["-s", &serial, "shell", &cmd_str])
                             .output();
                         let msg = match res {
