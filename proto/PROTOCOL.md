@@ -110,7 +110,7 @@ GRID_V1 固定为 1072x1448，使用 32x32 tile，横向 34 个、纵向 46 个�
 
 ### MSG_KEY_CMD `0x21`，4 字节
 
-`cmd(u8@0)` 为 1 `BACK`、2 `HOME`、3 `VOL_UP`、4 `VOL_DOWN`、5 `FORCE_GC16`、6 `SET_MODE`。`arg(u8@1)` 为命令参数，`reserved(u16@2)` 必须为 0。
+`cmd(u8@0)` 为 1 `BACK`、2 `HOME`、3 `VOL_UP`、4 `VOL_DOWN`、5 `FORCE_GC16`、6 `SET_MODE`（0=Adaptive / 1=Fast / 2=Crisp）、7 `SET_TONE`（0=Reading / 1=Standard / 2=DarkInvert）、8 `ANTI_FLICKER`（0=On / 1=Off）、9 `ULTRA_Y1`（0=Smart4LevelY4 / 1=UltraLiteY1）。`arg(u8@1)` 为命令参数，`reserved(u16@2)` 必须为 0。
 
 ### MSG_PING `0x30` / MSG_PONG `0x31`，各 8 字节
 

@@ -77,7 +77,7 @@ public final class InkcastAgent {
 
     private static long touchDownTime = 0L;
     private static long lastCaptureMs = 0L;
-    private static Image pendingIdleImg = null;
+    private static volatile Image pendingIdleImg = null;
     private static boolean idleFlushScheduled = false;
 
     // Active 256-entry tone LUT + precomputed 4-bit clean quantization & midtone tables
@@ -456,6 +456,12 @@ public final class InkcastAgent {
                     for (int r = 0; r < validRows; r++) {
                         buf.position((y0 + r) * rowStride);
                         buf.get(stripRgba, r * TARGET_W * 4, rowBytes);
+                        if (rowBytes < TARGET_W * 4) {
+                            int base = r * TARGET_W * 4;
+                            for (int k = rowBytes; k < TARGET_W * 4; k++) {
+                                stripRgba[base + k] = (byte) 0xFF;
+                            }
+                        }
                     }
                 }
             }
@@ -748,12 +754,17 @@ public final class InkcastAgent {
         if (action == 0) {
             touchDownTime = now;
             androidAct = MotionEvent.ACTION_DOWN;
-        } else if (action == 1) {
-            androidAct = MotionEvent.ACTION_MOVE;
-        } else if (action == 2) {
-            androidAct = MotionEvent.ACTION_UP;
         } else {
-            androidAct = MotionEvent.ACTION_CANCEL;
+            if (touchDownTime == 0L) {
+                touchDownTime = now;
+            }
+            if (action == 1) {
+                androidAct = MotionEvent.ACTION_MOVE;
+            } else if (action == 2) {
+                androidAct = MotionEvent.ACTION_UP;
+            } else {
+                androidAct = MotionEvent.ACTION_CANCEL;
+            }
         }
         MotionEvent ev = MotionEvent.obtain(touchDownTime, now, androidAct, (float) x, (float) y, 0);
         ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
@@ -772,7 +783,26 @@ public final class InkcastAgent {
         mInjectInput.invoke(inputMgr, up, 0);
     }
 
+    private static boolean isValidBase64(String s) {
+        if (s == null || s.isEmpty() || s.length() > 8192) {
+            return false;
+        }
+        for (int i = 0; i < s.length(); i++) {
+            char c = s.charAt(i);
+            boolean ok = (c >= 'A' && c <= 'Z')
+                || (c >= 'a' && c <= 'z')
+                || (c >= '0' && c <= '9')
+                || c == '+' || c == '/' || c == '=';
+            if (!ok) return false;
+        }
+        return true;
+    }
+
     private static void injectBase64Text(String b64) {
+        if (!isValidBase64(b64)) {
+            System.err.println("injectBase64Text: rejected non-base64 payload");
+            return;
+        }
         // Keep visual LatinIME active for Kindle on-screen touch typing, and briefly switch
         // to AdbIME ONLY during PC-side UTF-8 Chinese broadcast injection, then restore!
         try {
@@ -781,11 +811,11 @@ public final class InkcastAgent {
                 "ime enable com.android.adbkeyboard/.AdbIME >/dev/null 2>&1 || true; " +
                 "ime set com.android.adbkeyboard/.AdbIME >/dev/null 2>&1 || true; " +
                 "sleep 0.08; " +
-                "cmd activity broadcast -a ADB_INPUT_B64 --es msg '" + b64.replace("'", "") + "' >/dev/null 2>&1 || true; " +
+                "cmd activity broadcast -a ADB_INPUT_B64 --es msg \"$1\" >/dev/null 2>&1 || true; " +
                 "if [ -n \"$PREV\" ] && [ \"$PREV\" != \"com.android.adbkeyboard/.AdbIME\" ]; then " +
                 "  sleep 0.06; ime set \"$PREV\" >/dev/null 2>&1 || true; " +
                 "fi";
-            Process p = new ProcessBuilder("/system/bin/sh", "-c", sh)
+            Process p = new ProcessBuilder("/system/bin/sh", "-c", sh, "_", b64)
                 .redirectErrorStream(true).start();
             p.waitFor();
         } catch (Throwable t) {
