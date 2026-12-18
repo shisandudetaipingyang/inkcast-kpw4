@@ -16,7 +16,7 @@ use std::io::{self, Read, Write};
 use std::net::TcpStream;
 #[cfg(target_os = "linux")]
 use std::os::unix::io::AsRawFd;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -103,6 +103,20 @@ impl SampleRing {
     pub fn as_slice(&self) -> &[u32] {
         &self.buf[..self.len]
     }
+
+    /// Return up to `max_n` most recent samples in chronological order (oldest -> newest).
+    pub fn recent(&self, max_n: usize) -> Vec<u32> {
+        let count = self.len.min(max_n);
+        let mut out = Vec::with_capacity(count);
+        if count == 0 {
+            return out;
+        }
+        let start = (self.head + TELE_RING_CAP - count) % TELE_RING_CAP;
+        for i in 0..count {
+            out.push(self.buf[(start + i) % TELE_RING_CAP]);
+        }
+        out
+    }
 }
 
 #[derive(Default, Clone, Debug)]
@@ -135,19 +149,50 @@ fn now_unix_sec() -> u64 {
         .unwrap_or(0)
 }
 
-fn read_wire_frame(stream: &mut TcpStream, authenticated: bool) -> io::Result<Vec<u8>> {
+fn now_unix_us() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_micros() as u64)
+        .unwrap_or(0)
+}
+
+fn maybe_sleep_backend(backend: &Arc<dyn AndroidBackend>, active_clients: &Option<Arc<AtomicUsize>>) {
+    let is_last = active_clients
+        .as_ref()
+        .map(|ac| ac.load(Ordering::Acquire) <= 1)
+        .unwrap_or(true);
+    if is_last {
+        let _ = backend.set_sleeping(true);
+    }
+}
+
+fn read_wire_frame(stream: &mut TcpStream, authenticated: bool) -> Result<Vec<u8>, (io::Error, Option<ProtoError>)> {
     let mut hdr_buf = [0u8; HEADER_SIZE];
-    stream.read_exact(&mut hdr_buf)?;
-    let hdr = Header::decode(&hdr_buf)
-        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)))?;
+    if let Err(e) = stream.read_exact(&mut hdr_buf) {
+        return Err((e, None));
+    }
+    let hdr = match Header::decode(&hdr_buf) {
+        Ok(h) => h,
+        Err(pe) => {
+            return Err((
+                io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", pe)),
+                Some(pe),
+            ));
+        }
+    };
     let extra = (hdr.payload_len as usize) + if authenticated { SESSION_MAC_SIZE } else { 0 };
     if extra > MAX_PAYLOAD_LEN + SESSION_MAC_SIZE {
-        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized frame"));
+        return Err((
+            io::Error::new(io::ErrorKind::InvalidData, "oversized frame"),
+            Some(ProtoError::PayloadTooLarge),
+        ));
     }
     let mut wire = Vec::with_capacity(HEADER_SIZE + extra);
     wire.extend_from_slice(&hdr_buf);
     wire.resize(HEADER_SIZE + extra, 0);
-    stream.read_exact(&mut wire[HEADER_SIZE..])?;
+    if let Err(e) = stream.read_exact(&mut wire[HEADER_SIZE..]) {
+        return Err((e, None));
+    }
     Ok(wire)
 }
 
@@ -176,7 +221,7 @@ pub fn handle_client_session(
 
 #[allow(clippy::too_many_arguments)]
 pub fn handle_client_session_with_config(
-    mut stream: TcpStream,
+    stream: TcpStream,
     peer_ip: String,
     token: Token,
     web_port: u16,
@@ -186,12 +231,41 @@ pub fn handle_client_session_with_config(
     telemetry_out: Option<Arc<Mutex<Telemetry>>>,
     live_cfg: Option<Arc<LiveSessionConfig>>,
 ) -> io::Result<()> {
+    handle_client_session_managed(
+        stream,
+        peer_ip,
+        token,
+        web_port,
+        profile,
+        backend,
+        rate_limiter,
+        telemetry_out,
+        live_cfg,
+        None,
+        None,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn handle_client_session_managed(
+    mut stream: TcpStream,
+    peer_ip: String,
+    token: Token,
+    web_port: u16,
+    profile: RefreshProfile,
+    backend: Arc<dyn AndroidBackend>,
+    rate_limiter: Arc<Mutex<AuthRateLimiter>>,
+    telemetry_out: Option<Arc<Mutex<Telemetry>>>,
+    live_cfg: Option<Arc<LiveSessionConfig>>,
+    active_clients: Option<Arc<AtomicUsize>>,
+    stop: Option<Arc<AtomicBool>>,
+) -> io::Result<()> {
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
 
     let now_s = now_unix_sec();
     {
-        let rl = rate_limiter.lock().unwrap();
+        let rl = rate_limiter.lock().unwrap_or_else(|e| e.into_inner());
         if !rl.allow(&peer_ip, now_s) {
             let mut codec = SessionCodec::new_unauthenticated();
             let w = WelcomePayload {
@@ -199,7 +273,10 @@ pub fn handle_client_session_with_config(
                 web_port: 0,
                 server_hmac: [0u8; 32],
             };
-            let _ = stream.write_all(&codec.encode_frame(MsgType::Welcome, 0, &w.encode()).unwrap());
+            if let Ok(frame) = codec.encode_frame(MsgType::Welcome, 0, &w.encode()) {
+                let _ = stream.write_all(&frame);
+                let _ = stream.flush();
+            }
             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "rate limited"));
         }
     }
@@ -207,7 +284,22 @@ pub fn handle_client_session_with_config(
     let mut codec = SessionCodec::new_unauthenticated();
 
     // 1. Expect MSG_HELLO
-    let hello_wire = read_wire_frame(&mut stream, false)?;
+    let hello_wire = match read_wire_frame(&mut stream, false) {
+        Ok(w) => w,
+        Err((e, Some(ProtoError::BadVersion))) => {
+            let w = WelcomePayload {
+                status: WelcomeStatus::VerMismatch,
+                web_port: 0,
+                server_hmac: [0u8; 32],
+            };
+            if let Ok(frame) = codec.encode_frame(MsgType::Welcome, 0, &w.encode()) {
+                let _ = stream.write_all(&frame);
+                let _ = stream.flush();
+            }
+            return Err(e);
+        }
+        Err((e, _)) => return Err(e),
+    };
     let (h_hdr, h_pay) = codec
         .decode_frame(&hello_wire)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)))?;
@@ -236,7 +328,7 @@ pub fn handle_client_session_with_config(
     stream.flush()?;
 
     // 3. Expect MSG_AUTH & verify client_hmac in constant time
-    let auth_wire = read_wire_frame(&mut stream, false)?;
+    let auth_wire = read_wire_frame(&mut stream, false).map_err(|(e, _)| e)?;
     let (a_hdr, a_pay) = codec
         .decode_frame(&auth_wire)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)))?;
@@ -247,18 +339,26 @@ pub fn handle_client_session_with_config(
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)))?;
     let expected_client_hmac = compute_client_auth_hmac(&token, &hello.client_nonce, &server_nonce);
     if !ct_eq(&auth.client_hmac, &expected_client_hmac) {
-        rate_limiter.lock().unwrap().record_failure(&peer_ip, now_unix_sec());
+        rate_limiter
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .record_failure(&peer_ip, now_unix_sec());
         let w = WelcomePayload {
             status: WelcomeStatus::BadAuth,
             web_port: 0,
             server_hmac: [0u8; 32],
         };
-        let _ = stream.write_all(&codec.encode_frame(MsgType::Welcome, 0, &w.encode()).unwrap());
-        let _ = stream.flush();
+        if let Ok(frame) = codec.encode_frame(MsgType::Welcome, 0, &w.encode()) {
+            let _ = stream.write_all(&frame);
+            let _ = stream.flush();
+        }
         return Err(io::Error::new(io::ErrorKind::PermissionDenied, "bad auth hmac"));
     }
 
-    rate_limiter.lock().unwrap().reset(&peer_ip);
+    rate_limiter
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .reset(&peer_ip);
 
     // 4. Send MSG_WELCOME & activate directional session MAC keys
     let server_hmac = compute_server_welcome_hmac(&token, &server_nonce, &hello.client_nonce);
@@ -316,6 +416,18 @@ pub fn handle_client_session_with_config(
     let mut last_activity = Instant::now();
 
     loop {
+        if stop
+            .as_ref()
+            .map(|s| s.load(Ordering::Relaxed))
+            .unwrap_or(false)
+        {
+            maybe_sleep_backend(&backend, &active_clients);
+            if let Some(ref out) = telemetry_out {
+                *out.lock().unwrap_or_else(|e| e.into_inner()) = tele;
+            }
+            return Ok(());
+        }
+
         // 0. Apply any live in-process settings changed from the native desktop server app
         if let Some(ref c) = live_cfg {
             let ver = c.version.load(Ordering::Acquire);
@@ -332,6 +444,13 @@ pub fn handle_client_session_with_config(
                 if pipeline.tone_preset() != next_tone {
                     pipeline.set_tone_preset(next_tone);
                     let _ = backend.sync_tone_lut(lut_bytes(next_tone));
+                    if last_sent_frame
+                        .as_ref()
+                        .map(|f| f.color_space == FrameColorSpace::MappedY8)
+                        .unwrap_or(false)
+                    {
+                        last_sent_frame = None;
+                    }
                     force_keyframe = true;
                 }
                 let ep = c.gc16_epoch.load(Ordering::Acquire);
@@ -352,11 +471,19 @@ pub fn handle_client_session_with_config(
                     let (hdr, payload) = match codec.decode_frame(&wire) {
                         Ok(v) => v,
                         Err(ProtoError::BadMac) => {
-                            rate_limiter.lock().unwrap().record_failure(&peer_ip, now_unix_sec());
+                            rate_limiter
+                                .lock()
+                                .unwrap_or_else(|e| e.into_inner())
+                                .record_failure(&peer_ip, now_unix_sec());
+                            maybe_sleep_backend(&backend, &active_clients);
                             return Err(io::Error::new(io::ErrorKind::PermissionDenied, "bad session mac"));
                         }
-                        Err(ProtoError::RekeyRequired) => return Ok(()),
+                        Err(ProtoError::RekeyRequired) => {
+                            maybe_sleep_backend(&backend, &active_clients);
+                            return Ok(());
+                        }
                         Err(e) => {
+                            maybe_sleep_backend(&backend, &active_clients);
                             return Err(io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)));
                         }
                     };
@@ -383,6 +510,13 @@ pub fn handle_client_session_with_config(
                                         let preset = TonePreset::from_u8(k.arg);
                                         pipeline.set_tone_preset(preset);
                                         let _ = backend.sync_tone_lut(lut_bytes(preset));
+                                        if last_sent_frame
+                                            .as_ref()
+                                            .map(|f| f.color_space == FrameColorSpace::MappedY8)
+                                            .unwrap_or(false)
+                                        {
+                                            last_sent_frame = None;
+                                        }
                                         force_keyframe = true;
                                     }
                                     8 => {
@@ -402,14 +536,15 @@ pub fn handle_client_session_with_config(
                         }
                         MsgType::FrameAck => {
                             if let Ok(ack) = FrameAckPayload::decode(&payload) {
-                                sched.on_ack(ack.status, ack.wfm_used, ack.epdc_us);
-                                tele.cli_dec_us_samples.push(ack.decode_us);
-                                tele.epdc_us_samples.push(ack.epdc_us);
-                                if ack.status == crate::proto::AckStatus::NeedKeyframe
-                                    || ack.status == crate::proto::AckStatus::DecodeErr
-                                {
-                                    force_keyframe = true;
-                                    pipeline.invalidate();
+                                if sched.on_ack_frame(ack.frame_id, ack.status, ack.wfm_used, ack.epdc_us) {
+                                    tele.cli_dec_us_samples.push(ack.decode_us);
+                                    tele.epdc_us_samples.push(ack.epdc_us);
+                                    if ack.status == crate::proto::AckStatus::NeedKeyframe
+                                        || ack.status == crate::proto::AckStatus::DecodeErr
+                                    {
+                                        force_keyframe = true;
+                                        pipeline.invalidate();
+                                    }
                                 }
                             }
                         }
@@ -439,9 +574,9 @@ pub fn handle_client_session_with_config(
                 }
                 Ok(None) => break,
                 Err(e) => {
-                    let _ = backend.set_sleeping(true);
+                    maybe_sleep_backend(&backend, &active_clients);
                     if let Some(ref out) = telemetry_out {
-                        *out.lock().unwrap() = tele;
+                        *out.lock().unwrap_or_else(|e| e.into_inner()) = tele;
                     }
                     if e.kind() == io::ErrorKind::UnexpectedEof {
                         return Ok(());
@@ -456,8 +591,8 @@ pub fn handle_client_session_with_config(
         match sched.check_credit(now) {
             CreditState::Ready | CreditState::RetryOnce => {}
             CreditState::SendPing => {
-                // Send a tiny 8-byte PING instead of stuffing another 50KB frame into a stalled TCP socket!
-                let ts_bytes = (now_unix_sec() as u64).to_le_bytes();
+                // Send a tiny 8-byte PING (ts_us per PROTOCOL.md) instead of stuffing another frame into a stalled socket!
+                let ts_bytes = now_unix_us().to_le_bytes();
                 if let Ok(ping) = codec.encode_frame(MsgType::Ping, 0, &ts_bytes) {
                     let _ = write_all_blocking(&mut stream, &ping);
                 }
@@ -467,9 +602,9 @@ pub fn handle_client_session_with_config(
             CreditState::Stalled => {
                 // Close half-open zombie Kindle session cleanly after 25s of zero client RX while stalled
                 if now.duration_since(last_activity) > Duration::from_secs(25) {
-                    let _ = backend.set_sleeping(true);
+                    maybe_sleep_backend(&backend, &active_clients);
                     if let Some(ref out) = telemetry_out {
-                        *out.lock().unwrap() = tele;
+                        *out.lock().unwrap_or_else(|e| e.into_inner()) = tele;
                     }
                     return Ok(());
                 }
@@ -606,17 +741,28 @@ pub fn handle_client_session_with_config(
                     let enc_us = t_enc.elapsed().as_micros() as u32;
 
                     pay_buf.clear();
-                    pay_buf.extend_from_slice(&delta.meta.encode().unwrap());
+                    let meta_bytes = delta
+                        .meta
+                        .encode()
+                        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)))?;
+                    pay_buf.extend_from_slice(&meta_bytes);
                     pay_buf.extend_from_slice(&delta.body);
                     let flags = if keyframe_flag { FLAG_KEYFRAME } else { 0 };
                     let wire = match codec.encode_frame(MsgType::FrameDelta, flags, &pay_buf) {
                         Ok(w) => w,
-                        Err(ProtoError::RekeyRequired) => return Ok(()),
+                        Err(ProtoError::RekeyRequired) => {
+                            maybe_sleep_backend(&backend, &active_clients);
+                            return Ok(());
+                        }
                         Err(e) => {
+                            maybe_sleep_backend(&backend, &active_clients);
                             return Err(io::Error::new(io::ErrorKind::Other, format!("{:?}", e)));
                         }
                     };
-                    write_all_blocking(&mut stream, &wire)?;
+                    if let Err(e) = write_all_blocking(&mut stream, &wire) {
+                        maybe_sleep_backend(&backend, &active_clients);
+                        return Err(e);
+                    }
                     sched.mark_sent(Instant::now());
                     force_keyframe = false;
                     force_gc16 = false;
@@ -674,11 +820,16 @@ fn read_wire_frame_nonblocking(
 }
 
 fn write_all_blocking(stream: &mut TcpStream, mut data: &[u8]) -> io::Result<()> {
+    let deadline = Instant::now() + Duration::from_secs(4);
     while !data.is_empty() {
         match stream.write(data) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::WriteZero, "write zero")),
             Ok(n) => data = &data[n..],
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "tcp write timeout"));
+                }
                 std::thread::sleep(Duration::from_millis(1));
             }
             Err(e) => return Err(e),

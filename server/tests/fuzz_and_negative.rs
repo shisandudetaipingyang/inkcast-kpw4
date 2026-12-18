@@ -160,3 +160,13 @@ fn bench_full_frame_fanqie_page_encode_release() {
     );
     assert!(delta.body.len() < 150_000);
 }
+
+#[test]
+fn sample_ring_recent_preserves_chronological_order_after_wrap() {
+    let mut ring = inkcast_server::session::SampleRing::default();
+    for v in 1..=300u32 {
+        ring.push(v);
+    }
+    let last5 = ring.recent(5);
+    assert_eq!(last5, vec![296, 297, 298, 299, 300]);
+}

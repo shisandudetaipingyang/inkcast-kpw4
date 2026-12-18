@@ -673,10 +673,10 @@ fn hash_tile_y8_fast(
         let mut chunks = row.chunks_exact(8);
         for ch in &mut chunks {
             for &p in ch {
-                if p < 248 {
+                if p != 255 {
                     all_white = false;
                 }
-                if p > 8 {
+                if p != 0 {
                     all_black = false;
                 }
                 if (48..=210).contains(&p) {
@@ -690,10 +690,10 @@ fn hash_tile_y8_fast(
             hash = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27);
         }
         for &p in chunks.remainder() {
-            if p < 248 {
+            if p != 255 {
                 all_white = false;
             }
-            if p > 8 {
+            if p != 0 {
                 all_black = false;
             }
             if (48..=210).contains(&p) {

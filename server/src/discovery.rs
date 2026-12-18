@@ -4,7 +4,9 @@ use crate::proto::{
 };
 use std::collections::HashMap;
 use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
-use std::time::{Instant, SystemTime, UNIX_EPOCH};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::Arc;
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Authenticated UDP LAN discovery responder (zero persistent state, ±10s replay window, 2 req/s per IP).
 pub fn run_discovery_responder(
@@ -14,13 +16,39 @@ pub fn run_discovery_responder(
     web_port: u16,
     token: Token,
 ) -> std::io::Result<()> {
+    run_discovery_responder_stoppable(
+        bind_addr,
+        advertise_ipv4,
+        tcp_port,
+        web_port,
+        token,
+        Arc::new(AtomicBool::new(false)),
+    )
+}
+
+/// Stoppable authenticated UDP LAN discovery responder (releases UDP 8767 cleanly on stop).
+pub fn run_discovery_responder_stoppable(
+    bind_addr: &str,
+    advertise_ipv4: Ipv4Addr,
+    tcp_port: u16,
+    web_port: u16,
+    token: Token,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<()> {
     let sock = UdpSocket::bind(bind_addr)?;
+    sock.set_read_timeout(Some(Duration::from_millis(200)))?;
     let mut buf = [0u8; 128];
     let mut last_seen: HashMap<std::net::IpAddr, Instant> = HashMap::new();
 
-    loop {
+    while !stop.load(Ordering::Relaxed) {
         let (n, src) = match sock.recv_from(&mut buf) {
             Ok(v) => v,
+            Err(ref e)
+                if e.kind() == std::io::ErrorKind::WouldBlock
+                    || e.kind() == std::io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
             Err(_) => continue,
         };
         if n != DISCOVERY_REQ_SIZE {
@@ -49,6 +77,7 @@ pub fn run_discovery_responder(
             let _ = sock.send_to(&resp, SocketAddr::new(src.ip(), src.port()));
         }
     }
+    Ok(())
 }
 
 pub fn build_discovery_response(

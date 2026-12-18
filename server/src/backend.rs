@@ -1,3 +1,4 @@
+use crate::auth::ct_eq;
 use crate::pipeline::{lut_bytes, TonePreset, BAND_HEIGHT, FRAME_PIXELS};
 use crate::proto::{GRID_H, GRID_TILES_Y, GRID_W};
 use std::io::{self, Read, Write};
@@ -181,7 +182,7 @@ fn authenticate_agent_stream(
     }
     let hello = String::from_utf8_lossy(&line);
     let expected_line = format!("INKAGENT1 {}", expected_auth_hex);
-    if hello.trim() != expected_line {
+    if !ct_eq(hello.trim().as_bytes(), expected_line.as_bytes()) {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             "AGENT_ERR_BAD_AUTH",
@@ -456,12 +457,21 @@ impl RedroidAgentBackend {
         listener.set_nonblocking(true)?;
         let deadline = Instant::now() + accept_timeout;
 
-        let mut stream = loop {
+        let stream = loop {
             if stop.load(Ordering::Relaxed) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
             }
             match listener.accept() {
-                Ok((s, _)) => break s,
+                Ok((mut s, _)) => match authenticate_agent_stream(&mut s, expected_auth_hex) {
+                    Ok(()) => break s,
+                    Err(e) => {
+                        eprintln!("inkcast-server: rejected unauthorized agent connection: {}", e);
+                        if Instant::now() >= deadline {
+                            return Err(e);
+                        }
+                        continue;
+                    }
+                },
                 Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
                     if Instant::now() >= deadline {
                         return Err(io::Error::new(
@@ -474,8 +484,6 @@ impl RedroidAgentBackend {
                 Err(e) => return Err(e),
             }
         };
-
-        authenticate_agent_stream(&mut stream, expected_auth_hex)?;
 
         let first_rx = stream.try_clone()?;
         let active_lut = Arc::new(Mutex::new(*lut_bytes(TonePreset::Reading)));
@@ -616,7 +624,7 @@ impl AndroidBackend for RedroidAgentBackend {
     }
 
     fn inject_touch(&self, action: u8, x: u16, y: u16) -> io::Result<()> {
-        let mut g = self.agent_stream.lock().unwrap();
+        let mut g = self.agent_stream.lock().unwrap_or_else(|e| e.into_inner());
         let s = g
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "agent closed"))?;
@@ -633,22 +641,26 @@ impl AndroidBackend for RedroidAgentBackend {
         let keycode: i32 = match cmd {
             1 => 4,  // KEYCODE_BACK
             2 => {
-                // Fanqie Kiosk Lock: NEVER exit com.dragon.read to AOSP Launcher; re-focus Fanqie instead!
-                let _ = Command::new("adb")
-                    .args([
-                        "-s",
-                        &self.adb_serial,
-                        "shell",
-                        "cmd statusbar collapse 2>/dev/null || true; am start -n com.dragon.read/.pages.splash.SplashActivity >/dev/null 2>&1 || true",
-                    ])
-                    .output();
+                // Fanqie Kiosk Lock: NEVER exit com.dragon.read to AOSP Launcher; re-focus Fanqie asynchronously
+                // so a slow ADB daemon never stalls the KPW4 session event loop.
+                let serial = self.adb_serial.clone();
+                std::thread::spawn(move || {
+                    let _ = Command::new("adb")
+                        .args([
+                            "-s",
+                            &serial,
+                            "shell",
+                            "cmd statusbar collapse 2>/dev/null || true; am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true",
+                        ])
+                        .output();
+                });
                 return Ok(());
             }
             3 => 24, // KEYCODE_VOLUME_UP
             4 => 25, // KEYCODE_VOLUME_DOWN
             _ => return Ok(()),
         };
-        let mut g = self.agent_stream.lock().unwrap();
+        let mut g = self.agent_stream.lock().unwrap_or_else(|e| e.into_inner());
         let s = g
             .as_mut()
             .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "agent closed"))?;
@@ -703,7 +715,7 @@ impl AndroidBackend for RedroidAgentBackend {
     }
 
     fn set_sleeping(&self, sleeping: bool) -> io::Result<()> {
-        let mut g = self.agent_stream.lock().unwrap();
+        let mut g = self.agent_stream.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = g.as_mut() {
             s.write_all(&[0x12, if sleeping { 1 } else { 0 }])?;
             s.flush()?;
@@ -712,7 +724,7 @@ impl AndroidBackend for RedroidAgentBackend {
     }
 
     fn request_force_frame(&self) -> io::Result<()> {
-        let mut g = self.agent_stream.lock().unwrap();
+        let mut g = self.agent_stream.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = g.as_mut() {
             s.write_all(&[0x13])?;
             s.flush()?;
@@ -724,7 +736,7 @@ impl AndroidBackend for RedroidAgentBackend {
         if let Ok(mut saved) = self.active_lut.lock() {
             *saved = *lut;
         }
-        let mut g = self.agent_stream.lock().unwrap();
+        let mut g = self.agent_stream.lock().unwrap_or_else(|e| e.into_inner());
         if let Some(s) = g.as_mut() {
             send_lut_on_stream(s, lut)?;
         }

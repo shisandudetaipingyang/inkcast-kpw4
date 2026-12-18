@@ -1,6 +1,6 @@
 use inkcast_server::auth::{
-    compute_client_auth_hmac, compute_server_welcome_hmac, ct_eq, derive_session_keys, fill_csprng,
-    Token,
+    compute_client_auth_hmac, compute_server_welcome_hmac, ct_eq, default_token_path,
+    derive_session_keys, fill_csprng, parse_token_hex, Token,
 };
 use inkcast_server::pipeline::{decode_delta_onto_y8, FRAME_PIXELS};
 use inkcast_server::proto::{
@@ -132,18 +132,6 @@ fn codec_name(c: Codec) -> &'static str {
         Codec::Raw => "RAW",
         Codec::Lz4Block => "LZ4",
     }
-}
-
-fn parse_token_hex(s: &str) -> Option<Token> {
-    let s = s.trim();
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(Token(out))
 }
 
 fn now_ms() -> u32 {
@@ -608,6 +596,7 @@ fn handle_http_conn(
     tx_cmd: Mutex<Sender<OutboundCmd>>,
     server_host: String,
     token_hex: String,
+    sim_cookie: String,
 ) {
     let _ = stream.set_read_timeout(Some(Duration::from_secs(3)));
     let mut raw = Vec::with_capacity(2048);
@@ -654,15 +643,65 @@ fn handle_http_conn(
     let body_end = (he + content_len).min(raw.len());
     let body = String::from_utf8_lossy(&raw[he..body_end]).into_owned();
 
-    let req_line = head.lines().next().unwrap_or("");
+    let mut lines = head.lines();
+    let req_line = lines.next().unwrap_or("");
     let mut parts = req_line.split_whitespace();
     let method = parts.next().unwrap_or("");
     let target = parts.next().unwrap_or("/");
     let (path, query) = target.split_once('?').unwrap_or((target, ""));
 
+    let mut cookie_hdr = String::new();
+    let mut origin_hdr = String::new();
+    let mut host_hdr = String::new();
+    let mut fetch_site_hdr = String::new();
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            let kl = k.trim().to_ascii_lowercase();
+            let vv = v.trim();
+            match kl.as_str() {
+                "cookie" => cookie_hdr = vv.to_string(),
+                "origin" => origin_hdr = vv.to_string(),
+                "host" => host_hdr = vv.to_string(),
+                "sec-fetch-site" => fetch_site_hdr = vv.to_string(),
+                _ => {}
+            }
+        }
+    }
+
+    // CSRF & session protection on all mutating POST endpoints (prevents cross-site injection/proxy abuse)
+    if method == "POST" {
+        let cookie_ok = cookie_hdr
+            .split(';')
+            .filter_map(|c| c.trim().strip_prefix("inkcast_sim="))
+            .any(|v| ct_eq(v.as_bytes(), sim_cookie.as_bytes()));
+        if !cookie_ok {
+            let _ = send_http(&mut stream, "401 Unauthorized", "application/json", "", b"{\"ok\":false,\"error\":\"missing simulator session cookie\"}");
+            return;
+        }
+        if !origin_hdr.is_empty() {
+            let origin_host = origin_hdr
+                .strip_prefix("http://")
+                .or_else(|| origin_hdr.strip_prefix("https://"))
+                .unwrap_or(&origin_hdr)
+                .trim_end_matches('/');
+            if host_hdr.is_empty() || origin_host != host_hdr {
+                let _ = send_http(&mut stream, "403 Forbidden", "application/json", "", b"{\"ok\":false,\"error\":\"origin mismatch\"}");
+                return;
+            }
+        }
+        if fetch_site_hdr.eq_ignore_ascii_case("cross-site") {
+            let _ = send_http(&mut stream, "403 Forbidden", "application/json", "", b"{\"ok\":false,\"error\":\"cross-site blocked\"}");
+            return;
+        }
+    }
+
     match (method, path) {
         ("GET", "/") => {
-            let _ = send_http(&mut stream, "200 OK", "text/html; charset=utf-8", "", SIM_HTML.as_bytes());
+            let set_cookie = format!(
+                "Set-Cookie: inkcast_sim={}; HttpOnly; SameSite=Strict; Path=/\r\n",
+                sim_cookie
+            );
+            let _ = send_http(&mut stream, "200 OK", "text/html; charset=utf-8", &set_cookie, SIM_HTML.as_bytes());
         }
         ("GET", "/api/state") => {
             let st = hub.state.lock().unwrap();
@@ -849,6 +888,10 @@ fn handle_http_conn(
             let _ = send_http(&mut stream, "200 OK", "application/json", "", b"{\"ok\":true}");
         }
         ("POST", "/api/text") => {
+            if body.len() > 4096 {
+                let _ = send_http(&mut stream, "413 Payload Too Large", "application/json", "", b"{\"ok\":false,\"error\":\"too large\"}");
+                return;
+            }
             let text = body.trim();
             if text.is_empty() {
                 let _ = send_http(&mut stream, "400 Bad Request", "application/json", "", b"{\"ok\":false,\"error\":\"empty\"}");
@@ -882,7 +925,7 @@ fn main() -> io::Result<()> {
     let mut port: u16 = 8766;
     let mut ui_bind = "127.0.0.1:8780".to_string();
     let mut token_hex_arg: Option<String> = None;
-    let mut token_file = "/tmp/inkcast_token.hex".to_string();
+    let mut token_file: Option<String> = None;
     let mut epdc_delay_ms: u64 = 0;
 
     let mut i = 1;
@@ -892,7 +935,7 @@ fn main() -> io::Result<()> {
             "--port" if i + 1 < args.len() => { port = args[i + 1].parse().unwrap_or(8766); i += 2; }
             "--ui-bind" if i + 1 < args.len() => { ui_bind = args[i + 1].clone(); i += 2; }
             "--token-hex" if i + 1 < args.len() => { token_hex_arg = Some(args[i + 1].clone()); i += 2; }
-            "--token-file" if i + 1 < args.len() => { token_file = args[i + 1].clone(); i += 2; }
+            "--token-file" if i + 1 < args.len() => { token_file = Some(args[i + 1].clone()); i += 2; }
             "--epdc-delay-ms" if i + 1 < args.len() => { epdc_delay_ms = args[i + 1].parse().unwrap_or(0); i += 2; }
             _ => { i += 1; }
         }
@@ -901,11 +944,21 @@ fn main() -> io::Result<()> {
     let token_hex = if let Some(h) = token_hex_arg {
         h.trim().to_string()
     } else {
-        std::fs::read_to_string(&token_file)
+        let resolved_path = if let Some(p) = token_file {
+            std::path::PathBuf::from(p)
+        } else {
+            let def = default_token_path();
+            if def.is_file() {
+                def
+            } else {
+                std::path::PathBuf::from("/tmp/inkcast_token.hex")
+            }
+        };
+        std::fs::read_to_string(&resolved_path)
             .map_err(|e| {
                 io::Error::new(
                     e.kind(),
-                    format!("failed to read --token-file {} (or pass --token-hex): {}", token_file, e),
+                    format!("failed to read --token-file {} (or pass --token-hex): {}", resolved_path.display(), e),
                 )
             })?
             .trim()
@@ -932,6 +985,10 @@ fn main() -> io::Result<()> {
         ui_bind, host, port
     );
 
+    let mut sim_cookie_raw = [0u8; 16];
+    fill_csprng(&mut sim_cookie_raw)?;
+    let sim_cookie: String = sim_cookie_raw.iter().map(|b| format!("{:02x}", b)).collect();
+
     let tx_shared = Arc::new(Mutex::new(tx_cmd));
     for conn in listener.incoming() {
         let stream = match conn {
@@ -939,11 +996,12 @@ fn main() -> io::Result<()> {
             Err(_) => continue,
         };
         let hub_c = Arc::clone(&hub);
-        let tx_c = tx_shared.lock().unwrap().clone();
+        let tx_c = tx_shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let host_c = host.clone();
         let tok_c = token_hex.clone();
+        let cookie_c = sim_cookie.clone();
         std::thread::spawn(move || {
-            handle_http_conn(stream, hub_c, Mutex::new(tx_c), host_c, tok_c);
+            handle_http_conn(stream, hub_c, Mutex::new(tx_c), host_c, tok_c, cookie_c);
         });
     }
     Ok(())

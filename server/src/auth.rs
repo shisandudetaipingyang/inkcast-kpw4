@@ -304,6 +304,14 @@ impl AuthRateLimiter {
     }
 
     pub fn record_failure(&mut self, ip: &str, now_sec: u64) {
+        if self.entries.len() >= 512 && !self.entries.contains_key(ip) {
+            self.entries.retain(|_, &mut (ws, _, locked)| {
+                now_sec < locked || now_sec.saturating_sub(ws) < 60
+            });
+            if self.entries.len() >= 512 {
+                self.entries.clear();
+            }
+        }
         let entry = self.entries.entry(ip.to_string()).or_insert((now_sec, 0, 0));
         if now_sec >= entry.2 && now_sec.saturating_sub(entry.0) >= 60 {
             *entry = (now_sec, 0, 0);
@@ -354,6 +362,96 @@ pub fn fill_csprng(dst: &mut [u8]) -> std::io::Result<()> {
             std::io::ErrorKind::Other,
             format!("BCryptGenRandom failed: 0x{:08x}", status as u32),
         ))
+    }
+}
+
+/// Parse a 64-character hex string into a 32-byte pairing Token.
+pub fn parse_token_hex(s: &str) -> Option<Token> {
+    let s = s.trim();
+    if s.len() != 64 {
+        return None;
+    }
+    let mut out = [0u8; 32];
+    for i in 0..32 {
+        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
+    }
+    Some(Token(out))
+}
+
+/// Persistent user-private default path for the 32-byte pairing token (avoids world-writable /tmp).
+pub fn default_token_path() -> std::path::PathBuf {
+    #[cfg(windows)]
+    {
+        if let Ok(appdata) = std::env::var("APPDATA") {
+            if !appdata.trim().is_empty() {
+                return std::path::PathBuf::from(appdata).join("InkCast").join("token.hex");
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        if let Ok(xdg) = std::env::var("XDG_CONFIG_HOME") {
+            if !xdg.trim().is_empty() {
+                return std::path::PathBuf::from(xdg).join("inkcast").join("token.hex");
+            }
+        }
+        if let Ok(home) = std::env::var("HOME") {
+            if !home.trim().is_empty() {
+                return std::path::PathBuf::from(home)
+                    .join(".config")
+                    .join("inkcast")
+                    .join("token.hex");
+            }
+        }
+    }
+    std::env::temp_dir().join("inkcast_token.hex")
+}
+
+/// Load an existing 64-hex token file or atomically create one with `0600` permissions (no TOCTOU window).
+pub fn load_or_create_token_file(path: &std::path::Path) -> std::io::Result<Token> {
+    use std::io::Write;
+    match std::fs::read_to_string(path) {
+        Ok(content) => parse_token_hex(&content).ok_or_else(|| {
+            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid 64-hex token file")
+        }),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(parent) = path.parent() {
+                if !parent.as_os_str().is_empty() {
+                    std::fs::create_dir_all(parent)?;
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = std::fs::set_permissions(parent, std::fs::Permissions::from_mode(0o700));
+                    }
+                }
+            }
+            let mut raw = [0u8; 32];
+            fill_csprng(&mut raw)?;
+            let hex: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
+
+            let mut opts = std::fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            match opts.open(path) {
+                Ok(mut f) => {
+                    f.write_all(format!("{}\n", hex).as_bytes())?;
+                    f.flush()?;
+                    Ok(Token(raw))
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    let content = std::fs::read_to_string(path)?;
+                    parse_token_hex(&content).ok_or_else(|| {
+                        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid 64-hex token file")
+                    })
+                }
+                Err(e) => Err(e),
+            }
+        }
+        Err(e) => Err(e),
     }
 }
 
@@ -427,5 +525,21 @@ mod tests {
         assert!(!rl.allow("192.168.1.5", 104));
         assert!(!rl.allow("192.168.1.5", 163));
         assert!(rl.allow("192.168.1.5", 164));
+    }
+
+    #[test]
+    fn rate_limiter_is_bounded_and_token_file_atomic() {
+        let mut rl = AuthRateLimiter::new();
+        for i in 0..700u32 {
+            rl.record_failure(&format!("10.0.{}.{}", i >> 8, i & 0xFF), 1000);
+        }
+        assert!(rl.entries.len() <= 512);
+
+        let p = std::env::temp_dir().join(format!("inkcast_test_tok_{}.hex", std::process::id()));
+        let _ = std::fs::remove_file(&p);
+        let t1 = load_or_create_token_file(&p).unwrap();
+        let t2 = load_or_create_token_file(&p).unwrap();
+        assert_eq!(t1, t2);
+        let _ = std::fs::remove_file(&p);
     }
 }

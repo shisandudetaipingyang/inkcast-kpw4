@@ -62,6 +62,7 @@ pub struct EpdcScheduler {
     pub ultra_lite_y1: bool,
     pub on_prose_page: bool,
     pub in_flight: bool,
+    pub in_flight_frame_id: Option<u32>,
     pub in_flight_since: Option<Instant>,
     pub unacked_timeouts: u32,
     ping_sent_for_stall: bool,
@@ -99,6 +100,7 @@ impl EpdcScheduler {
             ultra_lite_y1: false,
             on_prose_page: false,
             in_flight: false,
+            in_flight_frame_id: None,
             in_flight_since: None,
             unacked_timeouts: 0,
             ping_sent_for_stall: false,
@@ -288,6 +290,7 @@ impl EpdcScheduler {
         if self.unacked_timeouts == 0 {
             self.unacked_timeouts = 1;
             self.in_flight = false;
+            self.in_flight_frame_id = None;
             self.in_flight_since = None;
             return CreditState::RetryOnce;
         }
@@ -302,6 +305,7 @@ impl EpdcScheduler {
         self.unacked_timeouts = 0;
         self.ping_sent_for_stall = false;
         self.in_flight = false;
+        self.in_flight_frame_id = None;
         self.in_flight_since = None;
     }
 
@@ -482,12 +486,28 @@ impl EpdcScheduler {
         let id = self.next_frame_id;
         self.next_frame_id = self.next_frame_id.wrapping_add(1).max(1);
         self.in_flight = true;
+        self.in_flight_frame_id = Some(id);
         self.in_flight_since = Some(now);
         id
     }
 
+    /// Validate `frame_id` before releasing EPDC credit so a delayed ACK from an earlier
+    /// timed-out frame cannot prematurely clear `in_flight` for a newer frame.
+    pub fn on_ack_frame(&mut self, frame_id: u32, status: AckStatus, wfm_used: u8, epdc_us: u32) -> bool {
+        if frame_id != 0 {
+            if let Some(expected) = self.in_flight_frame_id {
+                if frame_id != expected {
+                    return false;
+                }
+            }
+        }
+        self.on_ack(status, wfm_used, epdc_us);
+        true
+    }
+
     pub fn on_ack(&mut self, status: AckStatus, wfm_used: u8, epdc_us: u32) {
         self.in_flight = false;
+        self.in_flight_frame_id = None;
         self.in_flight_since = None;
         self.unacked_timeouts = 0;
         self.ping_sent_for_stall = false;
@@ -666,5 +686,21 @@ mod tests {
         // Disabling anti_flicker lets all ticks pass
         s.anti_flicker = false;
         assert!(!s.should_throttle_animation(8, coin_bbox, idle1 + Duration::from_millis(1000), false, false));
+    }
+
+    #[test]
+    fn stale_frame_ack_does_not_release_newer_in_flight_credit() {
+        let mut s = EpdcScheduler::new(RefreshProfile::Adaptive);
+        let t0 = Instant::now();
+        let f1 = s.mark_sent(t0);
+        assert_eq!(s.check_credit(t0 + Duration::from_millis(3300)), CreditState::RetryOnce);
+        let f2 = s.mark_sent(t0 + Duration::from_millis(3300));
+        assert_ne!(f1, f2);
+        // Late ACK for f1 must be ignored while f2 is in flight
+        assert!(!s.on_ack_frame(f1, AckStatus::Ok, 7, 200_000));
+        assert!(s.in_flight);
+        // Matching ACK for f2 releases credit cleanly
+        assert!(s.on_ack_frame(f2, AckStatus::Ok, 7, 200_000));
+        assert!(!s.in_flight);
     }
 }

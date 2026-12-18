@@ -1,14 +1,22 @@
 use crate::auth::{ct_eq, Token};
 use crate::backend::AndroidBackend;
-use crate::panel::{build_status_json, execute_action, PanelContext};
+use crate::panel::{build_status_json, execute_action, json_escape, PanelContext};
 use std::collections::HashMap;
 use std::io::{Read, Write};
 use std::net::{TcpListener, TcpStream};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 const MAX_TEXT_BYTES: usize = 4096;
+const MAX_HTTP_CONNS: usize = 32;
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 /// Lightweight authenticated HTTP companion input server.
 /// Defaults to `127.0.0.1:8765` (loopback). Requires Bearer token or HttpOnly SameSite=Strict cookie,
@@ -47,17 +55,23 @@ pub fn run_web_input_server_stoppable(
     listener.set_nonblocking(true)?;
     let token_hex: String = token.as_bytes().iter().map(|b| format!("{:02x}", b)).collect();
     let rate_map: Arc<Mutex<HashMap<String, (Instant, u32)>>> = Arc::new(Mutex::new(HashMap::new()));
+    let active_conns = Arc::new(AtomicUsize::new(0));
 
     while !stop.load(Ordering::Relaxed) {
         let mut stream = match listener.accept() {
             Ok((s, _)) => s,
             Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
-                std::thread::sleep(Duration::from_millis(80));
+                std::thread::sleep(Duration::from_millis(15));
                 continue;
             }
             Err(_) => continue,
         };
         let _ = stream.set_nonblocking(false);
+        if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_HTTP_CONNS {
+            active_conns.fetch_sub(1, Ordering::AcqRel);
+            let _ = send_resp(&mut stream, "503 Service Unavailable", "text/plain", "", "server busy");
+            continue;
+        }
         let peer_ip = stream
             .peer_addr()
             .map(|a| a.ip().to_string())
@@ -66,7 +80,9 @@ pub fn run_web_input_server_stoppable(
         let be = Arc::clone(&backend);
         let rm = Arc::clone(&rate_map);
         let pc = panel.clone();
+        let ac = Arc::clone(&active_conns);
         std::thread::spawn(move || {
+            let _guard = ConnGuard(ac);
             let _ = handle_http(&mut stream, &peer_ip, &tok, be.as_ref(), pc.as_ref(), &rm);
         });
     }
@@ -74,7 +90,7 @@ pub fn run_web_input_server_stoppable(
 }
 
 fn check_rate(rm: &Mutex<HashMap<String, (Instant, u32)>>, ip: &str) -> bool {
-    let mut g = rm.lock().unwrap();
+    let mut g = rm.lock().unwrap_or_else(|e| e.into_inner());
     if g.len() > 256 {
         g.clear();
     }
@@ -134,10 +150,23 @@ fn handle_http(
             if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                 hdr_end = Some(pos + 4);
                 let head_str = String::from_utf8_lossy(&raw[..pos]);
+                let mut seen_cl: Option<usize> = None;
                 for line in head_str.lines().skip(1) {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_len = v.trim().parse().unwrap_or(0);
+                            let parsed = match v.trim().parse::<usize>() {
+                                Ok(n) => n,
+                                Err(_) => {
+                                    return send_resp(stream, "400 Bad Request", "application/json", "", "{\"error\":\"invalid content-length\"}");
+                                }
+                            };
+                            if let Some(prev) = seen_cl {
+                                if prev != parsed {
+                                    return send_resp(stream, "400 Bad Request", "application/json", "", "{\"error\":\"conflicting content-length\"}");
+                                }
+                            }
+                            seen_cl = Some(parsed);
+                            content_len = parsed;
                             if content_len > MAX_TEXT_BYTES {
                                 return send_resp(stream, "413 Payload Too Large", "application/json", "", "{\"error\":\"too large\"}");
                             }
@@ -203,7 +232,7 @@ fn handle_http(
         if !bearer_ok && !cookie_ok {
             return send_resp(stream, "401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}");
         }
-        let j = format!("{{\"status\":\"ok\",\"backend\":\"{}\"}}", backend.backend_name());
+        let j = format!("{{\"status\":\"ok\",\"backend\":\"{}\"}}", json_escape(backend.backend_name()));
         return send_resp(stream, "200 OK", "application/json", "", &j);
     }
 
@@ -240,12 +269,13 @@ fn handle_http(
         if !bearer_ok && !cookie_ok {
             return send_resp(stream, "401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}");
         }
-        if !origin_hdr.is_empty() && !host_hdr.is_empty() {
+        if !origin_hdr.is_empty() {
             let origin_host = origin_hdr
                 .strip_prefix("http://")
                 .or_else(|| origin_hdr.strip_prefix("https://"))
-                .unwrap_or(&origin_hdr);
-            if origin_host != host_hdr {
+                .unwrap_or(&origin_hdr)
+                .trim_end_matches('/');
+            if host_hdr.is_empty() || origin_host != host_hdr {
                 return send_resp(stream, "403 Forbidden", "application/json", "", "{\"error\":\"origin mismatch\"}");
             }
         }
@@ -268,12 +298,13 @@ fn handle_http(
             return send_resp(stream, "401 Unauthorized", "application/json", "", "{\"error\":\"unauthorized\"}");
         }
         // CSRF Origin check: if Origin present, its host must match Host header
-        if !origin_hdr.is_empty() && !host_hdr.is_empty() {
+        if !origin_hdr.is_empty() {
             let origin_host = origin_hdr
                 .strip_prefix("http://")
                 .or_else(|| origin_hdr.strip_prefix("https://"))
-                .unwrap_or(&origin_hdr);
-            if origin_host != host_hdr {
+                .unwrap_or(&origin_hdr)
+                .trim_end_matches('/');
+            if host_hdr.is_empty() || origin_host != host_hdr {
                 return send_resp(stream, "403 Forbidden", "application/json", "", "{\"error\":\"origin mismatch\"}");
             }
         }
@@ -287,7 +318,7 @@ fn handle_http(
         match backend.inject_utf8_text(text) {
             Ok(()) => send_resp(stream, "200 OK", "application/json", "", "{\"ok\":true}"),
             Err(e) => {
-                let msg = format!("{{\"ok\":false,\"error\":\"{}\"}}", e);
+                let msg = format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e.to_string()));
                 send_resp(stream, "502 Bad Gateway", "application/json", "", &msg)
             }
         }

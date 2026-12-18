@@ -1,6 +1,6 @@
 /// Standard LZ4 raw block compressor and bounds-checked bomb-proof decompressor.
 /// Wire-compatible with reference LZ4_compress_default / LZ4_decompress_safe (raw block, no size prefix).
-/// Optimized with L1-resident `[u32; 4096]` reusable hash table, 64-bit word match extension,
+/// Optimized with reusable `[u32; 16384]` (64 KB) hash table, 64-bit word match extension,
 /// and standard LZ4 skip-acceleration on incompressible illustration regions.
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -19,7 +19,7 @@ const MF_LIMIT: usize = 12;
 const MAX_DISTANCE: usize = 65535;
 const NO_ENTRY: u32 = u32::MAX;
 
-/// Reusable L1-cache-resident (16 KB) workspace for zero-allocation LZ4 block compression.
+/// Reusable 64 KB (`[u32; 16384]`) workspace for zero-allocation LZ4 block compression.
 pub struct Lz4Workspace {
     table: [u32; HASH_SIZE],
 }

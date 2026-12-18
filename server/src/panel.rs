@@ -71,7 +71,11 @@ impl PanelContext {
     ) -> Arc<Self> {
         let repo_root = std::env::current_exe()
             .ok()
-            .and_then(|p| p.parent()?.parent()?.parent()?.parent().map(|x| x.to_path_buf()))
+            .and_then(|exe| {
+                exe.ancestors()
+                    .find(|a| a.join("deploy/debloat-redroid.sh").is_file())
+                    .map(|p| p.to_path_buf())
+            })
             .unwrap_or_else(|| PathBuf::from("."));
         Arc::new(Self {
             started_at: Instant::now(),
@@ -92,7 +96,7 @@ impl PanelContext {
     }
 }
 
-fn json_escape(s: &str) -> String {
+pub fn json_escape(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 8);
     for ch in s.chars() {
         match ch {
@@ -238,8 +242,7 @@ pub fn collect_snapshot(ctx: &PanelContext, force_refresh: bool) -> PanelSnapsho
     let enc_p95 = Telemetry::percentile(enc_slice, 95);
     let dec_p50 = Telemetry::percentile(dec_slice, 50);
     let epdc_p50 = Telemetry::percentile(epdc_slice, 50);
-    let start = enc_slice.len().saturating_sub(48);
-    let enc_history = enc_slice[start..].to_vec();
+    let enc_history = tele.enc_us_samples.recent(48);
 
     let android = get_android_snapshot(ctx, force_refresh);
     let compile_running = ctx.compile_running.load(Ordering::Relaxed);
@@ -289,8 +292,8 @@ pub fn build_status_json(ctx: &PanelContext, force_refresh: bool) -> String {
     let epdc_p50 = Telemetry::percentile(epdc_slice, 50);
 
     let mut enc_hist = String::from("[");
-    let start = enc_slice.len().saturating_sub(48);
-    for (idx, &v) in enc_slice[start..].iter().enumerate() {
+    let recent_enc = tele.enc_us_samples.recent(48);
+    for (idx, &v) in recent_enc.iter().enumerate() {
         if idx > 0 {
             enc_hist.push(',');
         }

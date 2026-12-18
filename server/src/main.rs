@@ -1,55 +1,24 @@
-use inkcast_server::auth::{fill_csprng, AuthRateLimiter, Token};
+use inkcast_server::auth::{default_token_path, load_or_create_token_file, parse_token_hex, AuthRateLimiter};
 use inkcast_server::backend::{AndroidBackend, MockFanqieBackend, RedroidAgentBackend};
 use inkcast_server::discovery::run_discovery_responder;
 use inkcast_server::panel::PanelContext;
 use inkcast_server::scheduler::RefreshProfile;
-use inkcast_server::session::{handle_client_session, Telemetry};
+use inkcast_server::session::{handle_client_session_managed, Telemetry};
 use inkcast_server::web_input::run_web_input_server_with_panel;
 
 use std::net::{Ipv4Addr, TcpListener};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
+const MAX_ACTIVE_CLIENTS: usize = 16;
+
 struct ClientCountGuard(Arc<AtomicUsize>);
 impl Drop for ClientCountGuard {
     fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::Relaxed);
+        self.0.fetch_sub(1, Ordering::AcqRel);
     }
-}
-
-fn parse_token_hex(s: &str) -> Option<Token> {
-    let s = s.trim();
-    if s.len() != 64 {
-        return None;
-    }
-    let mut out = [0u8; 32];
-    for i in 0..32 {
-        out[i] = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16).ok()?;
-    }
-    Some(Token(out))
-}
-
-fn load_or_create_token(path: &str) -> std::io::Result<Token> {
-    if let Ok(content) = std::fs::read_to_string(path) {
-        if let Some(t) = parse_token_hex(&content) {
-            return Ok(t);
-        }
-        return Err(std::io::Error::new(
-            std::io::ErrorKind::InvalidData,
-            "invalid 64-hex token file",
-        ));
-    }
-    let mut raw = [0u8; 32];
-    fill_csprng(&mut raw)?;
-    let hex: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
-    std::fs::write(path, format!("{}\n", hex))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
-    }
-    Ok(Token(raw))
 }
 
 fn main() -> std::io::Result<()> {
@@ -58,7 +27,7 @@ fn main() -> std::io::Result<()> {
     let mut web_bind = "127.0.0.1:8765".to_string();
     let mut agent_listen = "127.0.0.1:9766".to_string();
     let mut adb_serial = "127.0.0.1:5550".to_string();
-    let mut token_file = "/tmp/inkcast_token.hex".to_string();
+    let mut token_file = default_token_path();
     let mut token_hex_arg: Option<String> = None;
     let mut unsafe_dev_mock = false;
     let mut enable_discovery = false;
@@ -72,7 +41,7 @@ fn main() -> std::io::Result<()> {
             "--web-bind" if i + 1 < args.len() => { web_bind = args[i + 1].clone(); i += 2; }
             "--agent-listen" if i + 1 < args.len() => { agent_listen = args[i + 1].clone(); i += 2; }
             "--adb-serial" if i + 1 < args.len() => { adb_serial = args[i + 1].clone(); i += 2; }
-            "--token-file" if i + 1 < args.len() => { token_file = args[i + 1].clone(); i += 2; }
+            "--token-file" if i + 1 < args.len() => { token_file = PathBuf::from(&args[i + 1]); i += 2; }
             "--token-hex" if i + 1 < args.len() => { token_hex_arg = Some(args[i + 1].clone()); i += 2; }
             "--unsafe-dev-mock" => { unsafe_dev_mock = true; i += 1; }
             "--enable-discovery" => { enable_discovery = true; i += 1; }
@@ -95,7 +64,7 @@ fn main() -> std::io::Result<()> {
     let token = if let Some(h) = token_hex_arg {
         parse_token_hex(&h).expect("invalid --token-hex (need 64 hex chars)")
     } else {
-        load_or_create_token(&token_file)?
+        load_or_create_token_file(&token_file)?
     };
     let token_hex_for_agent: String = token.as_bytes().iter().map(|b| format!("{:02x}", b)).collect();
 
@@ -172,10 +141,26 @@ fn main() -> std::io::Result<()> {
         let rl = Arc::clone(&rate_limiter);
         let tl = Arc::clone(&tele);
         let ac = Arc::clone(&active_clients);
+        if ac.fetch_add(1, Ordering::AcqRel) >= MAX_ACTIVE_CLIENTS {
+            ac.fetch_sub(1, Ordering::AcqRel);
+            eprintln!("inkcast-server: max concurrent clients ({}) reached, dropping {}", MAX_ACTIVE_CLIENTS, peer_ip);
+            continue;
+        }
         std::thread::spawn(move || {
-            ac.fetch_add(1, Ordering::Relaxed);
-            let _guard = ClientCountGuard(ac);
-            if let Err(e) = handle_client_session(stream, peer_ip, token, web_port, profile, be, rl, Some(tl)) {
+            let _guard = ClientCountGuard(Arc::clone(&ac));
+            if let Err(e) = handle_client_session_managed(
+                stream,
+                peer_ip,
+                token,
+                web_port,
+                profile,
+                be,
+                rl,
+                Some(tl),
+                None,
+                Some(ac),
+                None,
+            ) {
                 eprintln!("session ended: {}", e);
             }
         });
