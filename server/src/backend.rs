@@ -9,36 +9,83 @@ use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
+/// Resolve the `adb` binary path across bundled, PATH, Android SDK, and Windows emulator locations.
+pub fn find_adb_path() -> std::path::PathBuf {
+    if let Ok(custom) = std::env::var("INKCAST_ADB") {
+        let p = std::path::PathBuf::from(custom.trim());
+        if p.is_file() {
+            return p;
+        }
+    }
+    #[cfg(target_os = "windows")]
+    let exe_name = "adb.exe";
+    #[cfg(not(target_os = "windows"))]
+    let exe_name = "adb";
+
+    if let Some(p) = std::env::current_exe()
+        .ok()
+        .and_then(|e| e.parent().map(|d| d.join(exe_name)))
+        .filter(|p| p.is_file())
+    {
+        return p;
+    }
+
+    if let Some(paths) = std::env::var_os("PATH") {
+        for dir in std::env::split_paths(&paths) {
+            let cand = dir.join(exe_name);
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        let mut cands: Vec<std::path::PathBuf> = Vec::new();
+        if let Ok(la) = std::env::var("LOCALAPPDATA") {
+            cands.push(std::path::PathBuf::from(la).join("Android\\Sdk\\platform-tools\\adb.exe"));
+        }
+        for env_k in ["ANDROID_HOME", "ANDROID_SDK_ROOT"] {
+            if let Ok(sdk) = std::env::var(env_k) {
+                cands.push(std::path::PathBuf::from(sdk).join("platform-tools\\adb.exe"));
+            }
+        }
+        for fixed in [
+            r"C:\Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe",
+            r"C:\Program Files\Netease\MuMu Player 12\shell\adb.exe",
+            r"D:\Program Files\Netease\MuMuPlayer-12.0\shell\adb.exe",
+            r"D:\Program Files\Netease\MuMu Player 12\shell\adb.exe",
+            r"C:\Program Files\Netease\MuMuPlayerGlobal-12.0\shell\adb.exe",
+            r"C:\LDPlayer\LDPlayer9\adb.exe",
+            r"C:\leidian\LDPlayer9\adb.exe",
+            r"D:\LDPlayer\LDPlayer9\adb.exe",
+            r"C:\Program Files\BlueStacks_nxt\HD-Adb.exe",
+            r"C:\Program Files (x86)\Nox\bin\nox_adb.exe",
+        ] {
+            cands.push(std::path::PathBuf::from(fixed));
+        }
+        for cand in cands {
+            if cand.is_file() {
+                return cand;
+            }
+        }
+    }
+
+    std::path::PathBuf::from(exe_name)
+}
+
 /// Construct a platform-aware `adb` `Command`:
-/// - Prefers an `adb`/`adb.exe` bundled beside the current executable, falling back to `PATH`.
+/// - Auto-discovers bundled, PATH, Android SDK, and Windows emulator `adb.exe`.
 /// - On Windows, applies `CREATE_NO_WINDOW` so background polling never flashes console windows.
 pub fn adb_command() -> Command {
+    let mut cmd = Command::new(find_adb_path());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        let exe_adb = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("adb.exe")))
-            .filter(|p| p.is_file());
-        let mut cmd = match exe_adb {
-            Some(path) => Command::new(path),
-            None => Command::new("adb.exe"),
-        };
         cmd.creation_flags(CREATE_NO_WINDOW);
-        cmd
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        let exe_adb = std::env::current_exe()
-            .ok()
-            .and_then(|p| p.parent().map(|d| d.join("adb")))
-            .filter(|p| p.is_file());
-        match exe_adb {
-            Some(path) => Command::new(path),
-            None => Command::new("adb"),
-        }
-    }
+    cmd
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -29,6 +29,7 @@ fn parse_cli() -> (EngineConfig, bool) {
             "--adb-serial" if i + 1 < args.len() => {
                 i += 1;
                 cfg.adb_serial = args[i].clone();
+                cfg.adb_serial_explicit = true;
             }
             "--tcp-bind" if i + 1 < args.len() => {
                 i += 1;

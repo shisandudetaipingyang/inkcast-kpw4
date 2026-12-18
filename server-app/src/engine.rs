@@ -16,7 +16,7 @@ use inkcast_server::web_input::run_web_input_server_stoppable;
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -44,6 +44,7 @@ pub struct EngineConfig {
     pub control_bind: String,
     pub agent_listen: String,
     pub adb_serial: String,
+    pub adb_serial_explicit: bool,
     pub token_file: PathBuf,
     pub enable_discovery: bool,
     pub advertise_ip: Ipv4Addr,
@@ -57,6 +58,7 @@ impl Default for EngineConfig {
             control_bind: "127.0.0.1:8765".to_string(),
             agent_listen: "127.0.0.1:9766".to_string(),
             adb_serial: "127.0.0.1:5550".to_string(),
+            adb_serial_explicit: false,
             token_file: default_token_path(),
             enable_discovery: true,
             advertise_ip: lan_ip,
@@ -86,6 +88,8 @@ pub struct ServerEngine {
     pub live_cfg: Arc<LiveSessionConfig>,
     pub repo_root: PathBuf,
     running: Mutex<Option<RunningState>>,
+    active_serial: Mutex<String>,
+    is_redroid: AtomicBool,
     starting: AtomicBool,
     stopping: AtomicBool,
     prebuild_running: AtomicBool,
@@ -98,11 +102,14 @@ pub struct ServerEngine {
 impl ServerEngine {
     pub fn new(cfg: EngineConfig) -> Arc<Self> {
         let repo_root = detect_repo_root();
+        let initial_serial = cfg.adb_serial.clone();
         let eng = Arc::new(Self {
             cfg,
             live_cfg: Arc::new(LiveSessionConfig::new(RefreshProfile::Adaptive)),
             repo_root,
             running: Mutex::new(None),
+            active_serial: Mutex::new(initial_serial),
+            is_redroid: AtomicBool::new(false),
             starting: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
             prebuild_running: AtomicBool::new(false),
@@ -117,6 +124,13 @@ impl ServerEngine {
             crate::kindle_usb::EMBEDDED_KPW4_ARM.len() / 1024
         ));
         eng
+    }
+
+    pub fn current_adb_serial(&self) -> String {
+        self.active_serial
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_else(|_| self.cfg.adb_serial.clone())
     }
 
     pub fn kindle_usb_snapshot(&self) -> KindleUsbState {
@@ -293,11 +307,12 @@ impl ServerEngine {
             // - Dismiss NotificationShade cleanly via swipe-up (never resets reading page).
             // - ONLY recover from Launcher if focus stays on Launcher for 2 consecutive ticks,
             //   and resume the existing Fanqie task (NEVER SplashActivity, which kicks reader back to Bookstore!).
+            // Auto-recover only on Redroid kiosk containers (never hijack personal phones/desktop emulators)
             let focus = snap.android.focused_app.as_str();
-            if snap.android.online && !focus.is_empty() {
+            if self.is_redroid.load(Ordering::Relaxed) && snap.android.online && !focus.is_empty() {
                 if focus.contains("NotificationShade") {
                     self.launcher_streak.store(0, Ordering::Relaxed);
-                    let serial = self.cfg.adb_serial.clone();
+                    let serial = self.current_adb_serial();
                     let ctx_ref = Arc::clone(&panel_ctx);
                     std::thread::spawn(move || {
                         let _ = adb_cmd()
@@ -309,7 +324,7 @@ impl ServerEngine {
                     let streak = self.launcher_streak.fetch_add(1, Ordering::Relaxed) + 1;
                     if streak >= 2 {
                         self.launcher_streak.store(0, Ordering::Relaxed);
-                        let serial = self.cfg.adb_serial.clone();
+                        let serial = self.current_adb_serial();
                         let ctx_ref = Arc::clone(&panel_ctx);
                         std::thread::spawn(move || {
                             let _ = adb_cmd()
@@ -329,14 +344,15 @@ impl ServerEngine {
             }
             return snap;
         }
-        // Offline fallback: still probe Redroid container status directly via ADB
+        // Offline fallback: still probe device status directly via ADB
+        let cur_serial = self.current_adb_serial();
         let mut snap = PanelSnapshot {
             backend: "stopped".to_string(),
-            adb_serial: self.cfg.adb_serial.clone(),
+            adb_serial: cur_serial.clone(),
             ..Default::default()
         };
         if force_refresh {
-            snap.android = probe_android_live(&self.cfg.adb_serial);
+            snap.android = probe_android_live(&cur_serial);
         }
         snap
     }
@@ -370,67 +386,158 @@ impl ServerEngine {
         });
     }
 
+    fn resolve_adb_device(&self) -> io::Result<String> {
+        let ver = adb_cmd().arg("version").output();
+        if let Err(e) = ver {
+            if e.kind() == io::ErrorKind::NotFound {
+                return Err(io::Error::new(
+                    io::ErrorKind::NotFound,
+                    "未找到 adb.exe：请安装 Android Platform-Tools 或将 adb.exe 放到本程序同目录",
+                ));
+            }
+            return Err(e);
+        }
+
+        let is_online = |ser: &str| -> bool {
+            adb_cmd()
+                .args(["-s", ser, "get-state"])
+                .output()
+                .map(|o| String::from_utf8_lossy(&o.stdout).trim() == "device")
+                .unwrap_or(false)
+        };
+
+        // 1. Try configured/explicit serial first (only adb connect if TCP endpoint responds or explicit)
+        let primary = self.cfg.adb_serial.clone();
+        if is_online(&primary) {
+            return Ok(primary);
+        }
+        if primary.contains(':') {
+            let tcp_open = primary
+                .parse::<SocketAddr>()
+                .ok()
+                .map(|sa| TcpStream::connect_timeout(&sa, Duration::from_millis(250)).is_ok())
+                .unwrap_or(true);
+            if self.cfg.adb_serial_explicit || tcp_open {
+                let _ = adb_cmd().args(["connect", &primary]).output();
+                if is_online(&primary) {
+                    return Ok(primary);
+                }
+            }
+        }
+        if self.cfg.adb_serial_explicit {
+            return Err(io::Error::new(
+                io::ErrorKind::NotConnected,
+                format!("ADB 设备 {} 未在线，请确认模拟器/Redroid 已启动", primary),
+            ));
+        }
+
+        // 2. Auto-detect any already-attached ADB device (USB phone, emulator-5554, connected MuMu/LDPlayer)
+        if let Ok(out) = adb_cmd().arg("devices").output() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines().skip(1) {
+                let mut cols = line.split_whitespace();
+                if let (Some(ser), Some(state)) = (cols.next(), cols.next()) {
+                    if state == "device" {
+                        return Ok(ser.to_string());
+                    }
+                }
+            }
+        }
+
+        // 3. Fast TCP probe of common local Windows/Linux Android emulator ADB ports
+        for port in [16384u16, 7555, 5555, 58526, 62001, 5550] {
+            let addr = SocketAddr::from(([127, 0, 0, 1], port));
+            if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
+                let cand = format!("127.0.0.1:{}", port);
+                let _ = adb_cmd().args(["connect", &cand]).output();
+                if is_online(&cand) {
+                    return Ok(cand);
+                }
+            }
+        }
+
+        Err(io::Error::new(
+            io::ErrorKind::NotConnected,
+            "未检测到安卓设备：请先打开 MuMu/雷电模拟器(开启ADB) 或连接 USB 手机/Redroid，再点「启动服务」",
+        ))
+    }
+
     pub fn start_blocking(&self) -> io::Result<()> {
         if self.is_running() {
             return Ok(());
         }
-        let serial = &self.cfg.adb_serial;
-        self.log(format!("正在初始化 Redroid ({}) 并拉起进程内 InkCast 服务端...", serial));
+        self.log("正在探测 ADB 安卓设备（MuMu/雷电/Redroid/USB）并拉起服务...");
 
         // Clean any stale standalone inkcast_server on Linux so ports 8766/8765/9766 bind cleanly
         #[cfg(target_os = "linux")]
         let _ = Command::new("pkill").args(["-x", "inkcast_server"]).status();
-        let _ = adb_cmd().args(["connect", serial]).output();
-        let _ = adb_cmd().args(["-s", serial, "root"]).output();
-        std::thread::sleep(Duration::from_millis(350));
-        let _ = adb_cmd().args(["connect", serial]).output();
 
-        // Verify ADB device online
-        let state_out = adb_cmd().args(["-s", serial, "get-state"]).output()?;
-        if String::from_utf8_lossy(&state_out.stdout).trim() != "device" {
-            return Err(io::Error::new(
-                io::ErrorKind::NotConnected,
-                format!("ADB 设备 {} 未在线，请确认 Redroid 容器已启动", serial),
-            ));
+        let serial_owned = self.resolve_adb_device()?;
+        if let Ok(mut g) = self.active_serial.lock() {
+            *g = serial_owned.clone();
         }
+        let serial = serial_owned.as_str();
 
-        // Fast idempotent display/network/IME/timezone tune:
-        // - Disable Android Private DNS (DoT) & prioritize local LAN router DNS (eliminates 3.5-5s Bookstore/chapter stalls!)
-        // - Enable visual LatinIME + show_ime_with_hard_keyboard=1 so Kindle touch keyboard always pops up!
-        // - Set Asia/Shanghai timezone & clear broken Android 12 policy_control so reading status bar is crisp & accurate!
-        let gw_dns = detect_lan_gateway_ipv4().unwrap_or_else(|| "192.168.1.1".to_string());
-        let tune_cmd = format!(
-            "ip link set eth0 mtu 1280 2>/dev/null || true; \
-             settings put global private_dns_mode off 2>/dev/null || true; \
-             ndc resolver setnetdns 100 '' {gw} 223.5.5.5 119.29.29.29 >/dev/null 2>&1 || true; \
-             setprop persist.sys.timezone Asia/Shanghai 2>/dev/null || true; \
-             wm size 1072x1448; wm density 300; \
-             settings put global window_animation_scale 0; \
-             settings put global transition_animation_scale 0; \
-             settings put global animator_duration_scale 0; \
-             settings delete global policy_control 2>/dev/null || true; \
-             cmd statusbar collapse 2>/dev/null || true; \
-             svc power stayon true; \
-             cmd deviceidle whitelist +com.dragon.read >/dev/null 2>&1 || true; \
-             pm disable-user --user 0 com.android.launcher3 >/dev/null 2>&1 || true; \
-             am force-stop com.android.launcher3 >/dev/null 2>&1 || true; \
-             pm enable --user 0 com.android.inputmethod.latin >/dev/null 2>&1 || true; \
-             ime enable com.android.inputmethod.latin/.LatinIME >/dev/null 2>&1 || true; \
-             ime enable com.android.adbkeyboard/.AdbIME >/dev/null 2>&1 || true; \
-             ime set com.android.inputmethod.latin/.LatinIME >/dev/null 2>&1 || true; \
-             settings put secure show_ime_with_hard_keyboard 1 2>/dev/null || true; \
-             pidof com.dragon.read >/dev/null 2>&1 || am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true",
-            gw = gw_dns
-        );
-        let _ = adb_cmd().args(["-s", serial, "shell", &tune_cmd]).output();
+        // Detect whether target is a Redroid container vs Windows emulator / real Android phone
+        let redroid_prop = adb_cmd()
+            .args(["-s", serial, "shell", "getprop ro.boot.redroid_fps"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+            .unwrap_or_default();
+        let is_redroid = !redroid_prop.is_empty() || serial.ends_with(":5550");
+        self.is_redroid.store(is_redroid, Ordering::Relaxed);
+        self.log(format!(
+            "已连接安卓设备：{} ({})",
+            serial,
+            if is_redroid { "Redroid 容器" } else { "本地模拟器/安卓设备" }
+        ));
 
-        // Background zero-ms Fanqie DNS pre-warm + ByteDance telemetry block (inspired by VeraDroid vdshim):
-        // resolves Fanqie Bookstore/chapter/cover CDN domains on host and writes /etc/hosts in Redroid.
-        {
-            let ser_dns = serial.clone();
+        if is_redroid {
+            let _ = adb_cmd().args(["-s", serial, "root"]).output();
+            std::thread::sleep(Duration::from_millis(350));
+            let _ = adb_cmd().args(["connect", serial]).output();
+
+            let gw_dns = detect_lan_gateway_ipv4().unwrap_or_else(|| "192.168.1.1".to_string());
+            let tune_cmd = format!(
+                "ip link set eth0 mtu 1280 2>/dev/null || true; \
+                 settings put global private_dns_mode off 2>/dev/null || true; \
+                 ndc resolver setnetdns 100 '' {gw} 223.5.5.5 119.29.29.29 >/dev/null 2>&1 || true; \
+                 setprop persist.sys.timezone Asia/Shanghai 2>/dev/null || true; \
+                 wm size 1072x1448; wm density 300; \
+                 settings put global window_animation_scale 0; \
+                 settings put global transition_animation_scale 0; \
+                 settings put global animator_duration_scale 0; \
+                 settings delete global policy_control 2>/dev/null || true; \
+                 cmd statusbar collapse 2>/dev/null || true; \
+                 svc power stayon true; \
+                 cmd deviceidle whitelist +com.dragon.read >/dev/null 2>&1 || true; \
+                 pm disable-user --user 0 com.android.launcher3 >/dev/null 2>&1 || true; \
+                 am force-stop com.android.launcher3 >/dev/null 2>&1 || true; \
+                 pm enable --user 0 com.android.inputmethod.latin >/dev/null 2>&1 || true; \
+                 ime enable com.android.inputmethod.latin/.LatinIME >/dev/null 2>&1 || true; \
+                 ime enable com.android.adbkeyboard/.AdbIME >/dev/null 2>&1 || true; \
+                 ime set com.android.inputmethod.latin/.LatinIME >/dev/null 2>&1 || true; \
+                 settings put secure show_ime_with_hard_keyboard 1 2>/dev/null || true; \
+                 pidof com.dragon.read >/dev/null 2>&1 || am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true",
+                gw = gw_dns
+            );
+            let _ = adb_cmd().args(["-s", serial, "shell", &tune_cmd]).output();
+
+            let ser_dns = serial_owned.clone();
             std::thread::spawn(move || {
                 warm_fanqie_hosts(&ser_dns);
             });
+        } else {
+            // Safe, non-destructive setup for Windows emulators (MuMu/LDPlayer/WSA) & real Android devices
+            let safe_tune = "wm size 1072x1448 2>/dev/null || true; \
+                 wm density 300 2>/dev/null || true; \
+                 settings put global window_animation_scale 0 2>/dev/null || true; \
+                 settings put global transition_animation_scale 0 2>/dev/null || true; \
+                 settings put global animator_duration_scale 0 2>/dev/null || true; \
+                 svc power stayon true 2>/dev/null || true; \
+                 ime enable com.android.adbkeyboard/.AdbIME >/dev/null 2>&1 || true; \
+                 pidof com.dragon.read >/dev/null 2>&1 || am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true";
+            let _ = adb_cmd().args(["-s", serial, "shell", safe_tune]).output();
         }
 
         // Extract embedded precompiled InkcastAgent DEX to PID-scoped temp file and push to Redroid
@@ -471,7 +578,7 @@ impl ServerEngine {
         let stop_flag = Arc::new(AtomicBool::new(false));
 
         // Spawn InkcastAgent in Redroid right after binding the TCP accept socket on a helper thread
-        let serial_s = serial.clone();
+        let serial_s = serial_owned.clone();
         let tok_s = token_hex.clone();
         let agent_spawn = std::thread::spawn(move || {
             std::thread::sleep(Duration::from_millis(220));
@@ -659,8 +766,9 @@ impl ServerEngine {
                 let _ = ch.kill();
                 let _ = ch.wait();
             }
+            let cur_serial = self.current_adb_serial();
             let _ = adb_cmd()
-                .args(["-s", &self.cfg.adb_serial, "shell", "pkill -f '[I]nkcastAgent' >/dev/null 2>&1 || true"])
+                .args(["-s", &cur_serial, "shell", "pkill -f '[I]nkcastAgent' >/dev/null 2>&1 || true"])
                 .output();
             self.log("✓ 服务已停止");
         }
@@ -675,7 +783,8 @@ impl ServerEngine {
                 let tmp = std::env::temp_dir().join(format!("inkcast-debloat-{}.sh", std::process::id()));
                 if fs::write(&tmp, EMBEDDED_DEBLOAT_SH).is_ok() {
                     let mut cmd = Command::new("bash");
-                    cmd.arg(&tmp).arg(&eng.cfg.adb_serial);
+                    let cur_serial = eng.current_adb_serial();
+                    cmd.arg(&tmp).arg(&cur_serial);
                     #[cfg(target_os = "windows")]
                     {
                         use std::os::windows::process::CommandExt;
@@ -767,7 +876,8 @@ impl ServerEngine {
         std::thread::spawn(move || {
             let script = eng.repo_root.join("tools/prebuild.sh");
             let mut cmd = Command::new("bash");
-            cmd.arg(&script).arg("--serial").arg(&eng.cfg.adb_serial);
+            let cur_serial = eng.current_adb_serial();
+            cmd.arg(&script).arg("--serial").arg(&cur_serial);
             #[cfg(target_os = "windows")]
             {
                 use std::os::windows::process::CommandExt;

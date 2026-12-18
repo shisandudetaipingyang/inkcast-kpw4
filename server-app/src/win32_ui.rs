@@ -425,7 +425,7 @@ pub fn run(engine: Arc<ServerEngine>) {
             left: 0,
             top: 0,
             right: 504,
-            bottom: 384,
+            bottom: 408,
         };
         AdjustWindowRect(&mut wr, style, 0);
         let title = to_wide("InkCast 番茄阅读助手 (Windows)");
@@ -521,7 +521,7 @@ pub fn run(engine: Arc<ServerEngine>) {
         SendMessageW(edit_hwnd, WM_SETFONT, font_ui as WPARAM, 1);
         let _btn_send = mk_btn("发送", ID_BTN_SEND, 396, 286, 86, 38);
 
-        let lbl_hint = mk_static("提示：上方输入框可输入中文直接发送到 Kindle 搜索框", 22, 338, 460, 24, font_ui);
+        let lbl_hint = mk_static("提示：上方输入框可输入中文直接发送到 Kindle 搜索框", 22, 338, 460, 48, font_ui);
 
         let latest_snap = Arc::new(Mutex::new(PanelSnapshot::default()));
         let cached_lan_ip = Arc::new(Mutex::new(
