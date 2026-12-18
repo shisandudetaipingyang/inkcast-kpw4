@@ -141,10 +141,17 @@ void ink_hmac_sha256(const uint8_t *key, size_t key_len,
     ink_sha256_update(&ctx, inner, 32u);
     ink_sha256_final(&ctx, out);
 
-    memset(k_pad, 0, sizeof(k_pad));
-    memset(ipad, 0, sizeof(ipad));
-    memset(opad, 0, sizeof(opad));
-    memset(inner, 0, sizeof(inner));
+    ink_secure_zero(k_pad, sizeof(k_pad));
+    ink_secure_zero(ipad, sizeof(ipad));
+    ink_secure_zero(opad, sizeof(opad));
+    ink_secure_zero(inner, sizeof(inner));
+}
+
+void ink_secure_zero(void *ptr, size_t len) {
+    volatile uint8_t *p = (volatile uint8_t *)ptr;
+    while (len-- > 0u) {
+        *p++ = 0u;
+    }
 }
 
 int ink_ct_eq(const uint8_t *a, const uint8_t *b, size_t len) {

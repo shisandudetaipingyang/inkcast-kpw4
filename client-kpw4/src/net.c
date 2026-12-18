@@ -1,5 +1,6 @@
 #define _GNU_SOURCE
 #include "net.h"
+#include "epdc.h"
 #include "hmac_sha256.h"
 #include "../../proto/inkcast_proto.h"
 
@@ -13,6 +14,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/socket.h>
+#include <sys/time.h>
 #include <time.h>
 #include <unistd.h>
 
@@ -24,7 +26,7 @@ static int hex_val(char c) {
 }
 
 int ink_parse_token_hex(const char *hex, uint8_t out[32]) {
-    if (!hex || strlen(hex) < 64u) return -1;
+    if (!hex || strlen(hex) != 64u) return -1;
     for (size_t i = 0u; i < 32u; ++i) {
         int hi = hex_val(hex[i * 2u]);
         int lo = hex_val(hex[i * 2u + 1u]);
@@ -56,6 +58,7 @@ static int send_all(int fd, const uint8_t *buf, size_t len) {
         ssize_t n = send(fd, buf + off, len - off, MSG_NOSIGNAL);
         if (n < 0) {
             if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) return -ETIMEDOUT;
             return -errno;
         }
         if (n == 0) return -EPIPE;
@@ -108,22 +111,41 @@ int ink_discover_lan(const uint8_t token[32], char out_ip[64], uint16_t *out_por
     dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
     (void)sendto(fd, req, sizeof(req), 0, (struct sockaddr *)&dst, sizeof(dst));
 
-    struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-    if (poll(&pfd, 1, timeout_ms) <= 0) {
-        close(fd);
-        return -ETIMEDOUT;
-    }
-    uint8_t resp[INKCAST_DISCOVERY_RESPONSE_SIZE];
-    ssize_t n = recvfrom(fd, resp, sizeof(resp), 0, NULL, NULL);
-    close(fd);
-    if (n != (ssize_t)sizeof(resp)) return -EBADMSG;
-    if (!ink_validate_discovery_response_prefix(resp, sizeof(resp))) return -EBADMSG;
-    if (!ink_ct_eq(resp + 16u, req + 8u, 16u)) return -EBADMSG;
-    if (!ink_verify_discovery_resp_hmac(token, resp)) return -EACCES;
+    uint64_t deadline_us = ink_now_us() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 1000) * 1000ULL;
+    for (;;) {
+        uint64_t now_us = ink_now_us();
+        if (now_us >= deadline_us) {
+            close(fd);
+            return -ETIMEDOUT;
+        }
+        uint64_t rem_us = deadline_us - now_us;
+        int wait_ms = (int)((rem_us * 4294967ULL) >> 32);
+        if (wait_ms < 1) wait_ms = 1;
 
-    snprintf(out_ip, 64u, "%u.%u.%u.%u", resp[8], resp[9], resp[10], resp[11]);
-    *out_port = ink_rd_u16(resp + 6u);
-    return 0;
+        struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
+        int pr = poll(&pfd, 1, wait_ms);
+        if (pr == 0) {
+            close(fd);
+            return -ETIMEDOUT;
+        }
+        if (pr < 0) {
+            if (errno == EINTR) continue;
+            int err = -errno;
+            close(fd);
+            return err;
+        }
+        uint8_t resp[INKCAST_DISCOVERY_RESPONSE_SIZE];
+        ssize_t n = recvfrom(fd, resp, sizeof(resp), 0, NULL, NULL);
+        if (n != (ssize_t)sizeof(resp)) continue;
+        if (!ink_validate_discovery_response_prefix(resp, sizeof(resp))) continue;
+        if (!ink_ct_eq(resp + 16u, req + 8u, 16u)) continue;
+        if (!ink_verify_discovery_resp_hmac(token, resp)) continue;
+
+        close(fd);
+        snprintf(out_ip, 64u, "%u.%u.%u.%u", resp[8], resp[9], resp[10], resp[11]);
+        *out_port = ink_rd_u16(resp + 6u);
+        return 0;
+    }
 }
 
 int ink_net_send_msg(ink_net_t *n, uint8_t msg_type, uint16_t flags,
@@ -169,6 +191,11 @@ int ink_net_send_msg(ink_net_t *n, uint8_t msg_type, uint16_t flags,
     int rc = send_all(n->fd, hdr, sizeof(hdr));
     if (rc == 0 && payload_len > 0u) rc = send_all(n->fd, payload, payload_len);
     if (rc == 0) rc = send_all(n->fd, full, INKCAST_SESSION_MAC_SIZE);
+    ink_secure_zero(k_pad, sizeof(k_pad));
+    ink_secure_zero(ipad, sizeof(ipad));
+    ink_secure_zero(opad, sizeof(opad));
+    ink_secure_zero(in_dig, sizeof(in_dig));
+    ink_secure_zero(full, sizeof(full));
     return rc;
 }
 
@@ -253,6 +280,8 @@ int ink_net_connect_and_auth(ink_net_t *n, const char *host, uint16_t port, cons
         }
     }
     if (fd_flags >= 0) (void)fcntl(fd, F_SETFL, fd_flags);
+    struct timeval snd_tv = { .tv_sec = 3, .tv_usec = 0 };
+    (void)setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &snd_tv, sizeof(snd_tv));
     n->fd = fd;
 
     /* Step 1: Send MSG_HELLO */
@@ -280,6 +309,10 @@ int ink_net_connect_and_auth(ink_net_t *n, const char *host, uint16_t port, cons
     }
     uint8_t chal[INKCAST_CHALLENGE_SIZE];
     memcpy(chal, pay, sizeof(chal));
+    if (ink_rd_u16(chal + 20u) != 1u) {
+        ink_net_close(n);
+        return -EPROTO;
+    }
 
     /* Step 3: Send MSG_AUTH */
     uint8_t auth_hmac[32];
@@ -318,6 +351,7 @@ void ink_net_close(ink_net_t *n) {
         n->fd = -1;
     }
     n->authenticated = 0;
-    memset(n->k_c2s, 0, sizeof(n->k_c2s));
-    memset(n->k_s2c, 0, sizeof(n->k_s2c));
+    ink_secure_zero(n->token, sizeof(n->token));
+    ink_secure_zero(n->k_c2s, sizeof(n->k_c2s));
+    ink_secure_zero(n->k_s2c, sizeof(n->k_s2c));
 }

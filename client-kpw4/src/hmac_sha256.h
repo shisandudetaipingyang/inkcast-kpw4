@@ -25,6 +25,7 @@ void ink_hmac_sha256(const uint8_t *key, size_t key_len,
                      uint8_t out[32]);
 
 int ink_ct_eq(const uint8_t *a, const uint8_t *b, size_t len);
+void ink_secure_zero(void *ptr, size_t len);
 
 /* InkCast v1 handshake & session key derivation (matches server/src/auth.rs 100%) */
 void ink_client_auth_hmac(const uint8_t token[32],

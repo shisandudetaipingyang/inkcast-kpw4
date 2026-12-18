@@ -57,6 +57,8 @@ static void draw_bmp_centered(uint8_t *y8, uint16_t bx, uint16_t by, uint16_t bw
 void ink_hud_init(ink_hud_t *h) {
     memset(h, 0, sizeof(*h));
     h->frontlight = 10;
+    h->frontlight_max = 240;
+    h->frontlight_synced = 0;
 }
 
 void ink_hud_open(ink_hud_t *h, uint8_t *shadow_y8) {
@@ -86,6 +88,11 @@ void ink_hud_open(ink_hud_t *h, uint8_t *shadow_y8) {
     }
 }
 
+void ink_hud_restore_top(const ink_hud_t *h, uint8_t *shadow_y8) {
+    if (!h || !h->visible || !shadow_y8) return;
+    memcpy(shadow_y8, h->saved_top, (size_t)INKCAST_GRID_W * INK_HUD_HEIGHT);
+}
+
 void ink_hud_on_remote_frame(ink_hud_t *h, uint8_t *shadow_y8) {
     if (!h || !h->visible || !shadow_y8) return;
     /* Preserve fresh remote pixels underneath the HUD before re-compositing the HUD bar */
@@ -110,7 +117,35 @@ ink_hud_action_t ink_hud_hit(const ink_hud_t *h, uint16_t x, uint16_t y) {
     return INK_HUD_ACT_NONE;
 }
 
+static int read_sysfs_int(const char *path, int fallback) {
+    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    if (fd < 0) return fallback;
+    char buf[32];
+    ssize_t n = read(fd, buf, sizeof(buf) - 1u);
+    close(fd);
+    if (n <= 0) return fallback;
+    buf[n] = '\0';
+    return atoi(buf);
+}
+
 void ink_hud_adjust_frontlight(ink_hud_t *h, int delta, int dry_run) {
+    if (!dry_run && !h->frontlight_synced) {
+        int max_br = read_sysfs_int("/sys/class/backlight/max77696-bl/max_brightness", 240);
+        if (max_br <= 0) max_br = 240;
+        h->frontlight_max = max_br;
+        int cur = read_sysfs_int("/sys/class/backlight/max77696-bl/brightness", -1);
+        if (cur >= 0) {
+            /* Map cur in [0..max_br] -> [0..24] without hardware division (IDIV=0) */
+            int lvl = 0;
+            while (lvl < 24) {
+                int next_thr = (int)(((uint32_t)(lvl + 1) * (uint32_t)max_br * 2731u) >> 16);
+                if (cur < next_thr) break;
+                lvl++;
+            }
+            h->frontlight = lvl;
+        }
+        h->frontlight_synced = 1;
+    }
     h->frontlight += delta;
     if (h->frontlight < 0) h->frontlight = 0;
     if (h->frontlight > 24) h->frontlight = 24;
@@ -119,7 +154,10 @@ void ink_hud_adjust_frontlight(ink_hud_t *h, int delta, int dry_run) {
     int fd = open("/sys/class/backlight/max77696-bl/brightness", O_WRONLY | O_CLOEXEC);
     if (fd >= 0) {
         char buf[16];
-        int val = h->frontlight * 10;
+        int max_br = (h->frontlight_max > 0) ? h->frontlight_max : 240;
+        int val = (h->frontlight >= 24)
+                      ? max_br
+                      : (int)(((uint32_t)h->frontlight * (uint32_t)max_br * 2731u) >> 16);
         int n = snprintf(buf, sizeof(buf), "%d\n", val);
         if (n > 0) {
             ssize_t w = write(fd, buf, (size_t)n);

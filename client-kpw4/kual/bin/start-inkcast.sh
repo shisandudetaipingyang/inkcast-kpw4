@@ -4,10 +4,35 @@
 # preserves power button & USB export, and restores Kindle UI reliably on any exit.
 set -u
 
-HERE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
-CONF="$HERE/inkcast.conf"
 RUN_DIR="/var/tmp/inkcast-run"
 SNAP_DIR="/var/local/inkcast"
+
+mkdir -p "$RUN_DIR"
+
+# Self-relocate off /mnt/us so even the parent /bin/sh holds ZERO open descriptors on /mnt/us
+if [ "${INKCAST_REEXEC:-0}" != "1" ]; then
+    HERE=$(CDPATH= cd -- "$(dirname -- "$0")/.." && pwd)
+    export INKCAST_HERE="$HERE"
+    export INKCAST_REEXEC=1
+    if [ "${1:-}" = "--probe" ]; then
+        cp -f "$HERE/bin/kpw4-probe-arm" "$RUN_DIR/kpw4-probe"
+        chmod 755 "$RUN_DIR/kpw4-probe"
+    else
+        cp -f "$HERE/bin/inkcast-kpw4-arm" "$RUN_DIR/inkcast-kpw4"
+        chmod 755 "$RUN_DIR/inkcast-kpw4"
+    fi
+    if [ -f "$HERE/inkcast.conf" ]; then
+        cp -f "$HERE/inkcast.conf" "$RUN_DIR/inkcast.conf"
+        chmod 600 "$RUN_DIR/inkcast.conf"
+    fi
+    cp -f "$0" "$RUN_DIR/start-inkcast.sh"
+    chmod 755 "$RUN_DIR/start-inkcast.sh"
+    cd / || exit 1
+    exec /bin/sh "$RUN_DIR/start-inkcast.sh" "$@"
+fi
+
+HERE="${INKCAST_HERE:-/mnt/us/extensions/inkcast}"
+CONF="$RUN_DIR/inkcast.conf"
 
 HOST=""
 ALT_HOST=""
@@ -18,13 +43,10 @@ if [ -f "$CONF" ]; then
     . "$CONF"
 fi
 
-mkdir -p "$RUN_DIR"
 mkdir -p "$SNAP_DIR" 2>/dev/null || SNAP_DIR="/var/tmp/inkcast-snap"
 mkdir -p "$SNAP_DIR"
 
 if [ "${1:-}" = "--probe" ]; then
-    cp -f "$HERE/bin/kpw4-probe-arm" "$RUN_DIR/kpw4-probe"
-    chmod 755 "$RUN_DIR/kpw4-probe"
     cd / || exit 1
     "$RUN_DIR/kpw4-probe" > "$SNAP_DIR/probe_report.json" 2>&1
     rc=$?
@@ -36,9 +58,6 @@ if [ -z "$TOKEN_HEX" ]; then
     echo "inkcast: TOKEN_HEX missing in $CONF" >&2
     exit 2
 fi
-
-cp -f "$HERE/bin/inkcast-kpw4-arm" "$RUN_DIR/inkcast-kpw4"
-chmod 755 "$RUN_DIR/inkcast-kpw4"
 
 # Detach CWD from /mnt/us immediately so USB mass-storage export is never locked
 cd / || exit 1
@@ -67,19 +86,23 @@ for _w in 1 2 3 4 5 6; do
 done
 killall -STOP awesome cvm 2>/dev/null || true
 
-ARGS="--token-hex $TOKEN_HEX --port $PORT --snapshot $SNAP_DIR/last_frame.rle"
-if [ -n "$HOST" ]; then
-    ARGS="$ARGS --host $HOST"
-fi
-if [ -n "$ALT_HOST" ]; then
-    ARGS="$ARGS --alt-host $ALT_HOST"
-fi
+DISCOVER_FLAG=""
 if [ "${1:-}" = "--discover" ] || [ -z "$HOST" ]; then
-    ARGS="$ARGS --discover"
+    DISCOVER_FLAG="--discover"
 fi
 
-# shellcheck disable=SC2086
-"$RUN_DIR/inkcast-kpw4" $ARGS > "$RUN_DIR/inkcast.log" 2>&1
+set -- --token-hex "$TOKEN_HEX" --port "$PORT" --snapshot "$SNAP_DIR/last_frame.rle"
+if [ -n "$HOST" ]; then
+    set -- "$@" --host "$HOST"
+fi
+if [ -n "$ALT_HOST" ]; then
+    set -- "$@" --alt-host "$ALT_HOST"
+fi
+if [ -n "$DISCOVER_FLAG" ]; then
+    set -- "$@" "$DISCOVER_FLAG"
+fi
+
+"$RUN_DIR/inkcast-kpw4" "$@" > "$RUN_DIR/inkcast.log" 2>&1
 rc=$?
 restore_kindle
 cp -f "$RUN_DIR/inkcast.log" "$HERE/last_run.log" 2>/dev/null || true

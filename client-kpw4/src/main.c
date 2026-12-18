@@ -51,10 +51,12 @@ static void queue_hud_refresh(ink_epdc_t *epdc, const uint8_t *shadow_y8,
         }
     }
     /* EPDC busy: mark top 4 tile rows dirty so HUD is guaranteed to paint the instant EPDC finishes! */
+    if (pending_dirty->count == 0u) {
+        *pending_wfm = INK_MXCFB_WF_DU;
+    }
     for (uint16_t idx = 0u; idx < (uint16_t)(INKCAST_GRID_TILES_X * 4u); ++idx) {
         ink_tile_mask_set(pending_dirty, idx);
     }
-    *pending_wfm = INK_MXCFB_WF_DU;
 }
 
 static void send_ack(ink_net_t *net, uint32_t frame_id, uint8_t status,
@@ -141,7 +143,7 @@ int main(int argc, char **argv) {
     }
     memset(shadow_y8, 0xFF, frame_sz);
 
-    ink_epdc_t epdc;
+    static ink_epdc_t epdc;
     if (ink_epdc_open(&epdc, fb_path, dry_run) != 0) {
         fprintf(stderr, "inkcast-kpw4: epdc open failed\n");
         return 4;
@@ -155,7 +157,7 @@ int main(int argc, char **argv) {
                               INK_MXCFB_WF_DU4, 0u, 0);
     }
 
-    ink_touch_t touch;
+    static ink_touch_t touch;
     int has_touch = 0;
     if (!dry_run && ink_touch_open(&touch, touch_path, 1) == 0) {
         has_touch = 1;
@@ -292,9 +294,11 @@ int main(int argc, char **argv) {
                 send_ack(&net, done.frame_id, INK_ACK_EPDC_ERR, done.wfm_used,
                          pending_dirty.count, last_decode_us, done.epdc_us);
                 if (trc >= 2 && !dry_run) {
-                    /* Two consecutive 3000ms EPDC timeouts -> safe reopen /dev/fb0 */
+                    /* Two consecutive 3000ms EPDC timeouts -> safe reopen /dev/fb0 (or exit if driver wedged) */
                     ink_epdc_close(&epdc);
-                    if (ink_epdc_open(&epdc, fb_path, 0) != 0) {
+                    if (atomic_load_explicit(&epdc.wait_exited, memory_order_acquire) == 0u ||
+                        ink_epdc_open(&epdc, fb_path, 0) != 0) {
+                        g_epdc_ptr = NULL;
                         g_stop = 1;
                         break;
                     }
@@ -361,8 +365,7 @@ int main(int argc, char **argv) {
                 }
             } else if (now_ns - last_rx_ns > 15000000000ULL) {
                 uint8_t ping_pay[8];
-                ink_wr_u32(ping_pay + 0u, (uint32_t)(now_ns & 0xFFFFFFFFULL));
-                ink_wr_u32(ping_pay + 4u, (uint32_t)(now_ns >> 32));
+                ink_wr_u64(ping_pay, ink_now_us());
                 if (ink_net_send_msg(&net, INK_MSG_PING, 0u, ping_pay, sizeof(ping_pay)) < 0) {
                     ink_net_close(&net);
                     continue;
@@ -446,6 +449,10 @@ int main(int argc, char **argv) {
                 ink_tile_mask_clear(&delta_dirty);
                 uint32_t fid = 0u;
                 uint8_t wfm = INK_MXCFB_WF_DU4;
+                if (hud.visible) {
+                    /* Restore real remote pixels under HUD before applying incremental delta tiles */
+                    ink_hud_restore_top(&hud, shadow_y8);
+                }
                 if (ink_decode_frame_delta(pay, plen, shadow_y8, scratch, INKCAST_MAX_PAYLOAD,
                                            &delta_dirty, &fid, &wfm) == 0) {
                     uint64_t t_dec1 = ink_now_ns();
@@ -465,6 +472,9 @@ int main(int argc, char **argv) {
                         fflush(stderr);
                     }
                 } else {
+                    if (hud.visible) {
+                        ink_hud_open(&hud, shadow_y8);
+                    }
                     send_ack(&net, 0u, INK_ACK_DECODE_ERR, 0u, 0u, 0u, 0u);
                     send_keyframe_req(&net, INK_KEYFRAME_DECODE_ERR);
                 }

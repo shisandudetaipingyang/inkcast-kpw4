@@ -176,9 +176,10 @@ int ink_touch_read(ink_touch_t *t, ink_touch_ev_t *out) {
 
             if (e.type == EV_ABS) {
                 if (e.code == ABS_MT_SLOT) {
-                    t->cur_slot = (e.value == 1) ? 1 : 0;
+                    t->cur_slot = e.value;
                 } else if (e.code == ABS_MT_TRACKING_ID) {
-                    int s = (t->cur_slot == 1) ? 1 : 0;
+                    if (t->cur_slot < 0 || t->cur_slot >= 2) continue;
+                    int s = t->cur_slot;
                     if (e.value >= 0) {
                         if (s == 0 && !t->active[0]) got_down = 1;
                         t->active[s] = 1;
@@ -188,10 +189,12 @@ int ink_touch_read(ink_touch_t *t, ink_touch_ev_t *out) {
                         t->active[s] = 0;
                     }
                 } else if (e.code == ABS_MT_POSITION_X || e.code == ABS_X) {
-                    int s = (e.code == ABS_X) ? 0 : ((t->cur_slot == 1) ? 1 : 0);
+                    int s = (e.code == ABS_X) ? 0 : t->cur_slot;
+                    if (s < 0 || s >= 2) continue;
                     t->x[s] = scale_axis(e.value, t->min_x, t->scale_x_q16, INKCAST_GRID_W - 1u);
                 } else if (e.code == ABS_MT_POSITION_Y || e.code == ABS_Y) {
-                    int s = (e.code == ABS_Y) ? 0 : ((t->cur_slot == 1) ? 1 : 0);
+                    int s = (e.code == ABS_Y) ? 0 : t->cur_slot;
+                    if (s < 0 || s >= 2) continue;
                     t->y[s] = scale_axis(e.value, t->min_y, t->scale_y_q16, INKCAST_GRID_H - 1u);
                 }
             } else if (e.type == EV_KEY && (e.code == BTN_TOUCH || e.code == BTN_LEFT)) {
@@ -204,8 +207,7 @@ int ink_touch_read(ink_touch_t *t, ink_touch_ev_t *out) {
                 }
             } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
                 uint64_t now_ns = ink_now_ns();
-                uint64_t ms = (now_ns * 4294967ULL) >> 32; /* us */
-                uint32_t ts_ms = (uint32_t)((ms * 4294967ULL) >> 32);
+                uint32_t ts_ms = ink_now_ms32();
 
                 if (got_two_finger) {
                     if (!t->hud_consumed) {

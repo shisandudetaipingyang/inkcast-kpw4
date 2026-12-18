@@ -116,6 +116,22 @@ uint64_t ink_now_ns(void) {
     return (uint64_t)ts.tv_sec * 1000000000ULL + (uint64_t)ts.tv_nsec;
 }
 
+/* Overflow-free monotonic clock helpers (zero hardware division, IDIV=0). */
+uint64_t ink_now_us(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t frac_us = ((uint64_t)ts.tv_nsec * 4294967ULL) >> 32;
+    return (uint64_t)ts.tv_sec * 1000000ULL + frac_us;
+}
+
+uint32_t ink_now_ms32(void) {
+    struct timespec ts;
+    clock_gettime(CLOCK_MONOTONIC, &ts);
+    uint64_t frac_us = ((uint64_t)ts.tv_nsec * 4294967ULL) >> 32;
+    uint64_t frac_ms = (frac_us * 4294967ULL) >> 32;
+    return (uint32_t)((uint64_t)ts.tv_sec * 1000ULL + frac_ms);
+}
+
 /* Division-free ns -> us conversion: (ns * 4294967ULL) >> 32 ~= ns / 1000 */
 static inline uint32_t ns_to_us_nodiv(uint64_t ns) {
     return (uint32_t)((ns * 4294967ULL) >> 32);
@@ -178,6 +194,7 @@ static void *wait_thread_fn(void *arg) {
         }
         pthread_mutex_unlock(&e->mu);
     }
+    atomic_store_explicit(&e->wait_exited, 1u, memory_order_release);
     return NULL;
 }
 
@@ -344,8 +361,11 @@ int ink_epdc_open(ink_epdc_t *e, const char *fb_path, int dry_run) {
 
     pthread_mutex_init(&e->mu, NULL);
     pthread_cond_init(&e->cv, NULL);
+    atomic_store_explicit(&e->wait_exited, 0u, memory_order_relaxed);
     int rc = pthread_create(&e->wait_tid, NULL, wait_thread_fn, e);
     if (rc != 0) {
+        pthread_cond_destroy(&e->cv);
+        pthread_mutex_destroy(&e->mu);
         ink_epdc_close(e);
         return -rc;
     }
@@ -360,9 +380,34 @@ void ink_epdc_close(ink_epdc_t *e) {
         e->wait_shutdown = 1;
         pthread_cond_signal(&e->cv);
         pthread_mutex_unlock(&e->mu);
-        pthread_join(e->wait_tid, NULL);
-        pthread_cond_destroy(&e->cv);
-        pthread_mutex_destroy(&e->mu);
+
+        if (e->wait_wedged) {
+            /* Driver ioctl wedged: close fb_fd first and wait briefly instead of hanging forever in pthread_join */
+            if (!e->dry_run && e->fb_fd >= 0) {
+                if (e->fb_wc && e->fb_map_len > 0u) {
+                    munmap(e->fb_wc, e->fb_map_len);
+                    e->fb_wc = NULL;
+                }
+                close(e->fb_fd);
+                e->fb_fd = -1;
+                e->pwrdown_saved = 0;
+            }
+            for (int i = 0; i < 20; ++i) {
+                if (atomic_load_explicit(&e->wait_exited, memory_order_acquire) != 0u) break;
+                usleep(10000);
+            }
+            if (atomic_load_explicit(&e->wait_exited, memory_order_acquire) != 0u) {
+                pthread_join(e->wait_tid, NULL);
+                pthread_cond_destroy(&e->cv);
+                pthread_mutex_destroy(&e->mu);
+            } else {
+                pthread_detach(e->wait_tid);
+            }
+        } else {
+            pthread_join(e->wait_tid, NULL);
+            pthread_cond_destroy(&e->cv);
+            pthread_mutex_destroy(&e->mu);
+        }
         e->wait_started = 0;
     }
     if (e->dry_run) {
@@ -574,6 +619,9 @@ int ink_epdc_check_timeout(ink_epdc_t *e, ink_epdc_done_t *out_err) {
         out_err->epdc_us  = ns_to_us_nodiv(elapsed_ns);
     }
     uint32_t streak = e->consecutive_timeouts;
+    if (streak >= 2u) {
+        e->wait_wedged = 1;
+    }
     atomic_store_explicit(&e->in_flight, 0u, memory_order_release);
     pthread_mutex_unlock(&e->mu);
     return (streak >= 2u) ? 2 : 1;

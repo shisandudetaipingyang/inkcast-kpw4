@@ -62,6 +62,8 @@ typedef struct {
     int              wait_started;
     int              wait_shutdown;
     int              wait_has_job;
+    _Atomic uint32_t wait_exited;
+    int              wait_wedged;
     uint32_t         job_marker;
     uint32_t         job_frame_id;
     uint8_t          job_wfm;
@@ -97,6 +99,8 @@ int  ink_epdc_probe_single_refresh(ink_epdc_t *e, const uint8_t *shadow_y8,
                                    uint8_t wfm, int full_flash, uint32_t *out_us);
 
 uint64_t ink_now_ns(void);
+uint64_t ink_now_us(void);
+uint32_t ink_now_ms32(void);
 
 #ifdef __cplusplus
 }

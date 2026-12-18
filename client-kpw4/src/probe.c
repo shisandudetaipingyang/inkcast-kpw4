@@ -18,6 +18,17 @@
 #include <sys/ioctl.h>
 #include <unistd.h>
 
+static void print_json_escaped(const char *s) {
+    for (const unsigned char *p = (const unsigned char *)s; *p; ++p) {
+        if (*p == '"' || *p == '\\') {
+            putchar('\\');
+            putchar((int)*p);
+        } else if (*p >= 0x20u) {
+            putchar((int)*p);
+        }
+    }
+}
+
 static void probe_input_devices(void) {
     DIR *d = opendir("/dev/input");
     if (!d) {
@@ -60,9 +71,10 @@ static void probe_input_devices(void) {
                 (void)ioctl(fd, EVIOCGABS(ABS_Y), &aiy);
             }
         }
-        printf("%s    {\"path\": \"%s\", \"name\": \"%s\", \"proto\": \"%s\", \"has_key\": %d, \"x_range\": [%d, %d], \"y_range\": [%d, %d]}",
-               first ? "" : ",\n", path, name, proto, has_key,
-               aix.minimum, aix.maximum, aiy.minimum, aiy.maximum);
+        printf("%s    {\"path\": \"%s\", \"name\": \"", first ? "" : ",\n", path);
+        print_json_escaped(name);
+        printf("\", \"proto\": \"%s\", \"has_key\": %d, \"x_range\": [%d, %d], \"y_range\": [%d, %d]}",
+               proto, has_key, aix.minimum, aix.maximum, aiy.minimum, aiy.maximum);
         first = 0;
         close(fd);
     }
