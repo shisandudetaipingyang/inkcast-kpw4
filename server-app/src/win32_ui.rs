@@ -112,6 +112,7 @@ extern "system" {
         psz_face_name: *const u16,
     ) -> HFONT;
     fn CreateSolidBrush(color: u32) -> HBRUSH;
+    fn DeleteObject(ho: *mut c_void) -> i32;
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
     fn SetBkColor(hdc: HDC, color: u32) -> u32;
 }
@@ -130,9 +131,11 @@ const SS_LEFT: u32 = 0x0000;
 
 const WM_DESTROY: u32 = 0x0002;
 const WM_SETFONT: u32 = 0x0030;
+const WM_KEYDOWN: u32 = 0x0100;
 const WM_COMMAND: u32 = 0x0111;
 const WM_TIMER: u32 = 0x0113;
 const WM_CTLCOLORSTATIC: u32 = 0x0138;
+const VK_RETURN: usize = 0x0D;
 const CW_USEDEFAULT: i32 = -2147483648;
 const SW_SHOW: i32 = 5;
 const IDC_ARROW: usize = 32512;
@@ -151,11 +154,26 @@ fn to_wide(s: &str) -> Vec<u16> {
     s.encode_utf16().chain(std::iter::once(0)).collect()
 }
 
+#[derive(Default)]
+struct UiTextCache {
+    status: String,
+    toggle: String,
+    kindle: String,
+    addr: String,
+    mode: String,
+    night: String,
+    eject: String,
+    hint: String,
+}
+
 struct WinApp {
     engine: Arc<ServerEngine>,
     latest_snap: Arc<Mutex<PanelSnapshot>>,
     stop_bg: Arc<AtomicBool>,
+    cache: Mutex<UiTextCache>,
     bg_brush: usize,
+    font_big: usize,
+    font_ui: usize,
     lbl_status: usize,
     lbl_kindle: usize,
     lbl_addr: usize,
@@ -174,6 +192,14 @@ static WIN_APP: OnceLock<WinApp> = OnceLock::new();
 unsafe fn set_text(hwnd_val: usize, text: &str) {
     let w = to_wide(text);
     SetWindowTextW(hwnd_val as HWND, w.as_ptr());
+}
+
+unsafe fn set_text_if_changed(hwnd_val: usize, cached: &mut String, text: &str) {
+    if cached != text {
+        cached.clear();
+        cached.push_str(text);
+        set_text(hwnd_val, text);
+    }
 }
 
 unsafe fn get_text(hwnd_val: usize) -> String {
@@ -203,15 +229,16 @@ unsafe fn refresh_ui() {
     let starting = app.engine.is_starting();
     let usb = app.engine.kindle_usb_snapshot();
 
+    let mut cache = app.cache.lock().unwrap_or_else(|e| e.into_inner());
     if running {
-        set_text(app.lbl_status, "● 正在运行");
-        set_text(app.btn_toggle, "停止服务");
+        set_text_if_changed(app.lbl_status, &mut cache.status, "● 正在运行");
+        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "停止服务");
     } else if starting {
-        set_text(app.lbl_status, "● 正在启动...");
-        set_text(app.btn_toggle, "启动中...");
+        set_text_if_changed(app.lbl_status, &mut cache.status, "● 正在启动...");
+        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "启动中...");
     } else {
-        set_text(app.lbl_status, "○ 未启动");
-        set_text(app.btn_toggle, "启动服务");
+        set_text_if_changed(app.lbl_status, &mut cache.status, "○ 未启动");
+        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "启动服务");
     }
     EnableWindow(app.btn_toggle as HWND, if starting { 0 } else { 1 });
     EnableWindow(app.btn_gc16 as HWND, if running { 1 } else { 0 });
@@ -230,14 +257,15 @@ unsafe fn refresh_ui() {
     } else {
         "请先点击「启动服务」，插上 Kindle 数据线会自动配好网络".to_string()
     };
-    set_text(app.lbl_kindle, &kindle_txt);
+    set_text_if_changed(app.lbl_kindle, &mut cache.kindle, &kindle_txt);
 
     let ip = detect_primary_lan_ipv4().unwrap_or(app.engine.cfg.advertise_ip);
-    set_text(app.lbl_addr, &format!("本机局域网地址：{}", ip));
+    set_text_if_changed(app.lbl_addr, &mut cache.addr, &format!("本机局域网地址：{}", ip));
 
     let lite = app.engine.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
-    set_text(
+    set_text_if_changed(
         app.btn_mode,
+        &mut cache.mode,
         if lite {
             "阅读模式：极速省流"
         } else {
@@ -246,8 +274,9 @@ unsafe fn refresh_ui() {
     );
     let night = TonePreset::from_u8(app.engine.live_cfg.tone_preset.load(Ordering::Relaxed))
         == TonePreset::DarkInvert;
-    set_text(
+    set_text_if_changed(
         app.btn_night,
+        &mut cache.night,
         if night {
             "夜间模式：已开启"
         } else {
@@ -257,8 +286,9 @@ unsafe fn refresh_ui() {
 
     let usb_mounted = usb.mounted_path.is_some();
     EnableWindow(app.btn_eject as HWND, if usb_mounted { 1 } else { 0 });
-    set_text(
+    set_text_if_changed(
         app.btn_eject,
+        &mut cache.eject,
         if usb_mounted {
             "安全弹出 Kindle"
         } else {
@@ -267,7 +297,7 @@ unsafe fn refresh_ui() {
     );
 
     if let Some(last) = app.engine.logs_snapshot().last() {
-        set_text(app.lbl_hint, last);
+        set_text_if_changed(app.lbl_hint, &mut cache.hint, last);
     }
 }
 
@@ -341,6 +371,9 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
             if let Some(app) = WIN_APP.get() {
                 app.stop_bg.store(true, Ordering::Relaxed);
                 app.engine.stop();
+                DeleteObject(app.font_big as *mut c_void);
+                DeleteObject(app.font_ui as *mut c_void);
+                DeleteObject(app.bg_brush as *mut c_void);
             }
             PostQuitMessage(0);
             0
@@ -485,7 +518,10 @@ pub fn run(engine: Arc<ServerEngine>) {
             engine: Arc::clone(&engine),
             latest_snap,
             stop_bg,
+            cache: Mutex::new(UiTextCache::default()),
             bg_brush: bg_brush as usize,
+            font_big: font_big as usize,
+            font_ui: font_ui as usize,
             lbl_status,
             lbl_kindle,
             lbl_addr,
@@ -514,6 +550,10 @@ pub fn run(engine: Arc<ServerEngine>) {
             pt: POINT { x: 0, y: 0 },
         };
         while GetMessageW(&mut msg, ptr::null_mut(), 0, 0) > 0 {
+            if msg.message == WM_KEYDOWN && msg.w_param == VK_RETURN && msg.hwnd == edit_hwnd {
+                SendMessageW(hwnd, WM_COMMAND, ID_BTN_SEND, 0);
+                continue;
+            }
             TranslateMessage(&msg);
             DispatchMessageW(&msg);
         }

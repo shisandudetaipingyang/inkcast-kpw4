@@ -32,6 +32,7 @@ extern "C" {
         func: extern "C" fn(Ptr) -> c_int,
         data: Ptr,
     ) -> c_uint;
+    pub fn g_source_remove(tag: c_uint) -> c_int;
     pub fn g_bytes_new(data: *const u8, size: usize) -> Ptr;
     pub fn g_bytes_unref(bytes: Ptr);
 
@@ -52,7 +53,7 @@ extern "C" {
 
     pub fn gdk_display_get_default() -> Ptr;
     pub fn gtk_css_provider_new() -> Ptr;
-    pub fn gtk_css_provider_load_from_string(provider: Ptr, css: *const c_char);
+    pub fn gtk_css_provider_load_from_data(provider: Ptr, data: *const c_char, length: isize);
     pub fn gtk_style_context_add_provider_for_display(display: Ptr, provider: Ptr, priority: c_uint);
 
     // Widgets & Layout

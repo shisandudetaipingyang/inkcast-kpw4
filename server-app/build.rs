@@ -75,11 +75,26 @@ fn main() {
         println!("cargo:rustc-link-lib=kernel32");
         println!("cargo:rustc-link-lib=ws2_32");
         println!("cargo:rustc-link-lib=bcrypt");
-        println!("cargo:rustc-link-arg=-Wl,--subsystem,windows");
+        let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+        if target_env == "msvc" {
+            println!("cargo:rustc-link-arg=/SUBSYSTEM:WINDOWS");
+            println!("cargo:rustc-link-arg=/ENTRY:mainCRTStartup");
+        } else {
+            println!("cargo:rustc-link-arg=-Wl,--subsystem,windows");
+        }
     } else {
-        // Link directly to system GTK4 runtime shared objects (zero crates.io or -dev headers required)
+        // Link directly to system GTK4 runtime shared objects across x86_64/ARM64/Debian/Fedora/Arch
         println!("cargo:rustc-link-arg=-Wl,--as-needed");
-        println!("cargo:rustc-link-arg=-L/usr/lib/x86_64-linux-gnu");
+        for dir in [
+            "/usr/lib/x86_64-linux-gnu",
+            "/usr/lib/aarch64-linux-gnu",
+            "/usr/lib64",
+            "/usr/lib",
+        ] {
+            if std::path::Path::new(dir).is_dir() {
+                println!("cargo:rustc-link-arg=-L{}", dir);
+            }
+        }
         println!("cargo:rustc-link-arg=-l:libgtk-4.so.1");
         println!("cargo:rustc-link-arg=-l:libgio-2.0.so.0");
         println!("cargo:rustc-link-arg=-l:libgobject-2.0.so.0");

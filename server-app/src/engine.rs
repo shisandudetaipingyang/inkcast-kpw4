@@ -4,24 +4,34 @@ use crate::kindle_usb::{
     detect_alt_ipv4, detect_kindle_mount, detect_primary_lan_ipv4, safe_eject_kindle,
     sync_kindle_usb, KindleUsbState,
 };
-use inkcast_server::auth::{fill_csprng, AuthRateLimiter, Token};
+use inkcast_server::auth::{default_token_path, load_or_create_token_file, AuthRateLimiter};
 use inkcast_server::backend::{AndroidBackend, RedroidAgentBackend};
-use inkcast_server::discovery::run_discovery_responder;
+use inkcast_server::discovery::run_discovery_responder_stoppable;
 use inkcast_server::panel::{collect_snapshot, execute_action, probe_android_live, PanelContext, PanelSnapshot};
 use inkcast_server::pipeline::{lut_bytes, TonePreset};
 use inkcast_server::scheduler::RefreshProfile;
-use inkcast_server::session::{handle_client_session_with_config, LiveSessionConfig, Telemetry};
+use inkcast_server::session::{handle_client_session_managed, LiveSessionConfig, Telemetry};
 use inkcast_server::web_input::run_web_input_server_stoppable;
 
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+const MAX_ACTIVE_CLIENTS: usize = 16;
+
+struct ClientCountGuard(Arc<AtomicUsize>);
+impl Drop for ClientCountGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 pub const EMBEDDED_AGENT_JAR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inkcast-agent.jar"));
 pub const EMBEDDED_DEBLOAT_SH: &str = include_str!(concat!(env!("OUT_DIR"), "/debloat-redroid.sh"));
@@ -47,7 +57,7 @@ impl Default for EngineConfig {
             control_bind: "127.0.0.1:8765".to_string(),
             agent_listen: "127.0.0.1:9766".to_string(),
             adb_serial: "127.0.0.1:5550".to_string(),
-            token_file: std::env::temp_dir().join("inkcast_token.hex"),
+            token_file: default_token_path(),
             enable_discovery: true,
             advertise_ip: lan_ip,
         }
@@ -68,6 +78,7 @@ struct RunningState {
     backend: Arc<RedroidAgentBackend>,
     panel_ctx: Arc<PanelContext>,
     agent_child: Option<Child>,
+    bg_handles: Vec<JoinHandle<()>>,
 }
 
 pub struct ServerEngine {
@@ -142,7 +153,7 @@ impl ServerEngine {
             .and_then(|p| p.parse().ok())
             .unwrap_or(8766);
 
-        let token = match load_or_create_token(&self.cfg.token_file) {
+        let token = match load_or_create_token_file(&self.cfg.token_file) {
             Ok(t) => t,
             Err(_) => return,
         };
@@ -268,49 +279,53 @@ impl ServerEngine {
     }
 
     pub fn collect_snapshot(&self, force_refresh: bool) -> PanelSnapshot {
-        if let Ok(g) = self.running.lock() {
-            if let Some(ref rs) = *g {
-                let snap = collect_snapshot(&rs.panel_ctx, force_refresh);
-                // Safe Fanqie Kiosk Watchdog:
-                // - Dismiss NotificationShade cleanly via swipe-up (never resets reading page).
-                // - ONLY recover from Launcher if focus stays on Launcher for 2 consecutive ticks,
-                //   and resume the existing Fanqie task (NEVER SplashActivity, which kicks reader back to Bookstore!).
-                let focus = snap.android.focused_app.as_str();
-                if snap.android.online && !focus.is_empty() {
-                    if focus.contains("NotificationShade") {
+        // Clone PanelContext under a brief lock so synchronous ADB probing NEVER blocks UI/stop()!
+        let panel_ctx = self
+            .running
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|rs| Arc::clone(&rs.panel_ctx)));
+        if let Some(panel_ctx) = panel_ctx {
+            let snap = collect_snapshot(&panel_ctx, force_refresh);
+            // Safe Fanqie Kiosk Watchdog:
+            // - Dismiss NotificationShade cleanly via swipe-up (never resets reading page).
+            // - ONLY recover from Launcher if focus stays on Launcher for 2 consecutive ticks,
+            //   and resume the existing Fanqie task (NEVER SplashActivity, which kicks reader back to Bookstore!).
+            let focus = snap.android.focused_app.as_str();
+            if snap.android.online && !focus.is_empty() {
+                if focus.contains("NotificationShade") {
+                    self.launcher_streak.store(0, Ordering::Relaxed);
+                    let serial = self.cfg.adb_serial.clone();
+                    let ctx_ref = Arc::clone(&panel_ctx);
+                    std::thread::spawn(move || {
+                        let _ = adb_cmd()
+                            .args(["-s", &serial, "shell", "input swipe 536 1350 536 100 100; cmd statusbar collapse 2>/dev/null || true"])
+                            .output();
+                        ctx_ref.invalidate_cache();
+                    });
+                } else if focus.contains("launcher") || focus.contains("Launcher") || snap.android.fanqie_pid == "-" {
+                    let streak = self.launcher_streak.fetch_add(1, Ordering::Relaxed) + 1;
+                    if streak >= 2 {
                         self.launcher_streak.store(0, Ordering::Relaxed);
                         let serial = self.cfg.adb_serial.clone();
-                        let ctx_ref = Arc::clone(&rs.panel_ctx);
+                        let ctx_ref = Arc::clone(&panel_ctx);
                         std::thread::spawn(move || {
                             let _ = adb_cmd()
-                                .args(["-s", &serial, "shell", "input swipe 536 1350 536 100 100; cmd statusbar collapse 2>/dev/null || true"])
+                                .args([
+                                    "-s",
+                                    &serial,
+                                    "shell",
+                                    "am force-stop com.android.launcher3 >/dev/null 2>&1 || true; am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true",
+                                ])
                                 .output();
                             ctx_ref.invalidate_cache();
                         });
-                    } else if focus.contains("launcher") || focus.contains("Launcher") || snap.android.fanqie_pid == "-" {
-                        let streak = self.launcher_streak.fetch_add(1, Ordering::Relaxed) + 1;
-                        if streak >= 2 {
-                            self.launcher_streak.store(0, Ordering::Relaxed);
-                            let serial = self.cfg.adb_serial.clone();
-                            let ctx_ref = Arc::clone(&rs.panel_ctx);
-                            std::thread::spawn(move || {
-                                let _ = adb_cmd()
-                                    .args([
-                                        "-s",
-                                        &serial,
-                                        "shell",
-                                        "am force-stop com.android.launcher3 >/dev/null 2>&1 || true; am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true",
-                                    ])
-                                    .output();
-                                ctx_ref.invalidate_cache();
-                            });
-                        }
-                    } else {
-                        self.launcher_streak.store(0, Ordering::Relaxed);
                     }
+                } else {
+                    self.launcher_streak.store(0, Ordering::Relaxed);
                 }
-                return snap;
             }
+            return snap;
         }
         // Offline fallback: still probe Redroid container status directly via ADB
         let mut snap = PanelSnapshot {
@@ -416,12 +431,13 @@ impl ServerEngine {
             });
         }
 
-        // Extract embedded precompiled InkcastAgent DEX and push to Redroid
-        let tmp_jar = std::env::temp_dir().join("inkcast-embedded-agent.jar");
+        // Extract embedded precompiled InkcastAgent DEX to PID-scoped temp file and push to Redroid
+        let tmp_jar = std::env::temp_dir().join(format!("inkcast-agent-{}.jar", std::process::id()));
         fs::write(&tmp_jar, EMBEDDED_AGENT_JAR)?;
         let push_status = adb_cmd()
             .args(["-s", serial, "push", tmp_jar.to_str().unwrap_or(""), "/data/local/tmp/inkcast-agent.jar"])
             .output()?;
+        let _ = fs::remove_file(&tmp_jar);
         if !push_status.status.success() {
             return Err(io::Error::new(io::ErrorKind::Other, "adb push embedded InkcastAgent failed"));
         }
@@ -443,7 +459,7 @@ impl ServerEngine {
             .args(["-s", serial, "shell", "pkill -f '[I]nkcastAgent' >/dev/null 2>&1 || true"])
             .output();
 
-        let token = load_or_create_token(&self.cfg.token_file)?;
+        let token = load_or_create_token_file(&self.cfg.token_file)?;
         let token_hex: String = token.as_bytes().iter().map(|b| format!("{:02x}", b)).collect();
 
         let stop_flag = Arc::new(AtomicBool::new(false));
@@ -506,22 +522,25 @@ impl ServerEngine {
             .and_then(|p| p.parse().ok())
             .unwrap_or(8766);
 
+        let mut bg_handles: Vec<JoinHandle<()>> = Vec::new();
+
         // Local authenticated Control / Chinese-text companion API (no web UI)
         {
             let wb = self.cfg.control_bind.clone();
             let be = Arc::clone(&backend_dyn);
             let pc = Arc::clone(&panel_ctx);
             let st = Arc::clone(&stop_flag);
-            std::thread::spawn(move || {
+            bg_handles.push(std::thread::spawn(move || {
                 let _ = run_web_input_server_stoppable(&wb, token, be, Some(pc), st);
-            });
+            }));
         }
 
         if self.cfg.enable_discovery {
             let adv = self.cfg.advertise_ip;
-            std::thread::spawn(move || {
-                let _ = run_discovery_responder("0.0.0.0:8767", adv, tcp_port, web_port, token);
-            });
+            let st = Arc::clone(&stop_flag);
+            bg_handles.push(std::thread::spawn(move || {
+                let _ = run_discovery_responder_stoppable("0.0.0.0:8767", adv, tcp_port, web_port, token, st);
+            }));
         }
 
         // Main InkCast v1 KPW4 TCP server loop (stoppable)
@@ -534,17 +553,21 @@ impl ServerEngine {
             let ac = Arc::clone(&active_clients);
             let lc = Arc::clone(&self.live_cfg);
             let st = Arc::clone(&stop_flag);
-            std::thread::spawn(move || {
+            bg_handles.push(std::thread::spawn(move || {
                 while !st.load(Ordering::Relaxed) {
                     let stream = match listener.accept() {
                         Ok((s, _)) => s,
                         Err(ref e) if e.kind() == io::ErrorKind::WouldBlock => {
-                            std::thread::sleep(Duration::from_millis(50));
+                            std::thread::sleep(Duration::from_millis(25));
                             continue;
                         }
                         Err(_) => continue,
                     };
                     let _ = stream.set_nonblocking(false);
+                    if ac.fetch_add(1, Ordering::AcqRel) >= MAX_ACTIVE_CLIENTS {
+                        ac.fetch_sub(1, Ordering::AcqRel);
+                        continue;
+                    }
                     let peer_ip = stream
                         .peer_addr()
                         .map(|a| a.ip().to_string())
@@ -554,9 +577,10 @@ impl ServerEngine {
                     let tl2 = Arc::clone(&tl);
                     let ac2 = Arc::clone(&ac);
                     let lc2 = Arc::clone(&lc);
+                    let st2 = Arc::clone(&st);
                     std::thread::spawn(move || {
-                        ac2.fetch_add(1, Ordering::Relaxed);
-                        let _ = handle_client_session_with_config(
+                        let _guard = ClientCountGuard(Arc::clone(&ac2));
+                        let _ = handle_client_session_managed(
                             stream,
                             peer_ip,
                             token,
@@ -566,11 +590,12 @@ impl ServerEngine {
                             rl2,
                             Some(tl2),
                             Some(lc2),
+                            Some(ac2),
+                            Some(st2),
                         );
-                        ac2.fetch_sub(1, Ordering::Relaxed);
                     });
                 }
-            });
+            }));
         }
 
         if let Ok(mut g) = self.running.lock() {
@@ -579,6 +604,7 @@ impl ServerEngine {
                 backend,
                 panel_ctx,
                 agent_child,
+                bg_handles,
             });
         }
 
@@ -594,6 +620,9 @@ impl ServerEngine {
         if let Some(mut rs) = taken {
             rs.stop_flag.store(true, Ordering::SeqCst);
             rs.backend.close_agent_stream();
+            for h in rs.bg_handles.drain(..) {
+                let _ = h.join();
+            }
             if let Some(mut ch) = rs.agent_child.take() {
                 let _ = ch.kill();
                 let _ = ch.wait();
@@ -610,10 +639,11 @@ impl ServerEngine {
         eng.log(format!("执行操作: {} ...", action));
         std::thread::spawn(move || {
             if action == "debloat" {
-                // Use embedded debloat script so the binary is 100% self-contained!
-                let tmp = PathBuf::from("/tmp/inkcast-embedded-debloat.sh");
+                // Use embedded debloat script in PID-scoped temp file so the binary is 100% self-contained!
+                let tmp = std::env::temp_dir().join(format!("inkcast-debloat-{}.sh", std::process::id()));
                 if fs::write(&tmp, EMBEDDED_DEBLOAT_SH).is_ok() {
                     let res = Command::new("bash").arg(&tmp).arg(&eng.cfg.adb_serial).output();
+                    let _ = fs::remove_file(&tmp);
                     match res {
                         Ok(o) if o.status.success() => {
                             let tail = String::from_utf8_lossy(&o.stdout)
@@ -624,7 +654,7 @@ impl ServerEngine {
                             eng.log(format!("✓ 极简去臃肿完成: {}", tail));
                         }
                         Ok(o) => eng.log(format!("✗ 去臃肿失败: {}", String::from_utf8_lossy(&o.stderr).trim())),
-                        Err(e) => eng.log(format!("✗ 执行异常: {}", e)),
+                        Err(e) => eng.log(format!("✗ 执行异常 (需要 bash): {}", e)),
                     }
                     if let Ok(g) = eng.running.lock() {
                         if let Some(ref rs) = *g {
@@ -847,11 +877,12 @@ fn warm_fanqie_hosts(serial: &str) {
         return;
     }
     let body = lines.join("\n") + "\n";
-    let tmp = std::env::temp_dir().join("inkcast-redroid-hosts");
+    let tmp = std::env::temp_dir().join(format!("inkcast-redroid-hosts-{}", std::process::id()));
     if fs::write(&tmp, body).is_ok() {
         let _ = adb_cmd()
             .args(["-s", serial, "push", tmp.to_str().unwrap_or(""), "/etc/hosts"])
             .output();
+        let _ = fs::remove_file(&tmp);
     }
 }
 
@@ -863,38 +894,7 @@ fn detect_repo_root() -> PathBuf {
             }
         }
     }
-    PathBuf::from("/home/aaa/Projects/v_mini2")
-}
-
-fn load_or_create_token(path: &Path) -> io::Result<Token> {
-    if let Ok(content) = fs::read_to_string(path) {
-        let s = content.trim();
-        if s.len() == 64 {
-            let mut out = [0u8; 32];
-            let mut ok = true;
-            for i in 0..32 {
-                if let Ok(b) = u8::from_str_radix(&s[i * 2..i * 2 + 2], 16) {
-                    out[i] = b;
-                } else {
-                    ok = false;
-                    break;
-                }
-            }
-            if ok {
-                return Ok(Token(out));
-            }
-        }
-    }
-    let mut raw = [0u8; 32];
-    fill_csprng(&mut raw)?;
-    let hex: String = raw.iter().map(|b| format!("{:02x}", b)).collect();
-    fs::write(path, format!("{}\n", hex))?;
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        let _ = fs::set_permissions(path, fs::Permissions::from_mode(0o600));
-    }
-    Ok(Token(raw))
+    std::env::current_dir().unwrap_or_else(|_| PathBuf::from("."))
 }
 
 fn extract_json_str(json: &str, key: &str) -> Option<String> {

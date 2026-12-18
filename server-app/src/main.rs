@@ -195,7 +195,7 @@ entry.s-entry {
     struct UiHandles {
         engine: Arc<ServerEngine>,
         latest_snap: Arc<Mutex<PanelSnapshot>>,
-        _stop_bg: Arc<AtomicBool>,
+        stop_bg: Arc<AtomicBool>,
         lbl_status: Ptr,
         lbl_kindle: Ptr,
         lbl_addr: Ptr,
@@ -213,6 +213,9 @@ entry.s-entry {
     extern "C" fn on_ui_tick(data: *mut c_void) -> c_int {
       unsafe {
         let ui = &mut *(data as *mut UiHandles);
+        if ui.stop_bg.load(Ordering::Relaxed) {
+            return 0;
+        }
         let snap = ui
             .latest_snap
             .lock()
@@ -320,11 +323,18 @@ entry.s-entry {
       }
     }
 
+    struct ActivateData {
+        engine: Arc<ServerEngine>,
+        stop_bg: Arc<AtomicBool>,
+    }
+
     unsafe extern "C" fn on_activate(app: Ptr, data: *mut c_void) {
-        let engine = Arc::clone(&*(data as *const Arc<ServerEngine>));
+        let act = &*(data as *const ActivateData);
+        let engine = Arc::clone(&act.engine);
+        let stop_bg = Arc::clone(&act.stop_bg);
         let prov = gtk_css_provider_new();
         let css_c = cstr(SIMPLE_DARK_CSS);
-        gtk_css_provider_load_from_string(prov, css_c.as_ptr());
+        gtk_css_provider_load_from_data(prov, css_c.as_ptr(), -1);
         gtk_style_context_add_provider_for_display(gdk_display_get_default(), prov, CSS_PRIO_APP);
 
         let win = gtk_application_window_new(app);
@@ -479,7 +489,6 @@ entry.s-entry {
 
         // Background poller (status + Kindle USB hot-plug)
         let latest_snap = Arc::new(Mutex::new(PanelSnapshot::default()));
-        let stop_bg = Arc::new(AtomicBool::new(false));
         {
             let eng = Arc::clone(&engine);
             let sn = Arc::clone(&latest_snap);
@@ -499,7 +508,7 @@ entry.s-entry {
         let ui_ptr = Box::into_raw(Box::new(UiHandles {
             engine: Arc::clone(&engine),
             latest_snap,
-            _stop_bg: Arc::clone(&stop_bg),
+            stop_bg: Arc::clone(&stop_bg),
             lbl_status,
             lbl_kindle,
             lbl_addr,
@@ -524,19 +533,25 @@ entry.s-entry {
         unsafe {
             let app_id = cstr("com.inkcast.server.studio");
             let app = gtk_application_new(app_id.as_ptr(), 0);
-            let eng_box = Box::into_raw(Box::new(Arc::clone(&engine)));
+            let stop_bg = Arc::new(AtomicBool::new(false));
+            let act_box = Box::into_raw(Box::new(ActivateData {
+                engine: Arc::clone(&engine),
+                stop_bg: Arc::clone(&stop_bg),
+            }));
             let sig = cstr("activate");
             g_signal_connect_data(
                 app,
                 sig.as_ptr(),
                 on_activate as *const c_void,
-                eng_box as Ptr,
+                act_box as Ptr,
                 std::ptr::null(),
                 0,
             );
             let status = g_application_run(app, 0, std::ptr::null_mut());
+            stop_bg.store(true, Ordering::Relaxed);
             engine.stop();
             g_object_unref(app);
+            drop(Box::from_raw(act_box));
             std::process::exit(status);
         }
     }

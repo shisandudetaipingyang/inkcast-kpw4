@@ -108,16 +108,21 @@ pub fn detect_alt_ipv4(primary: &str) -> Option<String> {
 /// Detect a USB-mounted Kindle Paperwhite 4 root directory (Linux & Windows).
 #[cfg(not(target_os = "windows"))]
 pub fn detect_kindle_mount() -> Option<PathBuf> {
-    let user = std::env::var("USER").unwrap_or_else(|_| "aaa".to_string());
-    let direct = [
-        PathBuf::from(format!("/run/media/{}/Kindle", user)),
-        PathBuf::from(format!("/media/{}/Kindle", user)),
-        PathBuf::from("/mnt/kindle"),
-    ];
-    for p in direct {
-        if is_kindle_root(&p) {
-            return Some(p);
+    if let Ok(user) = std::env::var("USER") {
+        if !user.is_empty() {
+            for p in [
+                PathBuf::from(format!("/run/media/{}/Kindle", user)),
+                PathBuf::from(format!("/media/{}/Kindle", user)),
+            ] {
+                if is_kindle_root(&p) {
+                    return Some(p);
+                }
+            }
         }
+    }
+    let mnt_kindle = PathBuf::from("/mnt/kindle");
+    if is_kindle_root(&mnt_kindle) {
+        return Some(mnt_kindle);
     }
     for base in ["/run/media", "/media"] {
         if let Ok(entries) = fs::read_dir(base) {
@@ -134,9 +139,53 @@ pub fn detect_kindle_mount() -> Option<PathBuf> {
 
 #[cfg(target_os = "windows")]
 pub fn detect_kindle_mount() -> Option<PathBuf> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetDriveTypeW(lp_root_path_name: *const u16) -> u32;
+        fn GetVolumeInformationW(
+            lp_root_path_name: *const u16,
+            lp_volume_name_buffer: *mut u16,
+            n_volume_name_size: u32,
+            lp_volume_serial_number: *mut u32,
+            lp_maximum_component_length: *mut u32,
+            lp_file_system_flags: *mut u32,
+            lp_file_system_name_buffer: *mut u16,
+            n_file_system_name_size: u32,
+        ) -> i32;
+    }
+    const DRIVE_REMOVABLE: u32 = 2;
+
     for letter in b'D'..=b'Z' {
-        let p = PathBuf::from(format!("{}:\\", letter as char));
-        if is_kindle_root(&p) && (p.join("system").is_dir() || p.join("extensions").is_dir()) {
+        let root_str = format!("{}:\\", letter as char);
+        let wide: Vec<u16> = root_str.encode_utf16().chain(std::iter::once(0)).collect();
+        let dtype = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        if dtype != DRIVE_REMOVABLE {
+            continue;
+        }
+        let mut vol_buf = [0u16; 64];
+        let ok = unsafe {
+            GetVolumeInformationW(
+                wide.as_ptr(),
+                vol_buf.as_mut_ptr(),
+                vol_buf.len() as u32,
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                std::ptr::null_mut(),
+                0,
+            )
+        };
+        if ok == 0 {
+            continue;
+        }
+        let nul = vol_buf.iter().position(|&c| c == 0).unwrap_or(vol_buf.len());
+        let label = String::from_utf16_lossy(&vol_buf[..nul]);
+        let p = PathBuf::from(&root_str);
+        let label_is_kindle = label.eq_ignore_ascii_case("Kindle");
+        let has_kindle_marker = p.join("system/.mrch").exists()
+            || p.join("system/com.amazon.ebook.booklet.reader").is_dir()
+            || p.join(".active_content_sandbox").is_dir();
+        if is_kindle_root(&p) && (label_is_kindle || has_kindle_marker) {
             return Some(p);
         }
     }
