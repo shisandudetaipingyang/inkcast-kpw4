@@ -78,14 +78,18 @@ pub fn find_adb_path() -> std::path::PathBuf {
 /// - Auto-discovers bundled, PATH, Android SDK, and Windows emulator `adb.exe`.
 /// - On Windows, applies `CREATE_NO_WINDOW` so background polling never flashes console windows.
 pub fn adb_command() -> Command {
-    let mut cmd = Command::new(find_adb_path());
     #[cfg(target_os = "windows")]
     {
         use std::os::windows::process::CommandExt;
         const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let mut cmd = Command::new(find_adb_path());
         cmd.creation_flags(CREATE_NO_WINDOW);
+        cmd
     }
-    cmd
+    #[cfg(not(target_os = "windows"))]
+    {
+        Command::new(find_adb_path())
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
