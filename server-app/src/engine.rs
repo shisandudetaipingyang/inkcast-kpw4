@@ -92,6 +92,9 @@ pub struct ServerEngine {
     is_redroid: AtomicBool,
     starting: AtomicBool,
     stopping: AtomicBool,
+    pub deploying: AtomicBool,
+    pub needs_reboot: AtomicBool,
+    pub fanqie_installed: AtomicBool,
     prebuild_running: AtomicBool,
     launcher_streak: AtomicUsize,
     kindle_state: Mutex<KindleUsbState>,
@@ -112,6 +115,9 @@ impl ServerEngine {
             is_redroid: AtomicBool::new(false),
             starting: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
+            deploying: AtomicBool::new(false),
+            needs_reboot: AtomicBool::new(false),
+            fanqie_installed: AtomicBool::new(false),
             prebuild_running: AtomicBool::new(false),
             launcher_streak: AtomicUsize::new(0),
             kindle_state: Mutex::new(KindleUsbState::default()),
@@ -472,11 +478,30 @@ impl ServerEngine {
         #[cfg(target_os = "linux")]
         let _ = Command::new("pkill").args(["-x", "inkcast_server"]).status();
 
+        // On Windows, automatically wake the isolated WSL2+runc Redroid distro (no UAC needed!)
+        #[cfg(target_os = "windows")]
+        if !self.cfg.adb_serial_explicit && crate::win_deploy::is_wsl_distro_installed() {
+            if let Err(e) = crate::win_deploy::ensure_wsl_redroid_awake(self) {
+                self.log(format!("提示：内置 Redroid 自动唤醒未就绪 ({})，继续检测其他设备...", e));
+            }
+        }
+
         let serial_owned = self.resolve_adb_device()?;
         if let Ok(mut g) = self.active_serial.lock() {
             *g = serial_owned.clone();
         }
         let serial = serial_owned.as_str();
+
+        // Detect whether Fanqie Novel (com.dragon.read) is installed on this Android instance
+        let has_fanqie = adb_cmd()
+            .args(["-s", serial, "shell", "pm path com.dragon.read"])
+            .output()
+            .map(|o| String::from_utf8_lossy(&o.stdout).contains("package:"))
+            .unwrap_or(false);
+        self.fanqie_installed.store(has_fanqie, Ordering::Release);
+        if !has_fanqie {
+            self.log("提示：安卓环境已就绪，尚未安装番茄小说，请点「安装番茄小说」一键安装");
+        }
 
         // Detect whether target is a Redroid container vs Windows emulator / real Android phone
         let redroid_prop = adb_cmd()

@@ -1,0 +1,523 @@
+//! Zero-config Windows 1-click deployment & runtime manager (Docker-Desktop-free WSL2 + static runc + Redroid).
+//! - Single UAC elevation (`setup-elevated.ps1`) enables WSL2, sets `.wslconfig` kernel (with backup),
+//!   opens Firewall TCP 8766 / UDP 8767, and registers one-shot `RunOnce` if a reboot is needed.
+//! - Daily startup runs completely unprivileged (`wsl.exe -d InkCast-Redroid -- /opt/inkcast/start-redroid.sh`).
+//! - Built-in Fanqie APK installer (local file picker via `GetOpenFileNameW` or official download).
+
+use crate::engine::ServerEngine;
+use inkcast_server::backend::adb_command;
+use std::ffi::c_void;
+use std::fs;
+use std::io;
+use std::net::{SocketAddr, TcpStream};
+use std::os::windows::process::CommandExt;
+use std::path::{Path, PathBuf};
+use std::process::Command;
+use std::ptr;
+use std::sync::atomic::Ordering;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+pub const WSL_DISTRO_NAME: &str = "InkCast-Redroid";
+pub const EXIT_REBOOT_REQUIRED: u32 = 3010;
+
+type HWND = *mut c_void;
+type HANDLE = *mut c_void;
+type HINSTANCE = *mut c_void;
+type HKEY = *mut c_void;
+
+#[repr(C)]
+struct SHELLEXECUTEINFOW {
+    cb_size: u32,
+    f_mask: u32,
+    hwnd: HWND,
+    lp_verb: *const u16,
+    lp_file: *const u16,
+    lp_parameters: *const u16,
+    lp_directory: *const u16,
+    n_show: i32,
+    h_inst_app: HINSTANCE,
+    lp_id_list: *mut c_void,
+    lp_class: *const u16,
+    hkey_class: HKEY,
+    dw_hot_key: u32,
+    h_icon_or_monitor: HANDLE,
+    h_process: HANDLE,
+}
+
+#[repr(C)]
+struct OPENFILENAMEW {
+    l_struct_size: u32,
+    hwnd_owner: HWND,
+    h_instance: HINSTANCE,
+    lpstr_filter: *const u16,
+    lpstr_custom_filter: *mut u16,
+    n_max_cust_filter: u32,
+    n_filter_index: u32,
+    lpstr_file: *mut u16,
+    n_max_file: u32,
+    lpstr_file_title: *mut u16,
+    n_max_file_title: u32,
+    lpstr_initial_dir: *const u16,
+    lpstr_title: *const u16,
+    flags: u32,
+    n_file_offset: u16,
+    n_file_extension: u16,
+    lpstr_def_ext: *const u16,
+    l_cust_data: isize,
+    lpfn_hook: *const c_void,
+    lp_template_name: *const u16,
+    pv_reserved: *mut c_void,
+    dw_reserved: u32,
+    flags_ex: u32,
+}
+
+#[link(name = "shell32")]
+extern "system" {
+    fn ShellExecuteExW(p_exec_info: *mut SHELLEXECUTEINFOW) -> i32;
+}
+
+#[link(name = "comdlg32")]
+extern "system" {
+    fn GetOpenFileNameW(lpofn: *mut OPENFILENAMEW) -> i32;
+}
+
+#[link(name = "kernel32")]
+extern "system" {
+    fn WaitForSingleObject(h_handle: HANDLE, dw_milliseconds: u32) -> u32;
+    fn GetExitCodeProcess(h_process: HANDLE, lp_exit_code: *mut u32) -> i32;
+    fn CloseHandle(h_object: HANDLE) -> i32;
+}
+
+const SEE_MASK_NOCLOSEPROCESS: u32 = 0x0000_0040;
+const INFINITE: u32 = 0xFFFF_FFFF;
+const SW_HIDE: i32 = 0;
+const OFN_FILEMUSTEXIST: u32 = 0x0000_1000;
+const OFN_PATHMUSTEXIST: u32 = 0x0000_0800;
+const OFN_NOCHANGEDIR: u32 = 0x0000_0008;
+
+fn to_wide(s: &str) -> Vec<u16> {
+    s.encode_utf16().chain(std::iter::once(0)).collect()
+}
+
+fn wsl_cmd() -> Command {
+    let mut cmd = Command::new("wsl.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+fn ps_cmd() -> Command {
+    let mut cmd = Command::new("powershell.exe");
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd
+}
+
+/// Decode `wsl.exe` stdout which is often UTF-16LE with NUL bytes between ASCII chars.
+fn decode_wsl_output(bytes: &[u8]) -> String {
+    if bytes.len() >= 2 && bytes[1] == 0 {
+        let mut u16s = Vec::with_capacity(bytes.len() / 2);
+        for ch in bytes.chunks_exact(2) {
+            u16s.push(u16::from_le_bytes([ch[0], ch[1]]));
+        }
+        String::from_utf16_lossy(&u16s)
+            .trim_start_matches('\u{feff}')
+            .to_string()
+    } else {
+        String::from_utf8_lossy(bytes)
+            .replace('\0', "")
+            .to_string()
+    }
+}
+
+pub fn exe_dir() -> PathBuf {
+    std::env::current_exe()
+        .ok()
+        .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        .unwrap_or_else(|| PathBuf::from("."))
+}
+
+pub fn runtime_dir() -> PathBuf {
+    exe_dir().join("runtime")
+}
+
+pub fn has_offline_bundle() -> bool {
+    let rt = runtime_dir();
+    rt.join("inkcast-wsl-rootfs.tar.gz").is_file()
+        && rt.join("bzImage-wsl2-binderfs").is_file()
+        && rt.join("setup-elevated.ps1").is_file()
+}
+
+pub fn is_wsl_distro_installed() -> bool {
+    let Ok(out) = wsl_cmd().args(["-l", "-q"]).output() else {
+        return false;
+    };
+    if !out.status.success() {
+        return false;
+    }
+    let text = decode_wsl_output(&out.stdout);
+    text.lines().any(|l| l.trim().eq_ignore_ascii_case(WSL_DISTRO_NAME))
+}
+
+pub fn is_wslconfig_ready() -> bool {
+    let Ok(profile) = std::env::var("USERPROFILE") else {
+        return false;
+    };
+    let path = PathBuf::from(profile).join(".wslconfig");
+    let Ok(content) = fs::read_to_string(path) else {
+        return false;
+    };
+    content.to_ascii_lowercase().contains("bzimage-wsl2-binderfs")
+}
+
+pub fn needs_first_time_deploy() -> bool {
+    has_offline_bundle() && (!is_wsl_distro_installed() || !is_wslconfig_ready())
+}
+
+fn wsl_data_dir() -> PathBuf {
+    if let Ok(la) = std::env::var("LOCALAPPDATA") {
+        PathBuf::from(la).join("InkCast").join("wsl-redroid")
+    } else {
+        exe_dir().join("wsl-data")
+    }
+}
+
+/// Run `runtime/setup-elevated.ps1` once with Windows UAC elevation.
+/// Returns `Ok(0)` when system features/firewall/`.wslconfig` are ready,
+/// `Ok(3010)` when WSL2 was just enabled and a reboot is required (RunOnce already armed).
+fn run_elevated_setup(hwnd: HWND) -> io::Result<u32> {
+    let rt = runtime_dir();
+    let script = rt.join("setup-elevated.ps1");
+    let kernel = rt.join("bzImage-wsl2-binderfs");
+    let exe_path = std::env::current_exe().unwrap_or_else(|_| exe_dir().join("InkCast-Windows.exe"));
+
+    if !script.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "缺少 runtime\\setup-elevated.ps1，请确认已完整解压离线包",
+        ));
+    }
+
+    let params = format!(
+        "-NoProfile -ExecutionPolicy Bypass -File \"{}\" -KernelPath \"{}\" -ResumeExe \"{}\"",
+        script.display(),
+        kernel.display(),
+        exe_path.display()
+    );
+    let verb_w = to_wide("runas");
+    let file_w = to_wide("powershell.exe");
+    let params_w = to_wide(&params);
+    let dir_w = to_wide(&rt.display().to_string());
+
+    let mut sei = SHELLEXECUTEINFOW {
+        cb_size: std::mem::size_of::<SHELLEXECUTEINFOW>() as u32,
+        f_mask: SEE_MASK_NOCLOSEPROCESS,
+        hwnd,
+        lp_verb: verb_w.as_ptr(),
+        lp_file: file_w.as_ptr(),
+        lp_parameters: params_w.as_ptr(),
+        lp_directory: dir_w.as_ptr(),
+        n_show: SW_HIDE,
+        h_inst_app: ptr::null_mut(),
+        lp_id_list: ptr::null_mut(),
+        lp_class: ptr::null(),
+        hkey_class: ptr::null_mut(),
+        dw_hot_key: 0,
+        h_icon_or_monitor: ptr::null_mut(),
+        h_process: ptr::null_mut(),
+    };
+
+    let ok = unsafe { ShellExecuteExW(&mut sei) };
+    if ok == 0 || sei.h_process.is_null() {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            "已取消管理员授权，无法自动开启 WSL2 和配置防火墙",
+        ));
+    }
+
+    let mut code: u32 = 1;
+    unsafe {
+        WaitForSingleObject(sei.h_process, INFINITE);
+        GetExitCodeProcess(sei.h_process, &mut code);
+        CloseHandle(sei.h_process);
+    }
+    Ok(code)
+}
+
+fn clear_runonce_key() {
+    let _ = ps_cmd()
+        .args([
+            "-NoProfile",
+            "-Command",
+            "Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce' -Name 'InkCastDeployResume' -ErrorAction SilentlyContinue",
+        ])
+        .output();
+}
+
+/// Start Redroid inside the isolated `InkCast-Redroid` WSL2 distro (no admin rights needed!)
+/// and wait for ADB (`127.0.0.1:5550` or `5555`) to become online.
+pub fn ensure_wsl_redroid_awake(engine: &ServerEngine) -> io::Result<()> {
+    if !is_wsl_distro_installed() {
+        return Ok(());
+    }
+    // Fast check: if ADB port 5550 is already responding, skip WSL wake
+    let sa5550 = SocketAddr::from(([127, 0, 0, 1], 5550));
+    if TcpStream::connect_timeout(&sa5550, Duration::from_millis(200)).is_ok() {
+        return Ok(());
+    }
+
+    engine.log("正在唤醒内置 Redroid 安卓环境（免 Docker Desktop）...");
+    let out = wsl_cmd()
+        .args(["-d", WSL_DISTRO_NAME, "--", "/opt/inkcast/start-redroid.sh"])
+        .output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!(
+                "启动 Redroid 失败: {} {}",
+                if err.is_empty() { stdout } else { err },
+                "(请确认电脑已在 BIOS 开启虚拟化 VT-x/SVM)"
+            ),
+        ));
+    }
+
+    // Wait up to 40s for Redroid adbd to come online
+    let deadline = Instant::now() + Duration::from_secs(40);
+    while Instant::now() < deadline {
+        for port in [5550u16, 5555u16] {
+            let sa = SocketAddr::from(([127, 0, 0, 1], port));
+            if TcpStream::connect_timeout(&sa, Duration::from_millis(200)).is_ok() {
+                let ser = format!("127.0.0.1:{}", port);
+                let _ = adb_command().args(["connect", &ser]).output();
+                let st = adb_command()
+                    .args(["-s", &ser, "shell", "getprop sys.boot_completed"])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
+                    .unwrap_or_default();
+                if st == "1" {
+                    // Auto-install bundled ADBKeyboard.apk once if missing
+                    let adbkb = runtime_dir().join("ADBKeyboard.apk");
+                    if adbkb.is_file() {
+                        let has_kb = adb_command()
+                            .args(["-s", &ser, "shell", "pm path com.android.adbkeyboard"])
+                            .output()
+                            .map(|o| String::from_utf8_lossy(&o.stdout).contains("package:"))
+                            .unwrap_or(false);
+                        if !has_kb {
+                            let _ = adb_command()
+                                .args(["-s", &ser, "install", "-r", &adbkb.display().to_string()])
+                                .output();
+                        }
+                    }
+                    return Ok(());
+                }
+            }
+        }
+        std::thread::sleep(Duration::from_millis(800));
+    }
+    Err(io::Error::new(
+        io::ErrorKind::TimedOut,
+        "Redroid 启动超时（40秒），请重试或检查是否开启 BIOS 虚拟化",
+    ))
+}
+
+/// Full zero-config 1-click deployment for a blank Windows 10/11 PC.
+pub fn run_one_click_deploy(engine: Arc<ServerEngine>, hwnd_raw: usize) {
+    if engine.deploying.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    std::thread::spawn(move || {
+        let res = deploy_inner(&engine, hwnd_raw as HWND);
+        match res {
+            Ok(true) => {
+                // Reboot required after enabling WSL2 optional features
+                engine.needs_reboot.store(true, Ordering::Release);
+                engine.log("✓ WSL2 基础组件已开启！请重启电脑，重启后会自动继续完成最后一步");
+            }
+            Ok(false) => {
+                engine.needs_reboot.store(false, Ordering::Release);
+                clear_runonce_key();
+                engine.log("✓ Windows 一键部署全部完成，正在自动启动阅读服务...");
+                engine.deploying.store(false, Ordering::SeqCst);
+                engine.start_async();
+                return;
+            }
+            Err(e) => {
+                engine.log(format!("✗ 一键部署失败: {}", e));
+            }
+        }
+        engine.deploying.store(false, Ordering::SeqCst);
+    });
+}
+
+fn deploy_inner(engine: &ServerEngine, hwnd: HWND) -> io::Result<bool> {
+    if !has_offline_bundle() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "未找到 runtime 离线包目录（需要 inkcast-wsl-rootfs.tar.gz 与 bzImage-wsl2-binderfs）",
+        ));
+    }
+
+    // Step 1: Elevated one-time setup (WSL2 features + .wslconfig BinderFS kernel + Firewall rules)
+    engine.log("步骤 1/3：正在配置 WSL2 内核与防火墙（请点击弹出的管理员「是」）...");
+    let rc = run_elevated_setup(hwnd)?;
+    if rc == EXIT_REBOOT_REQUIRED {
+        return Ok(true);
+    }
+    if rc != 0 {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            format!("系统环境配置脚本返回错误码 {}", rc),
+        ));
+    }
+
+    // Ensure WSL uses our freshly written .wslconfig BinderFS kernel
+    let _ = wsl_cmd().arg("--shutdown").output();
+
+    // Step 2: Offline import InkCast-Redroid WSL2 distro (zero Docker Hub / zero network!)
+    if !is_wsl_distro_installed() {
+        engine.log("步骤 2/3：正在离线导入精简 Redroid 环境（约需 20–40 秒，全程免联网）...");
+        let data_dir = wsl_data_dir();
+        fs::create_dir_all(&data_dir)?;
+        let rootfs = runtime_dir().join("inkcast-wsl-rootfs.tar.gz");
+        let out = wsl_cmd()
+            .args([
+                "--import",
+                WSL_DISTRO_NAME,
+                &data_dir.display().to_string(),
+                &rootfs.display().to_string(),
+                "--version",
+                "2",
+            ])
+            .output()?;
+        if !out.status.success() {
+            let err = decode_wsl_output(&out.stderr);
+            let sout = decode_wsl_output(&out.stdout);
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                format!("WSL2 导入失败: {} {}", err.trim(), sout.trim()),
+            ));
+        }
+    } else {
+        engine.log("步骤 2/3：检测到 InkCast-Redroid 环境已导入，跳过重复导入");
+    }
+
+    // Step 3: Boot Redroid via static runc inside WSL2
+    engine.log("步骤 3/3：正在首次拉起 Redroid 安卓内核与 ADB...");
+    ensure_wsl_redroid_awake(engine)?;
+    Ok(false)
+}
+
+/// Native Windows Open File dialog to pick a local Fanqie `.apk`.
+pub fn pick_apk_file_dialog(hwnd: HWND) -> Option<PathBuf> {
+    let mut file_buf = vec![0u16; 1024];
+    let filter: Vec<u16> = "Android 安装包 (*.apk)\0*.apk\0所有文件 (*.*)\0*.*\0\0"
+        .encode_utf16()
+        .collect();
+    let title = to_wide("请选择番茄小说 APK 安装包");
+    let mut ofn = OPENFILENAMEW {
+        l_struct_size: std::mem::size_of::<OPENFILENAMEW>() as u32,
+        hwnd_owner: hwnd,
+        h_instance: ptr::null_mut(),
+        lpstr_filter: filter.as_ptr(),
+        lpstr_custom_filter: ptr::null_mut(),
+        n_max_cust_filter: 0,
+        n_filter_index: 1,
+        lpstr_file: file_buf.as_mut_ptr(),
+        n_max_file: file_buf.len() as u32,
+        lpstr_file_title: ptr::null_mut(),
+        n_max_file_title: 0,
+        lpstr_initial_dir: ptr::null(),
+        lpstr_title: title.as_ptr(),
+        flags: OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST | OFN_NOCHANGEDIR,
+        n_file_offset: 0,
+        n_file_extension: 0,
+        lpstr_def_ext: ptr::null(),
+        l_cust_data: 0,
+        lpfn_hook: ptr::null(),
+        lp_template_name: ptr::null(),
+        pv_reserved: ptr::null_mut(),
+        dw_reserved: 0,
+        flags_ex: 0,
+    };
+    let ok = unsafe { GetOpenFileNameW(&mut ofn) };
+    if ok == 0 {
+        return None;
+    }
+    let nul = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let path_str = String::from_utf16_lossy(&file_buf[..nul]);
+    if path_str.is_empty() {
+        None
+    } else {
+        Some(PathBuf::from(path_str))
+    }
+}
+
+/// Install a local Fanqie `.apk` into Redroid, optimize, and launch Fanqie.
+pub fn install_fanqie_local_async(engine: Arc<ServerEngine>, apk_path: PathBuf) {
+    std::thread::spawn(move || {
+        if let Err(e) = install_apk_blocking(&engine, &apk_path) {
+            engine.log(format!("✗ 安装番茄小说失败: {}", e));
+        }
+    });
+}
+
+/// Download official Fanqie Novel APK from changdunovel.com and install into Redroid.
+pub fn download_and_install_fanqie_async(engine: Arc<ServerEngine>) {
+    std::thread::spawn(move || {
+        engine.log("正在从番茄小说官网获取最新安装包（约 150 MB）...");
+        let dst = std::env::temp_dir().join("fanqie_official.apk");
+        let ps_script = format!(
+            "$ProgressPreference='SilentlyContinue'; \
+             $html=(Invoke-WebRequest -UseBasicParsing -Uri 'https://www.changdunovel.com/' -TimeoutSec 20).Content; \
+             $m=[regex]::Match($html, 'https://[^\"\\x27\\s<>]+\\.apk[^\"\\x27\\s<>]*'); \
+             if (-not $m.Success) {{ exit 2 }}; \
+             Invoke-WebRequest -UseBasicParsing -Uri $m.Value -OutFile '{}' -TimeoutSec 180",
+            dst.display()
+        );
+        let res = ps_cmd().args(["-NoProfile", "-Command", &ps_script]).output();
+        match res {
+            Ok(o) if o.status.success() && dst.is_file() => {
+                engine.log("下载完成，正在安装番茄小说到安卓环境...");
+                if let Err(e) = install_apk_blocking(&engine, &dst) {
+                    engine.log(format!("✗ 安装番茄小说失败: {}", e));
+                }
+                let _ = fs::remove_file(&dst);
+            }
+            _ => {
+                engine.log("✗ 自动下载失败（可改点「安装番茄小说」→「否」选择手动下载的 APK 文件）");
+            }
+        }
+    });
+}
+
+fn install_apk_blocking(engine: &ServerEngine, apk_path: &Path) -> io::Result<()> {
+    let serial = engine.current_adb_serial();
+    engine.log(format!("正在安装 {} ...", apk_path.file_name().and_then(|s| s.to_str()).unwrap_or("APK")));
+    let out = adb_command()
+        .args(["-s", &serial, "install", "-r", "-g", &apk_path.display().to_string()])
+        .output()?;
+    if !out.status.success() {
+        let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let sout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            if msg.is_empty() { sout } else { msg },
+        ));
+    }
+    engine.fanqie_installed.store(true, Ordering::Release);
+    engine.log("✓ 番茄小说安装成功！正在启动并后台预编译加速...");
+    let _ = adb_command()
+        .args([
+            "-s",
+            &serial,
+            "shell",
+            "cmd deviceidle whitelist +com.dragon.read >/dev/null 2>&1 || true; \
+             am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true; \
+             nohup sh -c 'cmd package compile -m speed-profile com.dragon.read >/dev/null 2>&1' >/dev/null 2>&1 &",
+        ])
+        .output();
+    Ok(())
+}

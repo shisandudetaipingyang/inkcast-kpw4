@@ -22,12 +22,15 @@ pub fn find_adb_path() -> std::path::PathBuf {
     #[cfg(not(target_os = "windows"))]
     let exe_name = "adb";
 
-    if let Some(p) = std::env::current_exe()
+    if let Some(exe_dir) = std::env::current_exe()
         .ok()
-        .and_then(|e| e.parent().map(|d| d.join(exe_name)))
-        .filter(|p| p.is_file())
+        .and_then(|e| e.parent().map(|d| d.to_path_buf()))
     {
-        return p;
+        for cand in [exe_dir.join(exe_name), exe_dir.join("runtime").join(exe_name)] {
+            if cand.is_file() {
+                return cand;
+            }
+        }
     }
 
     if let Some(paths) = std::env::var_os("PATH") {

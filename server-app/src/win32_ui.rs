@@ -102,7 +102,14 @@ extern "system" {
     fn SetTimer(h_wnd: HWND, n_id_event: usize, u_elapse: u32, lp_timer_func: *const c_void) -> usize;
     fn KillTimer(h_wnd: HWND, u_id_event: usize) -> i32;
     fn LoadCursorW(h_instance: HINSTANCE, lp_cursor_name: *const u16) -> HCURSOR;
+    fn MessageBoxW(h_wnd: HWND, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
 }
+
+const MB_YESNOCANCEL: u32 = 0x0000_0003;
+const MB_OK: u32 = 0x0000_0000;
+const MB_ICONINFORMATION: u32 = 0x0000_0040;
+const IDYES: i32 = 6;
+const IDNO: i32 = 7;
 
 #[link(name = "gdi32")]
 extern "system" {
@@ -173,6 +180,7 @@ struct UiTextCache {
     addr: String,
     mode: String,
     night: String,
+    fanqie: String,
     eject: String,
     hint: String,
 }
@@ -181,8 +189,11 @@ struct WinApp {
     engine: Arc<ServerEngine>,
     latest_snap: Arc<Mutex<PanelSnapshot>>,
     cached_lan_ip: Arc<Mutex<Ipv4Addr>>,
+    cached_needs_deploy: Arc<AtomicBool>,
+    reboot_notified: AtomicBool,
     stop_bg: Arc<AtomicBool>,
     cache: Mutex<UiTextCache>,
+    hwnd_main: usize,
     bg_brush: usize,
     lbl_status: usize,
     lbl_kindle: usize,
@@ -238,10 +249,26 @@ unsafe fn refresh_ui() {
     let running = app.engine.is_running();
     let starting = app.engine.is_starting();
     let stopping = app.engine.is_stopping();
+    let deploying = app.engine.deploying.load(Ordering::Acquire);
+    let needs_reboot = app.engine.needs_reboot.load(Ordering::Acquire);
+    let needs_deploy = app.cached_needs_deploy.load(Ordering::Acquire);
+    let fanqie_ok = app.engine.fanqie_installed.load(Ordering::Acquire);
     let usb = app.engine.kindle_usb_snapshot();
 
+    if needs_reboot && !app.reboot_notified.swap(true, Ordering::AcqRel) {
+        let msg = to_wide("WSL2 基础组件已开启！\n\n请重启电脑，重新登录后「InkCast 番茄阅读助手」会自动弹出并完成最后一步部署。");
+        let cap = to_wide("请重启电脑完成部署");
+        MessageBoxW(app.hwnd_main as HWND, msg.as_ptr(), cap.as_ptr(), MB_OK | MB_ICONINFORMATION);
+    }
+
     let mut cache = app.cache.lock().unwrap_or_else(|e| e.into_inner());
-    if stopping {
+    if deploying {
+        set_text_if_changed(app.lbl_status, &mut cache.status, "● 正在一键部署...");
+        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "部署中...");
+    } else if needs_reboot {
+        set_text_if_changed(app.lbl_status, &mut cache.status, "● 请重启电脑完成部署");
+        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "重启后自动继续");
+    } else if stopping {
         set_text_if_changed(app.lbl_status, &mut cache.status, "● 正在停止...");
         set_text_if_changed(app.btn_toggle, &mut cache.toggle, "停止中...");
     } else if running {
@@ -250,16 +277,36 @@ unsafe fn refresh_ui() {
     } else if starting {
         set_text_if_changed(app.lbl_status, &mut cache.status, "● 正在启动...");
         set_text_if_changed(app.btn_toggle, &mut cache.toggle, "启动中...");
+    } else if needs_deploy {
+        set_text_if_changed(app.lbl_status, &mut cache.status, "○ 首次使用 · 待一键部署");
+        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "一键部署环境");
     } else {
         set_text_if_changed(app.lbl_status, &mut cache.status, "○ 未启动");
         set_text_if_changed(app.btn_toggle, &mut cache.toggle, "启动服务");
     }
-    EnableWindow(app.btn_toggle as HWND, if starting || stopping { 0 } else { 1 });
+    EnableWindow(app.btn_toggle as HWND, if starting || stopping || deploying || needs_reboot { 0 } else { 1 });
     EnableWindow(app.btn_gc16 as HWND, if running && !stopping { 1 } else { 0 });
     EnableWindow(app.btn_fanqie as HWND, if running && !stopping { 1 } else { 0 });
+    set_text_if_changed(
+        app.btn_fanqie,
+        &mut cache.fanqie,
+        if running && !fanqie_ok {
+            "安装番茄小说"
+        } else {
+            "回到番茄小说"
+        },
+    );
 
-    let kindle_txt = if snap.active_clients > 0 {
+    let kindle_txt = if deploying {
+        "正在自动配置 WSL2 + Redroid 离线环境（免装 Docker Desktop），请稍候...".to_string()
+    } else if needs_reboot {
+        "已开启 WSL2 并设置重启自动续装，请现在重启 Windows 电脑".to_string()
+    } else if needs_deploy && !running {
+        "空白电脑零配置：点击「一键部署环境」即可自动配置并启动阅读服务".to_string()
+    } else if snap.active_clients > 0 {
         format!("Kindle 已连接（{} 台设备正在看书）", snap.active_clients)
+    } else if running && !fanqie_ok {
+        "环境已就绪！请先点击「安装番茄小说」，再插上 Kindle 同步配置".to_string()
     } else if usb.mounted_path.is_some() {
         if usb.net_ok {
             "已插上 Kindle，网络与配置已同步，点「安全弹出」后拔线即可看书".to_string()
@@ -346,8 +393,12 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     ID_BTN_TOGGLE => {
                         if app.engine.is_running() {
                             app.engine.stop_async();
-                        } else if !app.engine.is_stopping() {
-                            app.engine.start_async();
+                        } else if !app.engine.is_stopping() && !app.engine.deploying.load(Ordering::Acquire) {
+                            if app.cached_needs_deploy.load(Ordering::Acquire) {
+                                crate::win_deploy::run_one_click_deploy(Arc::clone(&app.engine), app.hwnd_main);
+                            } else {
+                                app.engine.start_async();
+                            }
                         }
                     }
                     ID_BTN_GC16 => {
@@ -374,7 +425,24 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         };
                         app.engine.apply_tone_preset(next);
                     }
-                    ID_BTN_FANQIE => app.engine.run_action_async("launch_fanqie".to_string()),
+                    ID_BTN_FANQIE => {
+                        if !app.engine.fanqie_installed.load(Ordering::Acquire) {
+                            let prompt = to_wide(
+                                "请选择安装番茄小说的方式：\n\n• 点「是」：自动从番茄官网下载最新版并安装\n• 点「否」：选择你电脑里已有的番茄小说 .apk 文件安装\n• 点「取消」：稍后安装"
+                            );
+                            let cap = to_wide("安装番茄小说");
+                            let ans = MessageBoxW(hwnd, prompt.as_ptr(), cap.as_ptr(), MB_YESNOCANCEL | MB_ICONINFORMATION);
+                            if ans == IDYES {
+                                crate::win_deploy::download_and_install_fanqie_async(Arc::clone(&app.engine));
+                            } else if ans == IDNO {
+                                if let Some(apk) = crate::win_deploy::pick_apk_file_dialog(hwnd) {
+                                    crate::win_deploy::install_fanqie_local_async(Arc::clone(&app.engine), apk);
+                                }
+                            }
+                        } else {
+                            app.engine.run_action_async("launch_fanqie".to_string());
+                        }
+                    }
                     ID_BTN_EJECT => app.engine.eject_kindle_async(),
                     ID_BTN_SEND => {
                         let txt = get_text(app.edit_text).trim().to_string();
@@ -401,7 +469,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
     }
 }
 
-pub fn run(engine: Arc<ServerEngine>) {
+pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
     unsafe {
         let hinst = GetModuleHandleW(ptr::null());
         let bg_brush = CreateSolidBrush(0x0014_1111); // Verdoid dark #111114
@@ -527,15 +595,22 @@ pub fn run(engine: Arc<ServerEngine>) {
         let cached_lan_ip = Arc::new(Mutex::new(
             detect_primary_lan_ipv4().unwrap_or(engine.cfg.advertise_ip),
         ));
+        let cached_needs_deploy = Arc::new(AtomicBool::new(crate::win_deploy::needs_first_time_deploy()));
         let stop_bg = Arc::new(AtomicBool::new(false));
         {
             let eng = Arc::clone(&engine);
             let sn = Arc::clone(&latest_snap);
             let ip_slot = Arc::clone(&cached_lan_ip);
+            let dep_slot = Arc::clone(&cached_needs_deploy);
             let sb = Arc::clone(&stop_bg);
             std::thread::spawn(move || {
                 while !sb.load(Ordering::Relaxed) {
                     eng.poll_kindle_usb(false);
+                    if !eng.is_running() && !eng.deploying.load(Ordering::Acquire) {
+                        dep_slot.store(crate::win_deploy::needs_first_time_deploy(), Ordering::Release);
+                    } else if eng.is_running() {
+                        dep_slot.store(false, Ordering::Release);
+                    }
                     let cur = eng.collect_snapshot(false);
                     if let Ok(mut g) = sn.lock() {
                         *g = cur;
@@ -554,8 +629,11 @@ pub fn run(engine: Arc<ServerEngine>) {
             engine: Arc::clone(&engine),
             latest_snap,
             cached_lan_ip,
+            cached_needs_deploy: Arc::clone(&cached_needs_deploy),
+            reboot_notified: AtomicBool::new(false),
             stop_bg: Arc::clone(&stop_bg),
             cache: Mutex::new(UiTextCache::default()),
+            hwnd_main: hwnd as usize,
             bg_brush: bg_brush as usize,
             lbl_status,
             lbl_kindle,
@@ -570,7 +648,13 @@ pub fn run(engine: Arc<ServerEngine>) {
             edit_text: edit_hwnd as usize,
         });
 
-        engine.start_async();
+        if resume_deploy {
+            crate::win_deploy::run_one_click_deploy(Arc::clone(&engine), hwnd as usize);
+        } else if !cached_needs_deploy.load(Ordering::Acquire) {
+            engine.start_async();
+        } else {
+            engine.log("检测到离线部署包，点击「一键部署环境」即可全自动配置并启动");
+        }
         SetTimer(hwnd, TIMER_REFRESH, 650, ptr::null());
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);

@@ -4,6 +4,8 @@ mod gtk4_ffi;
 mod kindle_usb;
 #[cfg(target_os = "windows")]
 mod win32_ui;
+#[cfg(target_os = "windows")]
+mod win_deploy;
 
 use engine::{EngineConfig, ServerEngine};
 #[cfg(not(target_os = "windows"))]
@@ -18,14 +20,16 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
-fn parse_cli() -> (EngineConfig, bool) {
+fn parse_cli() -> (EngineConfig, bool, bool) {
     let mut cfg = EngineConfig::default();
     let mut headless = false;
+    let mut resume_deploy = false;
     let args: Vec<String> = std::env::args().collect();
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {
             "--headless" => headless = true,
+            "--resume-deploy" => resume_deploy = true,
             "--adb-serial" if i + 1 < args.len() => {
                 i += 1;
                 cfg.adb_serial = args[i].clone();
@@ -58,11 +62,11 @@ fn parse_cli() -> (EngineConfig, bool) {
         }
         i += 1;
     }
-    (cfg, headless)
+    (cfg, headless, resume_deploy)
 }
 
 fn main() {
-    let (cfg, headless) = parse_cli();
+    let (cfg, headless, resume_deploy) = parse_cli();
     let engine = ServerEngine::new(cfg);
 
     if headless {
@@ -79,10 +83,13 @@ fn main() {
     }
 
     #[cfg(target_os = "windows")]
-    win32_ui::run(engine);
+    win32_ui::run(engine, resume_deploy);
 
     #[cfg(not(target_os = "windows"))]
-    linux_ui::run(engine);
+    {
+        let _ = resume_deploy;
+        linux_ui::run(engine);
+    }
 }
 
 #[cfg(not(target_os = "windows"))]

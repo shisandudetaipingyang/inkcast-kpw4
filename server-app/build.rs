@@ -102,6 +102,8 @@ fn main() {
         println!("cargo:rustc-link-lib=kernel32");
         println!("cargo:rustc-link-lib=ws2_32");
         println!("cargo:rustc-link-lib=bcrypt");
+        println!("cargo:rustc-link-lib=shell32");
+        println!("cargo:rustc-link-lib=comdlg32");
         let target_env = env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
         if target_env == "msvc" {
             println!("cargo:rustc-link-arg=/SUBSYSTEM:WINDOWS");
