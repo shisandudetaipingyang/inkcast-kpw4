@@ -8,10 +8,10 @@ extern "C" {
 #endif
 
 #define INK_HUD_HEIGHT 128u
-#define INK_NAV_X0     984u
-#define INK_NAV_Y0     660u
-#define INK_NAV_W      80u
-#define INK_NAV_H      208u
+#define INK_NAV_X0     876u
+#define INK_NAV_Y0     1236u
+#define INK_NAV_W      184u
+#define INK_NAV_H      80u
 
 typedef enum {
     INK_HUD_ACT_NONE   = 0,

@@ -271,6 +271,7 @@ pub struct RedroidAgentBackend {
     active_lut: Arc<Mutex<[u8; 256]>>,
     latest: Arc<(Mutex<LatestSlot>, Condvar)>,
     counters: Arc<AgentCounters>,
+    desired_sleeping: Arc<AtomicBool>,
     stop_flag: Arc<AtomicBool>,
     home_inflight: Arc<AtomicBool>,
     rx_thread: Mutex<Option<JoinHandle<()>>>,
@@ -714,7 +715,7 @@ impl RedroidAgentBackend {
         listener.set_nonblocking(true)?;
         let deadline = Instant::now() + accept_timeout;
 
-        let stream = loop {
+        let mut stream = loop {
             if stop.load(Ordering::Relaxed) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
             }
@@ -742,6 +743,11 @@ impl RedroidAgentBackend {
             }
         };
 
+        // Start in idle sleep until a Kindle client actually connects (drops idle Redroid CPU from ~270% -> ~1%).
+        let desired_sleeping = Arc::new(AtomicBool::new(true));
+        let _ = stream.write_all(&[0x12, 1]);
+        let _ = stream.flush();
+
         let first_rx = stream.try_clone()?;
         let active_lut = Arc::new(Mutex::new(*lut_bytes(TonePreset::Reading)));
         let agent_stream = Arc::new(Mutex::new(Some(stream)));
@@ -758,6 +764,7 @@ impl RedroidAgentBackend {
         let active_lut_bg = Arc::clone(&active_lut);
         let latest_bg = Arc::clone(&latest);
         let counters_bg = Arc::clone(&counters);
+        let desired_sleeping_bg = Arc::clone(&desired_sleeping);
         let auth_bg = expected_auth_hex.to_string();
         let stop_bg = Arc::clone(&stop);
 
@@ -806,6 +813,9 @@ impl RedroidAgentBackend {
                 if let Ok(lut) = active_lut_bg.lock() {
                     let _ = send_lut_on_stream(&mut next, &lut);
                 }
+                let sleep_byte = if desired_sleeping_bg.load(Ordering::Acquire) { 1u8 } else { 0u8 };
+                let _ = next.write_all(&[0x12, sleep_byte]);
+                let _ = next.flush();
                 let rx_clone = match next.try_clone() {
                     Ok(c) => c,
                     Err(_) => continue,
@@ -848,6 +858,7 @@ impl RedroidAgentBackend {
             active_lut,
             latest,
             counters,
+            desired_sleeping,
             stop_flag: stop,
             home_inflight: Arc::new(AtomicBool::new(false)),
             rx_thread: Mutex::new(Some(rx_handle)),
@@ -1023,6 +1034,7 @@ impl AndroidBackend for RedroidAgentBackend {
     }
 
     fn set_sleeping(&self, sleeping: bool) -> io::Result<()> {
+        self.desired_sleeping.store(sleeping, Ordering::Release);
         match self.write_agent_bytes(&[0x12, if sleeping { 1 } else { 0 }]) {
             Ok(()) => Ok(()),
             Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),

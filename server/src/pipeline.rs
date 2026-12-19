@@ -794,8 +794,9 @@ impl FramePipeline {
                     hash_tile_y4_fast(&self.y8_buf, w, x0, x1, y0, y1)
                 };
 
-                // Dense midtone block (>35% gray pixels) indicates cover/illustration
-                let is_img = midtone_count > 360;
+                // Midtone block (>220/1024 pixels ~= 21%, aligned with InkcastAgent >180) catches cover interiors
+                // AND cover edge tiles so edges get crisp Y4/GL16 instead of blocky 32x32 seams.
+                let is_img = midtone_count > 220;
                 self.tile_is_image[tidx] = is_img;
                 self.tile_uniform_fill[tidx] = uniform_fill;
 

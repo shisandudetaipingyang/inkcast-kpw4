@@ -987,8 +987,9 @@ pub fn handle_client_session_managed(
                             prepared.bbox_w,
                             prepared.bbox_h,
                         );
-                        if st.sched.should_throttle_animation(
+                        if st.sched.should_throttle_animation_with_images(
                             prepared.dirty_tile_count,
+                            prepared.image_tile_count,
                             bbox,
                             now_s1,
                             keyframe_flag,

@@ -242,8 +242,9 @@ void ink_hud_on_remote_nav(ink_hud_t *h, uint8_t *shadow_y8) {
     if (!h || !shadow_y8) return;
     save_nav_rect(h, shadow_y8);
     h->nav_visible = 1;
-    draw_nav_button(shadow_y8, INK_NAV_X0, INK_NAV_Y0, INK_NAV_W, 96u, 1);
-    draw_nav_button(shadow_y8, INK_NAV_X0, (uint16_t)(INK_NAV_Y0 + 112u), INK_NAV_W, 96u, 0);
+    /* Bottom-right side-by-side [ ▲ ] [ ▼ ] buttons (each 88x80px, 8px gap, directly above bottom tab bar) */
+    draw_nav_button(shadow_y8, INK_NAV_X0, INK_NAV_Y0, 88u, INK_NAV_H, 1);
+    draw_nav_button(shadow_y8, (uint16_t)(INK_NAV_X0 + 96u), INK_NAV_Y0, 88u, INK_NAV_H, 0);
 }
 
 void ink_hud_close_nav(ink_hud_t *h, uint8_t *shadow_y8) {
@@ -254,8 +255,7 @@ void ink_hud_close_nav(ink_hud_t *h, uint8_t *shadow_y8) {
 
 int ink_hud_nav_hit(const ink_hud_t *h, uint16_t x, uint16_t y) {
     if (!h || !h->nav_visible) return 0;
-    if (x < (uint16_t)(INK_NAV_X0 - 12u)) return 0;
-    if (y >= (uint16_t)(INK_NAV_Y0 - 12u) && y < (uint16_t)(INK_NAV_Y0 + 104u)) return 1;
-    if (y >= (uint16_t)(INK_NAV_Y0 + 104u) && y < (uint16_t)(INK_NAV_Y0 + INK_NAV_H + 12u)) return 2;
-    return 0;
+    if (x < (uint16_t)(INK_NAV_X0 - 8u)) return 0;
+    if (y < (uint16_t)(INK_NAV_Y0 - 8u) || y >= (uint16_t)(INK_NAV_Y0 + INK_NAV_H + 8u)) return 0;
+    return (x < (uint16_t)(INK_NAV_X0 + 92u)) ? 1 : 2;
 }

@@ -89,6 +89,11 @@ public final class InkcastAgent {
     private static volatile DataOutputStream out;
     private static final Object outLock = new Object();
     private static volatile boolean sleeping = false;
+    private static volatile boolean screenAsleep = false;
+    private static final boolean isRedroidDevice =
+        "redroid".equalsIgnoreCase(android.os.Build.HARDWARE)
+        || (android.os.Build.PRODUCT != null && android.os.Build.PRODUCT.toLowerCase().contains("redroid"));
+    private static final long IDLE_SCREEN_SLEEP_DELAY_MS = 15000L;
     private static volatile boolean forceFull = true;
     private static volatile boolean touchDown = false;
     private static volatile boolean instantNextFrame = true;
@@ -134,6 +139,32 @@ public final class InkcastAgent {
             flushPendingIdle();
         }
     };
+
+    // Put Redroid's virtual display to sleep after 15s with no Kindle connected:
+    // stops SurfaceFlinger & SwiftShader background rendering (~270% CPU -> ~1% CPU) with zero lockscreen!
+    private static final Runnable screenSleepRunnable = new Runnable() {
+        @Override
+        public void run() {
+            if (sleeping && isRedroidDevice && !screenAsleep) {
+                try {
+                    injectKey(KeyEvent.KEYCODE_SLEEP);
+                    screenAsleep = true;
+                } catch (Throwable ignored) {}
+            }
+        }
+    };
+
+    private static void wakeScreenIfNeeded() {
+        if (capHandler != null) {
+            capHandler.removeCallbacks(screenSleepRunnable);
+        }
+        if (screenAsleep) {
+            screenAsleep = false;
+            try {
+                injectKey(KeyEvent.KEYCODE_WAKEUP);
+            } catch (Throwable ignored) {}
+        }
+    }
 
     private static void rebuildLutTables() {
         for (int i = 0; i < 256; i++) {
@@ -245,6 +276,7 @@ public final class InkcastAgent {
                             int action = dis.readUnsignedByte();
                             int x = dis.readUnsignedShort();
                             int y = dis.readUnsignedShort();
+                            wakeScreenIfNeeded();
                             lastInputMs = SystemClock.uptimeMillis();
                             touchDown = (action == 0 || action == 1);
                             if (action == 1 || action == 2) {
@@ -256,6 +288,7 @@ public final class InkcastAgent {
                             }
                         } else if (cmd == CMD_SCROLL) {
                             final boolean scrollDown = (dis.readUnsignedByte() != 0);
+                            wakeScreenIfNeeded();
                             lastInputMs = SystemClock.uptimeMillis();
                             if (pendingScrolls < 2) {
                                 pendingScrolls++;
@@ -274,6 +307,7 @@ public final class InkcastAgent {
                             }
                         } else if (cmd == CMD_KEY) {
                             int keycode = dis.readInt();
+                            wakeScreenIfNeeded();
                             lastInputMs = SystemClock.uptimeMillis();
                             instantNextFrame = true;
                             injectKey(keycode);
@@ -282,6 +316,13 @@ public final class InkcastAgent {
                             boolean nextSleep = (dis.readUnsignedByte() != 0);
                             sleeping = nextSleep;
                             if (!nextSleep) {
+                                capHandler.removeCallbacks(screenSleepRunnable);
+                                if (isRedroidDevice) {
+                                    screenAsleep = false;
+                                    try {
+                                        injectKey(KeyEvent.KEYCODE_WAKEUP);
+                                    } catch (Throwable ignored) {}
+                                }
                                 lastInputMs = SystemClock.uptimeMillis();
                                 instantNextFrame = true;
                                 capHandler.post(new Runnable() {
@@ -291,6 +332,15 @@ public final class InkcastAgent {
                                         processLatestOrPending(true);
                                     }
                                 });
+                                capHandler.postDelayed(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        if (!sleeping) {
+                                            forceFull = true;
+                                            processLatestOrPending(true);
+                                        }
+                                    }
+                                }, 220L);
                             } else {
                                 touchDown = false;
                                 capHandler.post(new Runnable() {
@@ -299,9 +349,14 @@ public final class InkcastAgent {
                                         dropPendingIdle();
                                     }
                                 });
+                                capHandler.removeCallbacks(screenSleepRunnable);
+                                if (isRedroidDevice) {
+                                    capHandler.postDelayed(screenSleepRunnable, IDLE_SCREEN_SLEEP_DELAY_MS);
+                                }
                             }
                         } else if (cmd == CMD_FORCE) {
                             sleeping = false;
+                            wakeScreenIfNeeded();
                             lastInputMs = SystemClock.uptimeMillis();
                             instantNextFrame = true;
                             capHandler.post(new Runnable() {
@@ -643,16 +698,15 @@ public final class InkcastAgent {
                     }
                     byte packed = (byte) ((lutQ4[l0] << 4) | lutQ4[l1]);
                     bandY4[i] = packed;
-                    if (!dirty && prevY4[prevBase + i] != packed) {
-                        dirty = true;
-                    }
                 }
             }
 
-            // Per-32x32-tile Bayer ordered dither ONLY for cover/image tiles (>35% midtones, aligned with server pipeline.rs >360)
+            // Per-32x32-tile Bayer ordered dither for cover/image tiles (>180 midtones eliminates 32x32 border seams
+            // on cover edges while keeping text/UI borders 100% razor-sharp undithered).
+            // Compare against prevY4 AFTER dither so static cover bands NEVER false-trigger dirty on every frame!
             final int[] lut = activeLut;
             for (int tx = 0; tx < TILES_X; tx++) {
-                if (tMid[tx] <= 360) continue;
+                if (tMid[tx] <= 180) continue;
                 int pStart = tx << 4;
                 int pEnd = Math.min(pStart + 16, HALF_W);
                 for (int r = 0; r < rows; r++) {
@@ -663,11 +717,16 @@ public final class InkcastAgent {
                         int px = pair << 1;
                         int n0 = quantDither(lut[lastLuma[rowLuma + px] & 0xFF], px, py);
                         int n1 = quantDither(lut[lastLuma[rowLuma + px + 1] & 0xFF], px + 1, py);
-                        byte packed = (byte) ((n0 << 4) | n1);
-                        bandY4[rowY4 + pair] = packed;
-                        if (!dirty && prevY4[prevBase + rowY4 + pair] != packed) {
-                            dirty = true;
-                        }
+                        bandY4[rowY4 + pair] = (byte) ((n0 << 4) | n1);
+                    }
+                }
+            }
+
+            if (!dirty) {
+                for (int k = 0; k < bandY4Bytes; k++) {
+                    if (prevY4[prevBase + k] != bandY4[k]) {
+                        dirty = true;
+                        break;
                     }
                 }
             }
@@ -745,7 +804,7 @@ public final class InkcastAgent {
                     }
                 }
                 for (int tx = 0; tx < TILES_X; tx++) {
-                    if (tMid[tx] <= 360) continue;
+                    if (tMid[tx] <= 180) continue;
                     int pStart = tx << 4;
                     int pEnd = Math.min(pStart + 16, HALF_W);
                     for (int r = 0; r < rows; r++) {
@@ -1059,13 +1118,14 @@ public final class InkcastAgent {
         }
     }
 
-    // Controlled E-Ink discrete vertical page scroll (~760px step):
-    // Moves smoothly in 10 linear steps (~140ms) then holds stationary at the destination for ~44ms
-    // before ACTION_UP so Android VelocityTracker measures ~0 px/s -> ZERO fling overshoot & crisp 1-flash settle!
+    // True Zero-Fling E-Ink discrete vertical page scroll (~700px step):
+    // Android VelocityTracker uses a 100ms horizon and 40ms ASSUME_POINTER_STOPPED_TIME.
+    // Moving 700px in 120ms, then pausing 60ms (>40ms stop gap) + stationary MOVE + pausing 65ms
+    // (total 125ms > 100ms horizon) + stationary MOVE + 10ms -> ACTION_UP guarantees velocityY == 0.0 px/s!
     private static void injectZeroFlingScroll(boolean down) throws Exception {
         final int x = TARGET_W / 2;
-        final int startY = down ? 1140 : 380;
-        final int endY = down ? 380 : 1140;
+        final int startY = down ? 1100 : 400;
+        final int endY = down ? 400 : 1100;
         final int steps = 10;
         final float sx = (srcDisplayW == TARGET_W) ? (float) x : ((float) x * (float) srcDisplayW / (float) TARGET_W);
         final float scaleY = (srcDisplayH == TARGET_H) ? 1.0f : ((float) srcDisplayH / (float) TARGET_H);
@@ -1081,7 +1141,7 @@ public final class InkcastAgent {
             try { mInjectInput.invoke(inputMgr, evDown, 0); } finally { evDown.recycle(); }
 
             for (int i = 1; i <= steps; i++) {
-                Thread.sleep(14L);
+                Thread.sleep(12L);
                 long t = SystemClock.uptimeMillis();
                 float curY = (startY + ((endY - startY) * i) / (float) steps) * scaleY;
                 MotionEvent evMove = MotionEvent.obtain(downTime, t, MotionEvent.ACTION_MOVE, sx, curY, 0);
@@ -1089,16 +1149,19 @@ public final class InkcastAgent {
                 try { mInjectInput.invoke(inputMgr, evMove, 0); } finally { evMove.recycle(); }
             }
 
-            // Hold stationary at endY for 44ms to cancel Android VelocityTracker fling inertia
+            // Exceed Android VelocityTracker ASSUME_POINTER_STOPPED_TIME (40ms) and HORIZON (100ms)
             float finalY = endY * scaleY;
-            for (int h = 0; h < 2; h++) {
-                Thread.sleep(22L);
-                long t = SystemClock.uptimeMillis();
-                MotionEvent evHold = MotionEvent.obtain(downTime, t, MotionEvent.ACTION_MOVE, sx, finalY, 0);
-                evHold.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-                try { mInjectInput.invoke(inputMgr, evHold, 0); } finally { evHold.recycle(); }
-            }
+            Thread.sleep(60L);
+            MotionEvent evStop1 = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, sx, finalY, 0);
+            evStop1.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            try { mInjectInput.invoke(inputMgr, evStop1, 0); } finally { evStop1.recycle(); }
 
+            Thread.sleep(65L);
+            MotionEvent evStop2 = MotionEvent.obtain(downTime, SystemClock.uptimeMillis(), MotionEvent.ACTION_MOVE, sx, finalY, 0);
+            evStop2.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            try { mInjectInput.invoke(inputMgr, evStop2, 0); } finally { evStop2.recycle(); }
+
+            Thread.sleep(10L);
             long upTime = SystemClock.uptimeMillis();
             if (upTime <= downTime) upTime = downTime + 1L;
             MotionEvent evUp = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, sx, finalY, 0);

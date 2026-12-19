@@ -62,11 +62,11 @@ static void emergency_cleanup(void) {
 }
 
 static void mark_nav_tiles_dirty(ink_tile_mask_t *mask) {
-    /* Tiles covering INK_NAV_X0..INK_NAV_X0+INK_NAV_W (984..1064 -> tx 30..33)
-     * and INK_NAV_Y0..INK_NAV_Y0+INK_NAV_H (660..868 -> ty 20..27). */
-    for (uint16_t ty = 20u; ty <= 27u; ++ty) {
+    /* Tiles covering bottom-right side-by-side [▲][▼] buttons:
+     * x=876..1060 -> tx 27..33, y=1236..1316 -> ty 38..41. */
+    for (uint16_t ty = 38u; ty <= 41u; ++ty) {
         uint16_t row_base = (uint16_t)(ty * INKCAST_GRID_TILES_X);
-        for (uint16_t tx = 30u; tx <= 33u; ++tx) {
+        for (uint16_t tx = 27u; tx <= 33u; ++tx) {
             ink_tile_mask_set(mask, (uint16_t)(row_base + tx));
         }
     }

@@ -73,6 +73,7 @@ pub struct EpdcScheduler {
     settle_deadline: Option<Instant>,
     scroll_a2_frames: u32,
     pub pages_since_flash: u32,
+    pub cover_turns_since_flash: u32,
     pub flash_every_pages: u32,
     pub next_frame_id: u32,
     pub ema: EmaStats,
@@ -91,6 +92,7 @@ pub struct EpdcScheduler {
     touch_down_pos: Option<(u16, u16)>,
     press_ripple_held: bool,
     button_scroll_hold_until: Option<Instant>,
+    button_scroll_settled: bool,
     pub scroll_nav_visible: bool,
     scroll_nav_sticky: bool,
     last_small_bbox: Option<(u16, u16, u16, u16)>,
@@ -117,6 +119,7 @@ impl EpdcScheduler {
             settle_deadline: None,
             scroll_a2_frames: 0,
             pages_since_flash: 0,
+            cover_turns_since_flash: 0,
             flash_every_pages: 12,
             next_frame_id: 1,
             ema: EmaStats::default(),
@@ -135,6 +138,7 @@ impl EpdcScheduler {
             touch_down_pos: None,
             press_ripple_held: false,
             button_scroll_hold_until: None,
+            button_scroll_settled: false,
             scroll_nav_visible: false,
             scroll_nav_sticky: false,
             last_small_bbox: None,
@@ -239,14 +243,15 @@ impl EpdcScheduler {
     }
 
     /// Invoked when the user taps the floating ▲/▼ page-scroll button on Kindle.
-    /// Holds intermediate frames from the ~185ms zero-fling Android swipe so E-Ink paints
-    /// ONE single crisp settled post-scroll frame with zero dragging ghosting.
+    /// Holds intermediate frames from the ~255ms true zero-fling Android swipe (120ms drag + 125ms
+    /// stationary VelocityTracker reset + 10ms release) so E-Ink paints ONE single crisp GC16/GL16 frame!
     pub fn on_button_scroll(&mut self, now: Instant) {
         self.on_user_key(now);
         self.scroll_nav_sticky = true;
         self.settle_due = None;
         self.settle_deadline = None;
-        self.button_scroll_hold_until = Some(now + Duration::from_millis(235));
+        self.button_scroll_settled = false;
+        self.button_scroll_hold_until = Some(now + Duration::from_millis(295));
     }
 
     /// Decide whether the current page benefits from floating ▲/▼ vertical page-scroll buttons:
@@ -285,6 +290,7 @@ impl EpdcScheduler {
                 return true;
             }
             self.button_scroll_hold_until = None;
+            self.button_scroll_settled = true;
         }
         // Single-tap press-ripple suppression: hold small press highlight while finger is resting (< 160ms)
         if self.touch_down && !self.scrolling && dirty_tiles <= 180 {
@@ -341,6 +347,7 @@ impl EpdcScheduler {
         if let Some(due) = self.button_scroll_hold_until {
             if now >= due {
                 self.button_scroll_hold_until = None;
+                self.button_scroll_settled = true;
                 return true;
             }
         }
@@ -429,7 +436,30 @@ impl EpdcScheduler {
         is_keyframe: bool,
         is_settle: bool,
     ) -> bool {
-        if !self.anti_flicker || is_keyframe || is_settle || self.touch_down || self.scrolling {
+        self.should_throttle_animation_with_images(dirty_tiles, 0, bbox, now, is_keyframe, is_settle)
+    }
+
+    pub fn should_throttle_animation_with_images(
+        &mut self,
+        dirty_tiles: u16,
+        image_tile_count: u16,
+        bbox: (u16, u16, u16, u16),
+        now: Instant,
+        is_keyframe: bool,
+        is_settle: bool,
+    ) -> bool {
+        // Real book cover async fade-in load (>=12 dirty tiles & >=4 image tiles) or button-scroll settle
+        // must NEVER be silenced, while tiny 1..11 tile looping icons/badges/spinners ARE still throttled!
+        let is_cover_load = dirty_tiles >= 12 && image_tile_count >= 4;
+        if !self.anti_flicker
+            || is_keyframe
+            || is_settle
+            || self.button_scroll_settled
+            || self.touch_down
+            || self.scrolling
+            || is_cover_load
+            || (!self.on_prose_page && dirty_tiles >= 24)
+        {
             self.small_repeat_streak = 0;
             self.last_small_bbox = None;
             return false;
@@ -508,22 +538,27 @@ impl EpdcScheduler {
         is_settle: bool,
         force_gc16: bool,
     ) -> (Waveform, PixelFmt) {
+        let from_btn_scroll = self.button_scroll_settled;
+        self.button_scroll_settled = false;
+
         if force_gc16 {
             self.pages_since_flash = 0;
+            self.cover_turns_since_flash = 0;
             self.scroll_a2_frames = 0;
             return (Waveform::Gc16, PixelFmt::Y4);
         }
-        // True image threshold: ignore tiny 1..15 tile UI icons/badges that previously falsely escalated to GL16.
+        // True image threshold: ignore tiny 1..15 tile UI icons/badges on prose pages that previously falsely escalated.
         let has_real_image = image_tile_count >= 16
             || (dirty_tiles >= 64 && (image_tile_count as u32) * 4 >= (dirty_tiles as u32));
 
-        if is_settle {
-            // After DU scrolling (especially on Bookstore / cover-heavy pages), use one crisp GC16 full flash
-            // to wipe all scrolling residue and restore full 16-gray covers!
-            let need_gc16_clear = has_real_image || !is_prose_page || self.scroll_a2_frames >= 2 || image_tile_count >= 4;
+        if is_settle || from_btn_scroll {
+            // After drag scrolling OR ▲/▼ button scroll on Bookstore/cover pages, run one crisp GC16 full flash
+            // to wipe 100% of previous cover ghosting and restore razor-sharp 16-gray covers!
+            let need_gc16_clear = has_real_image || !is_prose_page || self.scroll_a2_frames >= 2 || image_tile_count >= 1;
             self.scroll_a2_frames = 0;
             if need_gc16_clear {
                 self.pages_since_flash = 0;
+                self.cover_turns_since_flash = 0;
                 return (Waveform::Gc16, PixelFmt::Y4);
             }
             return (Waveform::Gl16, PixelFmt::Y4);
@@ -544,20 +579,29 @@ impl EpdcScheduler {
                 }
             }
             RefreshProfile::Crisp => {
-                if dirty_tiles < 120 && !has_real_image {
+                if dirty_tiles < 120 && !has_real_image && (is_prose_page || image_tile_count < 4) {
                     (Waveform::Du, PixelFmt::Y1)
                 } else {
                     (Waveform::Gl16, PixelFmt::Y4)
                 }
             }
             RefreshProfile::Adaptive => {
-                // Small widget / comment bubble / keyboard key -> fast DU + Y1 (4x smaller than Y4!)
+                // Small widget / statusbar clock / tiny 1..3 tile icon -> fast DU + Y1 (177ms, 4x smaller than Y4!)
                 if dirty_tiles < 120 && !has_real_image && (is_prose_page || image_tile_count < 4) {
                     return (Waveform::Du, PixelFmt::Y1);
                 }
-                // Bookstore / cover-rich / non-prose pages -> always crisp 16-gray GL16 + Y4 (never coarse DU4!)
+                // Bookstore / Book Cover / non-prose pages:
+                // - Async cover load (>=4 image tiles) -> smooth 16-gray GL16 + Y4 (never 1-bit DU!)
+                // - Every 3rd full-page cover transition (>=300 dirty tiles) -> automatic GC16 ghosting clear!
                 if has_real_image || (!is_prose_page && (dirty_tiles >= 120 || image_tile_count >= 4)) {
-                    self.pages_since_flash = 0;
+                    if dirty_tiles >= 300 {
+                        self.cover_turns_since_flash = self.cover_turns_since_flash.saturating_add(1);
+                        if self.cover_turns_since_flash >= 3 {
+                            self.cover_turns_since_flash = 0;
+                            self.pages_since_flash = 0;
+                            return (Waveform::Gc16, PixelFmt::Y4);
+                        }
+                    }
                     return (Waveform::Gl16, PixelFmt::Y4);
                 }
                 // Only count full-page reading turns (>= 300 dirty tiles) toward periodic GC16 clear (KFB_FLASH=12)
@@ -565,11 +609,12 @@ impl EpdcScheduler {
                     self.pages_since_flash = self.pages_since_flash.saturating_add(1);
                     if self.pages_since_flash >= self.flash_every_pages {
                         self.pages_since_flash = 0;
+                        self.cover_turns_since_flash = 0;
                         return (Waveform::Gc16, PixelFmt::Y4);
                     }
                 }
                 // Optional Ultra-Lite Y1 prose mode (KEY_CMD 9): ~18-24KB/page & 177ms DU refresh,
-                // while covers/illustrations still auto-escalated above to GL16 + Y4!
+                // while covers/illustrations still auto-escalated above to GL16/GC16 + Y4!
                 if self.ultra_lite_y1 && is_prose_page {
                     return (Waveform::Du, PixelFmt::Y1);
                 }
@@ -835,13 +880,33 @@ mod tests {
         s.on_touch_pos(2, 920, 720, t1 + Duration::from_millis(340));
         assert!(!s.update_scroll_nav(true, 900));
 
-        // 4. Button scroll coalescing: holds intermediate frames during 235ms synthetic zero-fling swipe
+        // 4. Button scroll coalescing: holds intermediate frames during 295ms true zero-fling swipe,
+        //    then flushes ONE crisp GC16/Y4 ghost-free cover refresh!
         let t2 = t1 + Duration::from_millis(600);
         s.on_button_scroll(t2);
         assert!(s.update_scroll_nav(true, 900));
         assert!(s.should_hold_tap_transition(1100, t2 + Duration::from_millis(80), false, false));
-        assert!(s.should_hold_tap_transition(1100, t2 + Duration::from_millis(180), false, false));
-        assert!(!s.poll_tap_flush_due(t2 + Duration::from_millis(200)));
-        assert!(s.poll_tap_flush_due(t2 + Duration::from_millis(240)));
+        assert!(s.should_hold_tap_transition(1100, t2 + Duration::from_millis(240), false, false));
+        assert!(!s.poll_tap_flush_due(t2 + Duration::from_millis(260)));
+        assert!(s.poll_tap_flush_due(t2 + Duration::from_millis(300)));
+        assert_eq!(
+            s.select_mode(900, 40, false, false, false),
+            (Waveform::Gc16, PixelFmt::Y4)
+        );
+        // Async real book cover fade-in (>=12 tiles, >=4 image tiles) must NEVER be throttled or downgraded to DU/Y1,
+        // while tiny 2-tile looping icons/badges still get throttled & use fast DU/Y1 instead of 357ms GL16!
+        let t3 = t2 + Duration::from_millis(3000);
+        s.on_prose_page = false;
+        assert!(!s.should_throttle_animation_with_images(24, 6, (100, 200, 128, 160), t3, false, false));
+        assert_eq!(
+            s.select_mode(24, 6, false, false, false),
+            (Waveform::Gl16, PixelFmt::Y4)
+        );
+        assert_eq!(
+            s.select_mode(4, 2, false, false, false),
+            (Waveform::Du, PixelFmt::Y1)
+        );
+        assert!(!s.should_throttle_animation_with_images(4, 2, (920, 1040, 64, 64), t3 + Duration::from_millis(50), false, false));
+        assert!(s.should_throttle_animation_with_images(4, 2, (920, 1040, 64, 64), t3 + Duration::from_millis(120), false, false));
     }
 }

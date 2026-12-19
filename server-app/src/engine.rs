@@ -573,9 +573,12 @@ impl ServerEngine {
                  settings delete global policy_control 2>/dev/null || true; \
                  cmd statusbar collapse 2>/dev/null || true; \
                  svc power stayon true; \
+                 cmd lock_settings set-disabled true >/dev/null 2>&1 || true; \
                  cmd deviceidle whitelist +com.dragon.read >/dev/null 2>&1 || true; \
                  pm disable-user --user 0 com.android.launcher3 >/dev/null 2>&1 || true; \
                  am force-stop com.android.launcher3 >/dev/null 2>&1 || true; \
+                 pm disable com.android.settings/.FallbackHome >/dev/null 2>&1 || true; \
+                 am force-stop com.android.settings >/dev/null 2>&1 || true; \
                  pm enable --user 0 com.android.inputmethod.latin >/dev/null 2>&1 || true; \
                  ime enable com.android.inputmethod.latin/.LatinIME >/dev/null 2>&1 || true; \
                  ime enable com.android.adbkeyboard/.AdbIME >/dev/null 2>&1 || true; \
