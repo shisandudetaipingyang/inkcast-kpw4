@@ -30,10 +30,13 @@ import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
+import java.io.IOException;
+import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.Socket;
 import java.nio.ByteBuffer;
+import java.util.concurrent.atomic.AtomicInteger;
 
 public final class InkcastAgent {
     private static final int TARGET_W = 1072;
@@ -71,6 +74,8 @@ public final class InkcastAgent {
 
     private static Method mCreateDisplay, mSetSurface, mSetProj, mSetLayerStack;
     private static Method mOpenTx, mCloseTx, mDestroyDisplay;
+    private static Class<?> clsTx;
+    private static Method mTxSetSurface, mTxSetProj, mTxSetLayerStack, mTxApply;
     private static Object inputMgr;
     private static Method mInjectInput;
     private static int srcDisplayW = TARGET_W;
@@ -83,7 +88,7 @@ public final class InkcastAgent {
     private static HandlerThread scrollThread;
     private static Handler scrollHandler;
     private static final Object inputLock = new Object();
-    private static volatile int pendingScrolls = 0;
+    private static final AtomicInteger pendingScrolls = new AtomicInteger(0);
 
     private static volatile Socket activeSock;
     private static volatile DataOutputStream out;
@@ -145,11 +150,13 @@ public final class InkcastAgent {
     private static final Runnable screenSleepRunnable = new Runnable() {
         @Override
         public void run() {
-            if (sleeping && isRedroidDevice && !screenAsleep) {
-                try {
-                    injectKey(KeyEvent.KEYCODE_SLEEP);
-                    screenAsleep = true;
-                } catch (Throwable ignored) {}
+            synchronized (inputLock) {
+                if (sleeping && isRedroidDevice && !screenAsleep) {
+                    try {
+                        injectKeyLocked(KeyEvent.KEYCODE_SLEEP);
+                        screenAsleep = true;
+                    } catch (Throwable ignored) {}
+                }
             }
         }
     };
@@ -158,11 +165,13 @@ public final class InkcastAgent {
         if (capHandler != null) {
             capHandler.removeCallbacks(screenSleepRunnable);
         }
-        if (screenAsleep) {
-            screenAsleep = false;
-            try {
-                injectKey(KeyEvent.KEYCODE_WAKEUP);
-            } catch (Throwable ignored) {}
+        synchronized (inputLock) {
+            if (screenAsleep) {
+                screenAsleep = false;
+                try {
+                    injectKeyLocked(KeyEvent.KEYCODE_WAKEUP);
+                } catch (Throwable ignored) {}
+            }
         }
     }
 
@@ -242,11 +251,11 @@ public final class InkcastAgent {
                     sock.connect(new InetSocketAddress(host, port), 5000);
                     sock.setTcpNoDelay(true);
                     sock.setKeepAlive(true);
-                    activeSock = sock;
                     DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream(), 1 << 18));
                     DataInputStream dis = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
 
                     synchronized (outLock) {
+                        activeSock = sock;
                         out = dos;
                         byte[] hello = ("INKAGENT1 " + authHex + "\n").getBytes("UTF-8");
                         dos.write(hello);
@@ -290,8 +299,7 @@ public final class InkcastAgent {
                             final boolean scrollDown = (dis.readUnsignedByte() != 0);
                             wakeScreenIfNeeded();
                             lastInputMs = SystemClock.uptimeMillis();
-                            if (pendingScrolls < 2) {
-                                pendingScrolls++;
+                            if (pendingScrolls.incrementAndGet() <= 2) {
                                 scrollHandler.post(new Runnable() {
                                     @Override
                                     public void run() {
@@ -300,10 +308,12 @@ public final class InkcastAgent {
                                         } catch (Throwable t) {
                                             System.err.println("injectZeroFlingScroll err: " + t.getMessage());
                                         } finally {
-                                            if (pendingScrolls > 0) pendingScrolls--;
+                                            pendingScrolls.decrementAndGet();
                                         }
                                     }
                                 });
+                            } else {
+                                pendingScrolls.decrementAndGet();
                             }
                         } else if (cmd == CMD_KEY) {
                             int keycode = dis.readInt();
@@ -318,10 +328,12 @@ public final class InkcastAgent {
                             if (!nextSleep) {
                                 capHandler.removeCallbacks(screenSleepRunnable);
                                 if (isRedroidDevice) {
-                                    screenAsleep = false;
-                                    try {
-                                        injectKey(KeyEvent.KEYCODE_WAKEUP);
-                                    } catch (Throwable ignored) {}
+                                    synchronized (inputLock) {
+                                        screenAsleep = false;
+                                        try {
+                                            injectKeyLocked(KeyEvent.KEYCODE_WAKEUP);
+                                        } catch (Throwable ignored) {}
+                                    }
                                 }
                                 lastInputMs = SystemClock.uptimeMillis();
                                 instantNextFrame = true;
@@ -390,8 +402,13 @@ public final class InkcastAgent {
                                 byte[] b64Bytes = new byte[b64Len];
                                 dis.readFully(b64Bytes);
                                 lastInputMs = SystemClock.uptimeMillis();
-                                String b64 = new String(b64Bytes, "UTF-8");
-                                injectBase64Text(b64);
+                                final String b64 = new String(b64Bytes, "UTF-8");
+                                scrollHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        injectBase64Text(b64);
+                                    }
+                                });
                             }
                         } else if (cmd == CMD_LUT) {
                             final byte[] newLut = new byte[256];
@@ -409,6 +426,8 @@ public final class InkcastAgent {
                                     reencodeOnLutChange();
                                 }
                             });
+                        } else {
+                            throw new IOException("unknown agent cmd opcode: 0x" + Integer.toHexString(cmd));
                         }
                     }
                 } catch (Throwable t) {
@@ -443,20 +462,38 @@ public final class InkcastAgent {
 
     private static void initReflection() throws Exception {
         Class<?> sc = Class.forName("android.view.SurfaceControl");
-        // Android 9-13 uses SurfaceControl.createDisplay; Android 14+ moved it to DisplayControl
+        // Android 9-13 uses SurfaceControl.createDisplay; Android 14+ moved it to DisplayControl inside services.jar
         try {
             mCreateDisplay = sc.getMethod("createDisplay", String.class, boolean.class);
             mDestroyDisplay = sc.getMethod("destroyDisplay", IBinder.class);
         } catch (NoSuchMethodException nsme) {
-            Class<?> dc = Class.forName("com.android.server.display.DisplayControl");
+            Class<?> dc;
+            try {
+                dc = Class.forName("com.android.server.display.DisplayControl");
+            } catch (ClassNotFoundException cnfe) {
+                ClassLoader svcLoader = new dalvik.system.PathClassLoader(
+                    "/system/framework/services.jar",
+                    ClassLoader.getSystemClassLoader()
+                );
+                dc = svcLoader.loadClass("com.android.server.display.DisplayControl");
+            }
             mCreateDisplay = dc.getMethod("createDisplay", String.class, boolean.class);
             mDestroyDisplay = dc.getMethod("destroyDisplay", IBinder.class);
         }
-        mSetSurface = sc.getMethod("setDisplaySurface", IBinder.class, Surface.class);
-        mSetProj = sc.getMethod("setDisplayProjection", IBinder.class, int.class, Rect.class, Rect.class);
-        mSetLayerStack = sc.getMethod("setDisplayLayerStack", IBinder.class, int.class);
-        mOpenTx = sc.getMethod("openTransaction");
-        mCloseTx = sc.getMethod("closeTransaction");
+        try {
+            mSetSurface = sc.getMethod("setDisplaySurface", IBinder.class, Surface.class);
+            mSetProj = sc.getMethod("setDisplayProjection", IBinder.class, int.class, Rect.class, Rect.class);
+            mSetLayerStack = sc.getMethod("setDisplayLayerStack", IBinder.class, int.class);
+            mOpenTx = sc.getMethod("openTransaction");
+            mCloseTx = sc.getMethod("closeTransaction");
+        } catch (NoSuchMethodException nsme) {
+            // Android 14 QPR2+ / 15 removed static openTransaction/closeTransaction in favor of SurfaceControl.Transaction
+            clsTx = Class.forName("android.view.SurfaceControl$Transaction");
+            mTxSetSurface = clsTx.getMethod("setDisplaySurface", IBinder.class, Surface.class);
+            mTxSetProj = clsTx.getMethod("setDisplayProjection", IBinder.class, int.class, Rect.class, Rect.class);
+            mTxSetLayerStack = clsTx.getMethod("setDisplayLayerStack", IBinder.class, int.class);
+            mTxApply = clsTx.getMethod("apply");
+        }
 
         // Android 9-13 uses InputManager.getInstance(); Android 14+ moved it to InputManagerGlobal
         try {
@@ -492,15 +529,23 @@ public final class InkcastAgent {
     private static void setupDisplayMirror() throws Exception {
         reader = ImageReader.newInstance(TARGET_W, TARGET_H, PixelFormat.RGBA_8888, 4);
         virtualDisplay = (IBinder) mCreateDisplay.invoke(null, "inkcast", false);
-        mOpenTx.invoke(null);
-        try {
-            mSetSurface.invoke(null, virtualDisplay, reader.getSurface());
-            Rect srcRect = new Rect(0, 0, srcDisplayW, srcDisplayH);
-            Rect dstRect = new Rect(0, 0, TARGET_W, TARGET_H);
-            mSetProj.invoke(null, virtualDisplay, 0, srcRect, dstRect);
-            mSetLayerStack.invoke(null, virtualDisplay, 0);
-        } finally {
-            mCloseTx.invoke(null);
+        Rect srcRect = new Rect(0, 0, srcDisplayW, srcDisplayH);
+        Rect dstRect = new Rect(0, 0, TARGET_W, TARGET_H);
+        if (mOpenTx != null) {
+            mOpenTx.invoke(null);
+            try {
+                mSetSurface.invoke(null, virtualDisplay, reader.getSurface());
+                mSetProj.invoke(null, virtualDisplay, 0, srcRect, dstRect);
+                mSetLayerStack.invoke(null, virtualDisplay, 0);
+            } finally {
+                mCloseTx.invoke(null);
+            }
+        } else {
+            Object tx = clsTx.getConstructor().newInstance();
+            mTxSetSurface.invoke(tx, virtualDisplay, reader.getSurface());
+            mTxSetProj.invoke(tx, virtualDisplay, 0, srcRect, dstRect);
+            mTxSetLayerStack.invoke(tx, virtualDisplay, 0);
+            mTxApply.invoke(tx);
         }
 
         reader.setOnImageAvailableListener(new ImageReader.OnImageAvailableListener() {
@@ -547,6 +592,10 @@ public final class InkcastAgent {
     }
 
     private static void dropPendingIdle() {
+        if (capHandler != null) {
+            capHandler.removeCallbacks(idleFlushRunnable);
+        }
+        idleFlushScheduled = false;
         if (pendingIdleImg != null) {
             try { pendingIdleImg.close(); } catch (Throwable ignored) {}
             pendingIdleImg = null;
@@ -1073,6 +1122,22 @@ public final class InkcastAgent {
     }
 
     private static void releaseDisplayMirror() {
+        if (capThread != null) {
+            try {
+                capThread.quitSafely();
+                capThread.join(1000L);
+            } catch (Throwable ignored) {}
+            capThread = null;
+            capHandler = null;
+        }
+        if (scrollThread != null) {
+            try {
+                scrollThread.quitSafely();
+                scrollThread.join(1000L);
+            } catch (Throwable ignored) {}
+            scrollThread = null;
+            scrollHandler = null;
+        }
         dropPendingIdle();
         if (virtualDisplay != null) {
             try { mDestroyDisplay.invoke(null, virtualDisplay); } catch (Throwable ignored) {}
@@ -1175,6 +1240,12 @@ public final class InkcastAgent {
     }
 
     private static void injectKey(int keycode) throws Exception {
+        synchronized (inputLock) {
+            injectKeyLocked(keycode);
+        }
+    }
+
+    private static void injectKeyLocked(int keycode) throws Exception {
         long now = SystemClock.uptimeMillis();
         KeyEvent down = new KeyEvent(now, now, KeyEvent.ACTION_DOWN, keycode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
         KeyEvent up = new KeyEvent(now, now, KeyEvent.ACTION_UP, keycode, 0, 0, -1, 0, 0, InputDevice.SOURCE_KEYBOARD);
@@ -1216,6 +1287,10 @@ public final class InkcastAgent {
                 "fi";
             Process p = new ProcessBuilder("/system/bin/sh", "-c", sh, "_", b64)
                 .redirectErrorStream(true).start();
+            // Drain combined stdout/stderr so child can never deadlock on a full 64KB pipe
+            InputStream pis = p.getInputStream();
+            byte[] drain = new byte[512];
+            while (pis.read(drain) != -1) { /* discard */ }
             p.waitFor();
         } catch (Throwable t) {
             System.err.println("injectBase64Text err: " + t.getMessage());
