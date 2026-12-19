@@ -23,6 +23,10 @@ make clean && make all
 echo "=== [3/5] KUAL & Deploy Shell Syntax Audit ==="
 sh -n "$ROOT/client-kpw4/kual/bin/start-inkcast.sh"
 bash -n "$ROOT/deploy/fanqie-setup.sh"
+bash -n "$ROOT/deploy/start-redroid-sim.sh"
+bash -n "$ROOT/deploy/setup-host.sh"
+bash -n "$ROOT/deploy/stage-houdini.sh"
+bash "$ROOT/tests/test_deploy_contract.sh"
 echo "SHELL_SYNTAX_OK"
 
 echo "=== [4/5] Live E2E: Rust Server <-> qemu-arm inkcast-kpw4-arm (Auth + 25 Turns + Web Input + Negative Security) ==="

@@ -145,11 +145,15 @@ pub fn runtime_dir() -> PathBuf {
     exe_dir().join("runtime")
 }
 
+fn nonempty_file(path: &Path) -> bool {
+    fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+}
+
 pub fn has_offline_bundle() -> bool {
     let rt = runtime_dir();
-    rt.join("inkcast-wsl-rootfs.tar.gz").is_file()
-        && rt.join("bzImage-wsl2-binderfs").is_file()
-        && rt.join("setup-elevated.ps1").is_file()
+    nonempty_file(&rt.join("inkcast-wsl-rootfs.tar.gz"))
+        && nonempty_file(&rt.join("bzImage-wsl2-binderfs"))
+        && nonempty_file(&rt.join("setup-elevated.ps1"))
 }
 
 static WSL_INSTALLED_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
@@ -363,11 +367,29 @@ pub fn ensure_wsl_redroid_awake(engine: &ServerEngine) -> io::Result<()> {
     if !out.status.success() {
         let err = decode_wsl_output(&out.stderr).trim().to_string();
         let stdout = decode_wsl_output(&out.stdout).trim().to_string();
+        let diag = wsl_cmd()
+            .args([
+                "-d",
+                WSL_DISTRO_NAME,
+                "--",
+                "/bin/sh",
+                "-c",
+                "printf '%s\\n' '--- runc state ---'; runc state inkcast-redroid 2>&1 || true; printf '%s\\n' '--- redroid log ---'; tail -n 80 /var/log/redroid-start.log 2>/dev/null || true",
+            ])
+            .output()
+            .map(|o| decode_wsl_output(&o.stdout))
+            .unwrap_or_default();
+        let detail = [err, stdout, diag]
+            .into_iter()
+            .map(|s| s.trim().to_string())
+            .filter(|s| !s.is_empty())
+            .collect::<Vec<_>>()
+            .join(" | ");
         return Err(io::Error::new(
             io::ErrorKind::Other,
             format!(
                 "启动 Redroid 失败: {} {}",
-                if err.is_empty() { stdout } else { err },
+                detail,
                 "(请确认电脑已在 BIOS 开启虚拟化 VT-x/SVM)"
             ),
         ));
@@ -394,9 +416,26 @@ pub fn ensure_wsl_redroid_awake(engine: &ServerEngine) -> io::Result<()> {
         }
         std::thread::sleep(Duration::from_millis(800));
     }
+    let diag = wsl_cmd()
+        .args([
+            "-d",
+            WSL_DISTRO_NAME,
+            "--",
+            "/bin/sh",
+            "-c",
+            "printf '%s\\n' '--- runc state ---'; runc state inkcast-redroid 2>&1 || true; printf '%s\\n' '--- redroid log ---'; tail -n 80 /var/log/redroid-start.log 2>/dev/null || true",
+        ])
+        .output()
+        .map(|o| decode_wsl_output(&o.stdout))
+        .unwrap_or_default();
+    let detail = if diag.trim().is_empty() {
+        String::new()
+    } else {
+        format!("诊断信息：{}", diag.trim())
+    };
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
-        "Redroid 启动超时（40秒），请重试或检查是否开启 BIOS 虚拟化",
+        format!("Redroid 启动超时（40秒），请重试或检查是否开启 BIOS 虚拟化。{}", detail),
     ))
 }
 

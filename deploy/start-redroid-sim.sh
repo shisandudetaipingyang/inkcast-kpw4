@@ -34,9 +34,56 @@ while [ $# -gt 0 ]; do
     esac
 done
 
-for cmd in docker adb; do
+host_setup_needed=0
+host_setup_reasons=()
+SKIP_HOST_SETUP="${INKCAST_SKIP_HOST_SETUP:-0}"
+for cmd in docker adb javac; do
+    if ! command -v "$cmd" >/dev/null 2>&1; then
+        host_setup_needed=1
+        host_setup_reasons+=("$cmd")
+    fi
+done
+if ! command -v d8 >/dev/null 2>&1 && ! command -v dx >/dev/null 2>&1 && \
+   [ ! -x /usr/lib/android-sdk/build-tools/debian/dx ]; then
+    host_setup_needed=1
+    host_setup_reasons+=("dalvik-exchange")
+fi
+ANDROID_JAR_OK=0
+if [ -n "${ANDROID_JAR:-}" ] && [ -f "$ANDROID_JAR" ]; then
+    ANDROID_JAR_OK=1
+elif find /usr/lib/android-sdk/platforms -maxdepth 2 -name android.jar -type f -print -quit 2>/dev/null | grep -q .; then
+    ANDROID_JAR_OK=1
+fi
+if [ "$ANDROID_JAR_OK" -eq 0 ]; then
+    host_setup_needed=1
+    host_setup_reasons+=("android.jar")
+fi
+if ! grep -qw binder /proc/filesystems && [ ! -e /dev/binder ] && [ ! -d /dev/binderfs ]; then
+    host_setup_needed=1
+    host_setup_reasons+=("binderfs")
+fi
+
+if [ "$host_setup_needed" -eq 1 ]; then
+    if [ "$SKIP_HOST_SETUP" = "1" ]; then
+        echo "ERR: Redroid host prerequisites are missing (${host_setup_reasons[*]})." >&2
+        echo "     Run: sudo bash $ROOT/deploy/setup-host.sh" >&2
+        exit 1
+    fi
+    echo "[0/7] Installing missing Redroid host prerequisites: ${host_setup_reasons[*]}"
+    if [ "$(id -u)" -eq 0 ]; then
+        bash "$ROOT/deploy/setup-host.sh"
+    elif command -v sudo >/dev/null 2>&1; then
+        sudo -E bash "$ROOT/deploy/setup-host.sh"
+    else
+        echo "ERR: Redroid host prerequisites are missing (${host_setup_reasons[*]}), and sudo is unavailable." >&2
+        echo "     Run: sudo bash deploy/setup-host.sh" >&2
+        exit 1
+    fi
+fi
+
+for cmd in docker adb javac; do
     command -v "$cmd" >/dev/null 2>&1 || {
-        echo "ERR: '$cmd' not found. Run: sudo bash deploy/setup-host.sh" >&2
+        echo "ERR: '$cmd' not found after host setup" >&2
         exit 1
     }
 done
