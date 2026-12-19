@@ -86,6 +86,7 @@ pub struct ServerEngine {
     pub live_cfg: Arc<LiveSessionConfig>,
     pub repo_root: PathBuf,
     running: Mutex<Option<RunningState>>,
+    starting_cancel: Mutex<Option<Arc<AtomicBool>>>,
     active_serial: Mutex<String>,
     is_redroid: AtomicBool,
     starting: AtomicBool,
@@ -129,6 +130,7 @@ impl ServerEngine {
             live_cfg: Arc::new(LiveSessionConfig::new(RefreshProfile::Adaptive)),
             repo_root,
             running: Mutex::new(None),
+            starting_cancel: Mutex::new(None),
             active_serial: Mutex::new(initial_serial),
             is_redroid: AtomicBool::new(false),
             starting: AtomicBool::new(false),
@@ -503,11 +505,22 @@ impl ServerEngine {
         if self.is_running() {
             return Ok(());
         }
-        self.log("正在探测 ADB 安卓设备（MuMu/雷电/Redroid/USB）并拉起服务...");
+        // Register shared cancellation flag immediately so stop()/close mid-startup cancels cleanly (fixes A-05)
+        let cancel_flag = Arc::new(AtomicBool::new(false));
+        if let Ok(mut g) = self.starting_cancel.lock() {
+            *g = Some(Arc::clone(&cancel_flag));
+        }
+        struct CancelGuard<'a>(&'a Mutex<Option<Arc<AtomicBool>>>);
+        impl Drop for CancelGuard<'_> {
+            fn drop(&mut self) {
+                if let Ok(mut g) = self.0.lock() {
+                    *g = None;
+                }
+            }
+        }
+        let _cancel_guard = CancelGuard(&self.starting_cancel);
 
-        // Clean any stale standalone inkcast_server on Linux so ports 8766/8765/9766 bind cleanly
-        #[cfg(target_os = "linux")]
-        let _ = Command::new("pkill").args(["-x", "inkcast_server"]).status();
+        self.log("正在探测 ADB 安卓设备（MuMu/雷电/Redroid/USB）并拉起服务...");
 
         // On Windows, automatically wake the isolated WSL2+runc Redroid distro (no UAC needed!)
         #[cfg(target_os = "windows")]
@@ -515,6 +528,9 @@ impl ServerEngine {
             if let Err(e) = crate::win_deploy::ensure_wsl_redroid_awake(self) {
                 self.log(format!("提示：内置 Redroid 自动唤醒未就绪 ({})，继续检测其他设备...", e));
             }
+        }
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "启动已取消"));
         }
 
         let serial_owned = self.resolve_adb_device()?;
@@ -630,15 +646,43 @@ impl ServerEngine {
             let _ = adb_cmd().args(["-s", serial, "shell", &safe_tune]).output();
         }
 
-        // Extract embedded precompiled InkcastAgent DEX to PID-scoped temp file and push to Redroid
-        let tmp_jar = std::env::temp_dir().join(format!("inkcast-agent-{}.jar", std::process::id()));
-        fs::write(&tmp_jar, EMBEDDED_AGENT_JAR)?;
+        // Extract embedded precompiled InkcastAgent DEX to user-private dir (fixes M-16 predictable /tmp)
+        let private_run_dir = self
+            .cfg
+            .token_file
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.join("run"))
+            .unwrap_or_else(|| std::env::temp_dir().join("inkcast-private"));
+        let _ = fs::create_dir_all(&private_run_dir);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&private_run_dir, fs::Permissions::from_mode(0o700));
+        }
+        let tmp_jar = private_run_dir.join(format!("inkcast-agent-{}.jar", std::process::id()));
+        let _ = fs::remove_file(&tmp_jar);
+        {
+            use std::io::Write;
+            let mut opts = fs::OpenOptions::new();
+            opts.write(true).create_new(true);
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::OpenOptionsExt;
+                opts.mode(0o600);
+            }
+            let mut f = opts.open(&tmp_jar)?;
+            f.write_all(EMBEDDED_AGENT_JAR)?;
+        }
         let push_status = adb_cmd()
             .args(["-s", serial, "push", tmp_jar.to_str().unwrap_or(""), "/data/local/tmp/inkcast-agent.jar"])
             .output()?;
         let _ = fs::remove_file(&tmp_jar);
         if !push_status.status.success() {
             return Err(io::Error::new(io::ErrorKind::Other, "adb push embedded InkcastAgent failed"));
+        }
+        if cancel_flag.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "启动已取消"));
         }
 
         let agent_port: u16 = self
@@ -757,7 +801,7 @@ impl ServerEngine {
             let tok_sup = token_hex.clone();
             bg_handles.push(std::thread::spawn(move || {
                 let mut disconnected_since: Option<std::time::Instant> = None;
-                let mut last_respawn = std::time::Instant::now() - Duration::from_secs(60);
+                let mut last_respawn: Option<std::time::Instant> = None;
                 let mut last_ping = std::time::Instant::now();
                 let mut backoff_secs: u64 = 3;
 
@@ -802,11 +846,11 @@ impl ServerEngine {
                     let now = std::time::Instant::now();
                     let since = *disconnected_since.get_or_insert(now);
                     if since.elapsed() < Duration::from_secs(3)
-                        || last_respawn.elapsed() < Duration::from_secs(backoff_secs)
+                        || last_respawn.map_or(false, |t| t.elapsed() < Duration::from_secs(backoff_secs))
                     {
                         continue;
                     }
-                    last_respawn = now;
+                    last_respawn = Some(now);
                     push_log_buf(
                         &logs_sup,
                         format!(
@@ -958,6 +1002,28 @@ impl ServerEngine {
             }));
         }
 
+        if cancel_flag.load(Ordering::Acquire) {
+            stop_flag.store(true, Ordering::SeqCst);
+            backend.close_agent_stream();
+            for h in bg_handles.drain(..) {
+                let _ = h.join();
+            }
+            if let Ok(mut cg) = agent_child.lock() {
+                if let Some(mut ch) = cg.take() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
+            }
+            let _ = adb_cmd()
+                .args(["-s", &serial_owned, "shell", "pkill -f '[I]nkcastAgent' >/dev/null 2>&1 || true"])
+                .output();
+            #[cfg(target_os = "windows")]
+            if self.is_redroid.load(Ordering::Relaxed) {
+                crate::win_deploy::stop_wsl_redroid_graceful();
+            }
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "启动已取消"));
+        }
+
         if let Ok(mut g) = self.running.lock() {
             *g = Some(RunningState {
                 stop_flag,
@@ -1000,6 +1066,12 @@ impl ServerEngine {
     }
 
     pub fn stop(&self) {
+        // Cancel any in-progress start_blocking() cleanly so quitting during startup never leaks WSL2/Agent
+        if let Ok(g) = self.starting_cancel.lock() {
+            if let Some(ref flag) = *g {
+                flag.store(true, Ordering::SeqCst);
+            }
+        }
         let taken = self.running.lock().ok().and_then(|mut g| g.take());
         if let Some(mut rs) = taken {
             rs.stop_flag.store(true, Ordering::SeqCst);

@@ -227,11 +227,20 @@ fn detect_lan_candidates_uncached() -> Vec<Ipv4Addr> {
                 cur_has_gw = false;
                 continue;
             }
-            if let Some((_, rhs)) = line.rsplit_once(':') {
-                let cand = rhs.trim().split('(').next().unwrap_or("").trim();
+            // Handle both normal `Key : 192.168.x.x` lines AND dual-stack continuation lines
+            // where Windows ipconfig prints IPv6 gateway on the `:` line and IPv4 gateway indented on the next line!
+            let cand_raw = if let Some((_, rhs)) = line.rsplit_once(':') {
+                rhs.trim()
+            } else if saw_mask && line.starts_with(char::is_whitespace) {
+                line.trim()
+            } else {
+                ""
+            };
+            if !cand_raw.is_empty() {
+                let cand = cand_raw.split('(').next().unwrap_or("").trim();
                 if let Ok(v4) = cand.parse::<Ipv4Addr>() {
                     let oct = v4.octets();
-                    let is_subnet_mask = oct[0] == 255 && (oct[1] == 255 || oct[1] == 0);
+                    let is_subnet_mask = oct[0] == 255 && (oct[1] == 255 || oct[1] == 0 || oct[1] >= 128 && oct[2] == 0 && oct[3] == 0);
                     if is_subnet_mask {
                         saw_mask = true;
                     } else if cur_ip.is_none() && !saw_mask {

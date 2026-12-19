@@ -70,15 +70,24 @@ fn parse_cli() -> (EngineConfig, bool, bool) {
 
 #[cfg(unix)]
 fn acquire_headless_lock() -> Option<std::fs::File> {
+    use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
     use std::os::unix::io::AsRawFd;
     extern "C" {
         fn flock(fd: i32, operation: i32) -> i32;
     }
     const LOCK_EX_NB: i32 = 2 | 4;
-    let lock_path = std::env::temp_dir().join("inkcast-server-app-headless.lock");
+    let dir = std::env::var_os("XDG_RUNTIME_DIR")
+        .map(std::path::PathBuf::from)
+        .unwrap_or_else(|| std::env::temp_dir().join("inkcast-private"));
+    let lock_dir = dir.join("inkcast");
+    let _ = std::fs::create_dir_all(&lock_dir);
+    let _ = std::fs::set_permissions(&lock_dir, std::fs::Permissions::from_mode(0o700));
+    let lock_path = lock_dir.join("headless.lock");
     let file = std::fs::OpenOptions::new()
         .create(true)
+        .truncate(true)
         .write(true)
+        .mode(0o600)
         .open(lock_path)
         .ok()?;
     let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX_NB) };
@@ -255,6 +264,7 @@ entry.s-entry {
     struct UiHandles {
         engine: Arc<ServerEngine>,
         latest_snap: Arc<Mutex<PanelSnapshot>>,
+        cached_lan_ip: Arc<Mutex<std::net::Ipv4Addr>>,
         stop_bg: Arc<AtomicBool>,
         lbl_status: Ptr,
         lbl_kindle: Ptr,
@@ -266,12 +276,18 @@ entry.s-entry {
         btn_night: Ptr,
         btn_fanqie: Ptr,
         btn_eject: Ptr,
-        was_running: bool,
+        last_btn_state: u8, /* 0=init, 1=stopped, 2=starting, 3=running, 4=stopping */
         was_usb_mounted: bool,
     }
 
+    extern "C" fn drop_ui_handles(data: *mut c_void) {
+        if !data.is_null() {
+            unsafe { drop(Box::from_raw(data as *mut UiHandles)); }
+        }
+    }
+
     extern "C" fn on_ui_tick(data: *mut c_void) -> c_int {
-      unsafe {
+      std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| unsafe {
         let ui = &mut *(data as *mut UiHandles);
         if ui.stop_bg.load(Ordering::Relaxed) {
             return 0;
@@ -286,19 +302,22 @@ entry.s-entry {
         let stopping = ui.engine.is_stopping();
         let usb = ui.engine.kindle_usb_snapshot();
 
-        // 1. Service state label + start/stop button
+        // 1. Service state label + 4-state start/stop button (never stuck on "启动中..." after failure!)
         if stopping {
             set_label(ui.lbl_status, "● 正在停止...");
             remove_css(ui.lbl_status, "status-ok");
             add_css(ui.lbl_status, "status-warn");
-            let s = cstr("停止中...");
-            gtk_button_set_label(ui.btn_toggle, s.as_ptr());
+            if ui.last_btn_state != 4 {
+                ui.last_btn_state = 4;
+                let s = cstr("停止中...");
+                gtk_button_set_label(ui.btn_toggle, s.as_ptr());
+            }
         } else if running {
             set_label(ui.lbl_status, "● 正在运行");
             remove_css(ui.lbl_status, "status-warn");
             add_css(ui.lbl_status, "status-ok");
-            if !ui.was_running {
-                ui.was_running = true;
+            if ui.last_btn_state != 3 {
+                ui.last_btn_state = 3;
                 let s = cstr("停止服务");
                 gtk_button_set_label(ui.btn_toggle, s.as_ptr());
                 remove_css(ui.btn_toggle, "s-primary");
@@ -308,14 +327,17 @@ entry.s-entry {
             set_label(ui.lbl_status, "● 正在启动...");
             remove_css(ui.lbl_status, "status-ok");
             add_css(ui.lbl_status, "status-warn");
-            let s = cstr("启动中...");
-            gtk_button_set_label(ui.btn_toggle, s.as_ptr());
+            if ui.last_btn_state != 2 {
+                ui.last_btn_state = 2;
+                let s = cstr("启动中...");
+                gtk_button_set_label(ui.btn_toggle, s.as_ptr());
+            }
         } else {
             set_label(ui.lbl_status, "○ 未启动");
             remove_css(ui.lbl_status, "status-ok");
             remove_css(ui.lbl_status, "status-warn");
-            if ui.was_running {
-                ui.was_running = false;
+            if ui.last_btn_state != 1 {
+                ui.last_btn_state = 1;
                 let s = cstr("启动服务");
                 gtk_button_set_label(ui.btn_toggle, s.as_ptr());
                 remove_css(ui.btn_toggle, "s-stop");
@@ -342,7 +364,10 @@ entry.s-entry {
         };
         set_label(ui.lbl_kindle, &kindle_txt);
 
-        let ip = crate::kindle_usb::detect_primary_lan_ipv4()
+        let ip = ui
+            .cached_lan_ip
+            .lock()
+            .map(|g| *g)
             .unwrap_or(ui.engine.cfg.advertise_ip);
         set_label(ui.lbl_addr, &format!("本机局域网地址：{}", ip));
 
@@ -388,7 +413,7 @@ entry.s-entry {
             set_label(ui.lbl_hint, last);
         }
         1
-      }
+      })).unwrap_or(0)
     }
 
     struct ActivateData {
@@ -584,17 +609,30 @@ entry.s-entry {
 
         // Background poller (status + Kindle USB hot-plug)
         let latest_snap = Arc::new(Mutex::new(PanelSnapshot::default()));
+        let cached_lan_ip = Arc::new(Mutex::new(
+            crate::kindle_usb::detect_primary_lan_ipv4().unwrap_or(engine.cfg.advertise_ip),
+        ));
         {
             let eng = Arc::clone(&engine);
             let sn = Arc::clone(&latest_snap);
+            let ip_slot = Arc::clone(&cached_lan_ip);
             let sb = Arc::clone(&stop_bg);
             std::thread::spawn(move || {
+                let mut tick: u32 = 0;
                 while !sb.load(Ordering::Relaxed) {
                     eng.poll_kindle_usb(false);
                     let cur = eng.collect_snapshot(false);
                     if let Ok(mut g) = sn.lock() {
                         *g = cur;
                     }
+                    if tick % 15 == 0 {
+                        if let Some(ip) = crate::kindle_usb::detect_primary_lan_ipv4() {
+                            if let Ok(mut g) = ip_slot.lock() {
+                                *g = ip;
+                            }
+                        }
+                    }
+                    tick = tick.wrapping_add(1);
                     std::thread::sleep(Duration::from_millis(1200));
                 }
             });
@@ -603,6 +641,7 @@ entry.s-entry {
         let ui_ptr = Box::into_raw(Box::new(UiHandles {
             engine: Arc::clone(&engine),
             latest_snap,
+            cached_lan_ip,
             stop_bg: Arc::clone(&stop_bg),
             lbl_status,
             lbl_kindle,
@@ -614,10 +653,23 @@ entry.s-entry {
             btn_night,
             btn_fanqie,
             btn_eject,
-            was_running: false,
+            last_btn_state: 0,
             was_usb_mounted: false,
         }));
-        g_timeout_add(650, on_ui_tick, ui_ptr as *mut c_void);
+        // G_PRIORITY_DEFAULT = 0; detach timer cleanly on window destroy to eliminate UAF & UiHandles leak (fixes A-04)
+        let timer_id = g_timeout_add_full(0, 650, on_ui_tick, ui_ptr as *mut c_void, drop_ui_handles);
+        let sb_destroy = Arc::clone(&stop_bg);
+        connect_destroy(
+            win,
+            Box::new(move || {
+                sb_destroy.store(true, Ordering::Relaxed);
+                unsafe {
+                    if timer_id != 0 {
+                        g_source_remove(timer_id);
+                    }
+                }
+            }),
+        );
 
         // Auto-start server immediately on launch
         engine.start_async();

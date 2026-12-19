@@ -113,11 +113,15 @@ fn ps_cmd() -> Command {
     cmd
 }
 
-/// Decode `wsl.exe` stdout which is often UTF-16LE with NUL bytes between ASCII chars.
+/// Decode `wsl.exe` stdout which is often UTF-16LE (with or without BOM, ASCII or CJK).
 fn decode_wsl_output(bytes: &[u8]) -> String {
-    if bytes.len() >= 2 && bytes[1] == 0 {
-        let mut u16s = Vec::with_capacity(bytes.len() / 2);
-        for ch in bytes.chunks_exact(2) {
+    let has_utf16_bom = bytes.len() >= 2 && bytes[0] == 0xFF && bytes[1] == 0xFE;
+    let nul_count = bytes.iter().filter(|&&b| b == 0).count();
+    let looks_utf16le = bytes.len() >= 2 && (has_utf16_bom || nul_count * 4 >= bytes.len());
+    if looks_utf16le {
+        let slice = if has_utf16_bom { &bytes[2..] } else { bytes };
+        let mut u16s = Vec::with_capacity(slice.len() / 2);
+        for ch in slice.chunks_exact(2) {
             u16s.push(u16::from_le_bytes([ch[0], ch[1]]));
         }
         String::from_utf16_lossy(&u16s)
@@ -240,11 +244,13 @@ fn run_elevated_setup(hwnd: HWND) -> io::Result<u32> {
         ));
     }
 
+    let target_profile = std::env::var("USERPROFILE").unwrap_or_default();
     let params = format!(
-        "-NoProfile -ExecutionPolicy Bypass -File \"{}\" -KernelPath \"{}\" -ResumeExe \"{}\"",
+        "-NoProfile -ExecutionPolicy Bypass -File \"{}\" -KernelPath \"{}\" -ResumeExe \"{}\" -TargetUserProfile \"{}\"",
         script.display(),
         kernel.display(),
-        exe_path.display()
+        exe_path.display(),
+        target_profile
     );
     let verb_w = to_wide("runas");
     let file_w = to_wide("powershell.exe");
@@ -355,8 +361,8 @@ pub fn ensure_wsl_redroid_awake(engine: &ServerEngine) -> io::Result<()> {
         .args(["-d", WSL_DISTRO_NAME, "--", "/opt/inkcast/start-redroid.sh"])
         .output()?;
     if !out.status.success() {
-        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        let err = decode_wsl_output(&out.stderr).trim().to_string();
+        let stdout = decode_wsl_output(&out.stdout).trim().to_string();
         return Err(io::Error::new(
             io::ErrorKind::Other,
             format!(
@@ -537,17 +543,37 @@ pub fn install_fanqie_local_async(engine: Arc<ServerEngine>, apk_path: PathBuf) 
     });
 }
 
-/// Download official Fanqie Novel APK from changdunovel.com and install into Redroid.
+/// Download official Fanqie Novel APK from changdunovel.com with strict HTTPS domain allowlist
+/// and exclusive temp file (fixes A-03: domain whitelist, exclusive temp path, no silent `-g` grants).
 pub fn download_and_install_fanqie_async(engine: Arc<ServerEngine>) {
+    static DL_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if DL_LOCK.swap(true, Ordering::SeqCst) {
+        engine.log("已在下载番茄小说安装包，请稍候...");
+        return;
+    }
     std::thread::spawn(move || {
+        struct ResetFlag(&'static std::sync::atomic::AtomicBool);
+        impl Drop for ResetFlag {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::SeqCst);
+            }
+        }
+        let _dl_guard = ResetFlag(&DL_LOCK);
         engine.log("正在从番茄小说官网获取最新安装包（约 150 MB）...");
-        let dst = std::env::temp_dir().join("fanqie_official.apk");
+        let ts = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dst = std::env::temp_dir().join(format!("inkcast_fanqie_{}_{}.apk", std::process::id(), ts));
         let dst_ps = dst.display().to_string().replace('\'', "''");
         let ps_script = format!(
             "$ProgressPreference='SilentlyContinue'; \
              $html=(Invoke-WebRequest -UseBasicParsing -Uri 'https://www.changdunovel.com/' -TimeoutSec 20).Content; \
              $m=[regex]::Match($html, 'https://[^\"\\x27\\s<>]+\\.apk[^\"\\x27\\s<>]*'); \
              if (-not $m.Success) {{ exit 2 }}; \
+             $u=[System.Uri]$m.Value; \
+             $h=$u.Host.ToLowerInvariant(); \
+             if ($u.Scheme -ne 'https' -or -not ($h -match '(^|\\.)(changdunovel\\.com|fanqienovel\\.com|bytedance\\.com|byteimg\\.com|bytedtos\\.com|snssdk\\.com|toutiao\\.com|pstatp\\.com|bytecdn\\.cn|zjcdn\\.com|bytegoofy\\.com)$')) {{ exit 3 }}; \
              Invoke-WebRequest -UseBasicParsing -Uri $m.Value -OutFile '{}' -TimeoutSec 180",
             dst_ps
         );
@@ -558,20 +584,21 @@ pub fn download_and_install_fanqie_async(engine: Arc<ServerEngine>) {
                 if let Err(e) = install_apk_blocking(&engine, &dst) {
                     engine.log(format!("✗ 安装番茄小说失败: {}", e));
                 }
-                let _ = fs::remove_file(&dst);
             }
             _ => {
-                engine.log("✗ 自动下载失败（可改点「安装番茄小说」→「否」选择手动下载的 APK 文件）");
+                engine.log("✗ 自动下载失败或域名校验未通过（可改点「安装番茄小说」→「否」选择手动下载的 APK 文件）");
             }
         }
+        let _ = fs::remove_file(&dst);
     });
 }
 
 fn install_apk_blocking(engine: &ServerEngine, apk_path: &Path) -> io::Result<()> {
     let serial = engine.current_adb_serial();
     engine.log(format!("正在安装 {} ...", apk_path.file_name().and_then(|s| s.to_str()).unwrap_or("APK")));
+    // Do NOT pass `-g` (avoids silently granting all dangerous Android runtime permissions)
     let out = adb_command()
-        .args(["-s", &serial, "install", "-r", "-g", &apk_path.display().to_string()])
+        .args(["-s", &serial, "install", "-r", &apk_path.display().to_string()])
         .output()?;
     if !out.status.success() {
         let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -579,6 +606,17 @@ fn install_apk_blocking(engine: &ServerEngine, apk_path: &Path) -> io::Result<()
         return Err(io::Error::new(
             io::ErrorKind::Other,
             if msg.is_empty() { sout } else { msg },
+        ));
+    }
+    let has_fanqie = adb_command()
+        .args(["-s", &serial, "shell", "pm path com.dragon.read"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("package:"))
+        .unwrap_or(false);
+    if !has_fanqie {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "安装的 APK 不是番茄小说 (com.dragon.read)",
         ));
     }
     engine.fanqie_installed.store(true, Ordering::Release);

@@ -578,6 +578,14 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
             hinst,
             ptr::null_mut(),
         );
+        if hwnd.is_null() {
+            UnregisterClassW(class_name.as_ptr(), hinst);
+            DeleteObject(bg_brush as *mut c_void);
+            if !h_mutex.is_null() {
+                CloseHandle(h_mutex);
+            }
+            return;
+        }
 
         let font_face = to_wide("Microsoft YaHei UI");
         let font_big = CreateFontW(-sc(20), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_face.as_ptr());
@@ -664,7 +672,7 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
         ));
         let cached_needs_deploy = Arc::new(AtomicBool::new(crate::win_deploy::needs_first_time_deploy()));
         let stop_bg = Arc::new(AtomicBool::new(false));
-        {
+        let bg_handle = {
             let eng = Arc::clone(&engine);
             let sn = Arc::clone(&latest_snap);
             let ip_slot = Arc::clone(&cached_lan_ip);
@@ -704,8 +712,8 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
                         std::thread::sleep(Duration::from_millis(250));
                     }
                 }
-            });
-        }
+            })
+        };
 
         let _ = WIN_APP.set(WinApp {
             engine: Arc::clone(&engine),
@@ -759,8 +767,9 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
             DispatchMessageW(&msg);
         }
 
-        // Clean shutdown & GDI teardown AFTER window destruction and UnregisterClassW (zero GDI UAF)
+        // Clean shutdown: wait for background USB/status thread BEFORE exiting so Kindle FAT32 writes finish cleanly!
         stop_bg.store(true, Ordering::Relaxed);
+        let _ = bg_handle.join();
         engine.stop();
         UnregisterClassW(class_name.as_ptr(), hinst);
         DeleteObject(font_big as *mut c_void);
