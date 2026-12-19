@@ -2,8 +2,8 @@
 
 use crate::kindle_usb::{
     detect_alt_ipv4, detect_extra_ipv4s, detect_kindle_mount, detect_lan_candidates_fresh,
-    detect_primary_lan_ipv4, diagnose_lan_health, safe_eject_kindle, sync_kindle_usb,
-    KindleUsbState,
+    detect_primary_lan_ipv4, diagnose_lan_health, embedded_bundle_version, safe_eject_kindle,
+    sync_kindle_usb, KindleUsbState,
 };
 use inkcast_server::auth::{default_token_path, load_or_create_token_file, AuthRateLimiter};
 use inkcast_server::backend::{adb_command, AndroidBackend, RedroidAgentBackend};
@@ -99,6 +99,7 @@ pub struct ServerEngine {
     kiosk_recover_inflight: Arc<AtomicBool>,
     kindle_state: Mutex<KindleUsbState>,
     last_usb_sig: Mutex<Option<String>>,
+    usb_sync_inflight: AtomicBool,
     logs: Arc<Mutex<VecDeque<String>>>,
 }
 
@@ -170,6 +171,7 @@ impl ServerEngine {
             kiosk_recover_inflight: Arc::new(AtomicBool::new(false)),
             kindle_state: Mutex::new(KindleUsbState::default()),
             last_usb_sig: Mutex::new(None),
+            usb_sync_inflight: AtomicBool::new(false),
             logs: Arc::new(Mutex::new(VecDeque::with_capacity(MAX_LOG_LINES))),
         });
         eng.log(format!(
@@ -233,14 +235,15 @@ impl ServerEngine {
         };
         let token_hex: String = token.as_bytes().iter().map(|b| format!("{:02x}", b)).collect();
         let cur_sig = format!(
-            "{}|{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}|{}",
             mount_path.display(),
             lan_ip,
             alt_ip,
             extra_hosts,
             tcp_port,
             &token_hex[..12],
-            self.is_running()
+            self.is_running(),
+            embedded_bundle_version(),
         );
 
         let need_sync = force_sync
@@ -252,6 +255,20 @@ impl ServerEngine {
         if !need_sync {
             return;
         }
+        if self
+            .usb_sync_inflight
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return;
+        }
+        struct SyncGuard<'a>(&'a AtomicBool);
+        impl Drop for SyncGuard<'_> {
+            fn drop(&mut self) {
+                self.0.store(false, Ordering::Release);
+            }
+        }
+        let _sync_guard = SyncGuard(&self.usb_sync_inflight);
 
         match sync_kindle_usb(
             &mount_path,

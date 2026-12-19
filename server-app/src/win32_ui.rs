@@ -704,7 +704,9 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
                         }
                     }
                     tick = tick.wrapping_add(1);
-                    let sleep_ms = if active { 1500 } else { 3000 };
+                    // USB detection and LAN candidate enumeration are cached in
+                    // the engine, so a slower cadence reduces idle CPU usage.
+                    let sleep_ms = if active { 2500 } else { 5000 };
                     for _ in 0..(sleep_ms / 250) {
                         if sb.load(Ordering::Relaxed) {
                             break;

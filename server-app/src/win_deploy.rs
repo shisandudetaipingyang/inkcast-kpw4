@@ -155,7 +155,6 @@ pub fn has_offline_bundle() -> bool {
         && nonempty_file(&rt.join("bzImage-wsl2-binderfs"))
         && nonempty_file(&rt.join("setup-elevated.ps1"))
         && nonempty_file(&rt.join("ADBKeyboard.apk"))
-        && nonempty_file(&rt.join("fanqie.apk"))
 }
 
 static WSL_INSTALLED_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
@@ -348,25 +347,11 @@ fn ensure_adb_keyboard(ser: &str) -> io::Result<()> {
     Ok(())
 }
 
-fn ensure_bundled_fanqie(engine: &ServerEngine, ser: &str) -> io::Result<()> {
-    let installed = adb_command()
-        .args(["-s", ser, "shell", "pm path com.dragon.read"])
-        .output()
-        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("package:"))
-        .unwrap_or(false);
-    if installed {
-        engine.log("已检测到番茄小说，跳过离线安装");
-        return Ok(());
-    }
-
-    let apk = runtime_dir().join("fanqie.apk");
-    if !apk.is_file() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "离线包缺少 runtime\\fanqie.apk，请重新构建包含番茄小说 APK 的完整安装包",
-        ));
-    }
-    engine.log("正在安装离线包内的番茄小说 APK...");
+fn install_fanqie_at_serial(engine: &ServerEngine, ser: &str, apk: &Path) -> io::Result<()> {
+    engine.log(format!(
+        "正在安装番茄小说 {} ...",
+        apk.file_name().and_then(|s| s.to_str()).unwrap_or("APK")
+    ));
     let out = adb_command()
         .args(["-s", ser, "install", "-r", &apk.display().to_string()])
         .output()?;
@@ -386,11 +371,84 @@ fn ensure_bundled_fanqie(engine: &ServerEngine, ser: &str) -> io::Result<()> {
     if !verified {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            "离线包中的 APK 安装后未检测到 com.dragon.read",
+            "安装后的 APK 未检测到 com.dragon.read",
         ));
     }
-    engine.log("✓ 番茄小说已安装到 Redroid");
+    engine.fanqie_installed.store(true, Ordering::Release);
+    let _ = adb_command()
+        .args([
+            "-s",
+            ser,
+            "shell",
+            "cmd deviceidle whitelist +com.dragon.read >/dev/null 2>&1 || true; \
+             COMP=$(cmd package resolve-activity --brief com.dragon.read 2>/dev/null | tail -n 1); \
+             case \"$COMP\" in com.dragon.read/*) ;; *) COMP='com.dragon.read/.pages.splash.SplashActivity' ;; esac; \
+             am start -n \"$COMP\" -f 0x10200000 >/dev/null 2>&1 || true",
+        ])
+        .output();
+    engine.log("✓ 番茄小说已安装到 Redroid 并启动");
     Ok(())
+}
+
+fn download_fanqie_apk_blocking(engine: &ServerEngine) -> io::Result<PathBuf> {
+    engine.log("正在从番茄小说官网获取最新安装包（约 150 MB）...");
+    let ts = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let dst = std::env::temp_dir().join(format!("inkcast_fanqie_{}_{}.apk", std::process::id(), ts));
+    let dst_ps = dst.display().to_string().replace('\\', "\\\\").replace('\'', "''");
+    let ps_script = format!(
+        "$ProgressPreference='SilentlyContinue'; \
+         $html=(Invoke-WebRequest -UseBasicParsing -Uri 'https://www.changdunovel.com/' -TimeoutSec 20).Content; \
+         $m=[regex]::Match($html, 'https://[^\"\\x27\\s<>]+\\.apk[^\"\\x27\\s<>]*'); \
+         if ($m.Success) {{ $downloadUrl=$m.Value }} else {{ $downloadUrl='https://fqnovel.ugurl.cn/ncX3' }}; \
+         $u=[System.Uri]$downloadUrl; $h=$u.Host.ToLowerInvariant(); \
+         if ($u.Scheme -ne 'https' -or -not ($h -match '(^|\\.)(changdunovel\\.com|fanqienovel\\.com|bytedance\\.com|byteimg\\.com|bytedtos\\.com|snssdk\\.com|toutiao\\.com|pstatp\\.com|bytecdn\\.cn|zjcdn\\.com|bytegoofy\\.com|ugurl\\.cn|ugapk\\.cn)$')) {{ exit 3 }}; \
+         $resp=Invoke-WebRequest -UseBasicParsing -Uri $downloadUrl -OutFile '{}' -TimeoutSec 180 -PassThru; \
+         $final=[System.Uri]$resp.BaseResponse.ResponseUri; $fh=$final.Host.ToLowerInvariant(); \
+         if ($final.Scheme -ne 'https' -or -not ($fh -match '(^|\\.)(changdunovel\\.com|fanqienovel\\.com|bytedance\\.com|byteimg\\.com|bytedtos\\.com|snssdk\\.com|toutiao\\.com|pstatp\\.com|bytecdn\\.cn|zjcdn\\.com|bytegoofy\\.com|ugurl\\.cn|ugapk\\.cn)$') -or -not $final.AbsolutePath.ToLowerInvariant().EndsWith('.apk')) {{ Remove-Item '{}' -Force -ErrorAction SilentlyContinue; exit 4 }}; \
+         if ((Get-Item '{}').Length -gt 536870912) {{ Remove-Item '{}' -Force -ErrorAction SilentlyContinue; exit 5 }}",
+        dst_ps.clone(),
+        dst_ps.clone(),
+        dst_ps.clone(),
+        dst_ps,
+    );
+    let res = ps_cmd().args(["-NoProfile", "-Command", &ps_script]).output()?;
+    if !res.status.success() || !dst.is_file() || fs::metadata(&dst).map(|m| m.len() == 0).unwrap_or(true) {
+        let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
+        let _ = fs::remove_file(&dst);
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            if err.is_empty() {
+                "番茄官网下载失败或返回地址未通过 HTTPS 域名校验".to_string()
+            } else {
+                err
+            },
+        ));
+    }
+    Ok(dst)
+}
+
+fn ensure_bundled_fanqie(engine: &ServerEngine, ser: &str) -> io::Result<()> {
+    let installed = adb_command()
+        .args(["-s", ser, "shell", "pm path com.dragon.read"])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("package:"))
+        .unwrap_or(false);
+    if installed {
+        engine.log("已检测到番茄小说，跳过离线安装");
+        return Ok(());
+    }
+
+    let bundled = runtime_dir().join("fanqie.apk");
+    if bundled.is_file() {
+        return install_fanqie_at_serial(engine, ser, &bundled);
+    }
+    let downloaded = download_fanqie_apk_blocking(engine)?;
+    let result = install_fanqie_at_serial(engine, ser, &downloaded);
+    let _ = fs::remove_file(&downloaded);
+    result
 }
 
 /// Start Redroid inside the isolated `InkCast-Redroid` WSL2 distro (no admin rights needed!)
@@ -542,7 +600,7 @@ fn deploy_inner(engine: &ServerEngine, hwnd: HWND) -> io::Result<bool> {
     if !has_offline_bundle() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "未找到完整 runtime 离线包（需要 Redroid rootfs、BinderFS 内核、ADBKeyboard.apk 和 fanqie.apk）",
+            "未找到完整 runtime 离线包（需要 Redroid rootfs、BinderFS 内核和 ADBKeyboard.apk）",
         ));
     }
 
@@ -669,37 +727,15 @@ pub fn download_and_install_fanqie_async(engine: Arc<ServerEngine>) {
             }
         }
         let _dl_guard = ResetFlag(&DL_LOCK);
-        engine.log("正在从番茄小说官网获取最新安装包（约 150 MB）...");
-        let ts = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let dst = std::env::temp_dir().join(format!("inkcast_fanqie_{}_{}.apk", std::process::id(), ts));
-        let dst_ps = dst.display().to_string().replace('\'', "''");
-        let ps_script = format!(
-            "$ProgressPreference='SilentlyContinue'; \
-             $html=(Invoke-WebRequest -UseBasicParsing -Uri 'https://www.changdunovel.com/' -TimeoutSec 20).Content; \
-             $m=[regex]::Match($html, 'https://[^\"\\x27\\s<>]+\\.apk[^\"\\x27\\s<>]*'); \
-             if (-not $m.Success) {{ exit 2 }}; \
-             $u=[System.Uri]$m.Value; \
-             $h=$u.Host.ToLowerInvariant(); \
-             if ($u.Scheme -ne 'https' -or -not ($h -match '(^|\\.)(changdunovel\\.com|fanqienovel\\.com|bytedance\\.com|byteimg\\.com|bytedtos\\.com|snssdk\\.com|toutiao\\.com|pstatp\\.com|bytecdn\\.cn|zjcdn\\.com|bytegoofy\\.com)$')) {{ exit 3 }}; \
-             Invoke-WebRequest -UseBasicParsing -Uri $m.Value -OutFile '{}' -TimeoutSec 180",
-            dst_ps
-        );
-        let res = ps_cmd().args(["-NoProfile", "-Command", &ps_script]).output();
-        match res {
-            Ok(o) if o.status.success() && dst.is_file() => {
-                engine.log("下载完成，正在安装番茄小说到安卓环境...");
+        match download_fanqie_apk_blocking(&engine) {
+            Ok(dst) => {
                 if let Err(e) = install_apk_blocking(&engine, &dst) {
                     engine.log(format!("✗ 安装番茄小说失败: {}", e));
                 }
+                let _ = fs::remove_file(&dst);
             }
-            _ => {
-                engine.log("✗ 自动下载失败或域名校验未通过（可改点「安装番茄小说」→「否」选择手动下载的 APK 文件）");
-            }
+            Err(e) => engine.log(format!("✗ 自动下载失败: {}", e)),
         }
-        let _ = fs::remove_file(&dst);
     });
 }
 

@@ -1,6 +1,7 @@
 #define _GNU_SOURCE
 #include "hud.h"
 #include "hud_zh_font.h"
+#include "hud_status_font.h"
 #include "../../proto/inkcast_proto.h"
 
 #include <dirent.h>
@@ -15,6 +16,7 @@ static const uint16_t BTN_X0[6] = { 8u, 184u, 360u, 536u, 712u, 888u };
 static const uint16_t BTN_W = 172u;
 static const uint16_t BTN_Y0 = 16u;
 static const uint16_t BTN_H = 92u;
+#define STATUS_HEIGHT 64u
 
 static void fill_rect(uint8_t *y8, uint16_t x0, uint16_t y0, uint16_t w, uint16_t h, uint8_t val) {
     for (uint16_t r = 0u; r < h; ++r) {
@@ -60,6 +62,27 @@ void ink_hud_init(ink_hud_t *h) {
     h->frontlight = 10;
     h->frontlight_max = 240;
     h->frontlight_synced = 0;
+}
+
+void ink_hud_status_show(ink_hud_t *h, uint8_t *shadow_y8, ink_hud_status_t status) {
+    if (!h || !shadow_y8 || status == INK_STATUS_NONE) return;
+    if (!h->status_visible) {
+        memcpy(h->saved_top, shadow_y8, (size_t)INKCAST_GRID_W * STATUS_HEIGHT);
+    }
+    h->status_visible = 1;
+    h->status = status;
+    fill_rect(shadow_y8, 0u, 0u, INKCAST_GRID_W, STATUS_HEIGHT, 0xFFu);
+    const ink_hud_bmp_t *bmp = (status == INK_STATUS_CONNECTING) ? &HUD_STATUS_CONNECTING :
+                               (status == INK_STATUS_CONNECTED) ? &HUD_STATUS_CONNECTED :
+                                                                    &HUD_STATUS_DISCONNECTED;
+    draw_bmp_centered(shadow_y8, 0u, 0u, INKCAST_GRID_W, STATUS_HEIGHT, bmp, 0x00u);
+}
+
+void ink_hud_status_clear(ink_hud_t *h, uint8_t *shadow_y8) {
+    if (!h || !shadow_y8 || !h->status_visible) return;
+    memcpy(shadow_y8, h->saved_top, (size_t)INKCAST_GRID_W * STATUS_HEIGHT);
+    h->status_visible = 0;
+    h->status = INK_STATUS_NONE;
 }
 
 void ink_hud_open(ink_hud_t *h, uint8_t *shadow_y8) {

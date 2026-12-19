@@ -14,6 +14,33 @@ pub const EMBEDDED_START_SH: &str = include_str!(concat!(env!("OUT_DIR"), "/star
 pub const EMBEDDED_CONFIG_XML: &str = include_str!(concat!(env!("OUT_DIR"), "/config.xml"));
 pub const EMBEDDED_MENU_JSON: &str = include_str!(concat!(env!("OUT_DIR"), "/menu.json"));
 
+/// Version marker written to the Kindle bundle. Content fingerprints make a
+/// rebuilt client trigger USB re-sync even when artifact sizes are unchanged.
+fn embedded_hash(data: &[u8]) -> u64 {
+    let mut hash = 0xcbf29ce484222325u64;
+    for byte in data {
+        hash ^= u64::from(*byte);
+        hash = hash.wrapping_mul(0x100000001b3u64);
+    }
+    hash
+}
+
+pub fn embedded_bundle_version() -> &'static str {
+    static VERSION: OnceLock<String> = OnceLock::new();
+    VERSION.get_or_init(|| {
+        format!(
+            "{}-client{:016x}-probe{:016x}-start{:016x}-config{:016x}-menu{:016x}-scriptlet{:016x}",
+            env!("CARGO_PKG_VERSION"),
+            embedded_hash(EMBEDDED_KPW4_ARM),
+            embedded_hash(EMBEDDED_KPW4_PROBE),
+            embedded_hash(EMBEDDED_START_SH.as_bytes()),
+            embedded_hash(EMBEDDED_CONFIG_XML.as_bytes()),
+            embedded_hash(EMBEDDED_MENU_JSON.as_bytes()),
+            embedded_hash(SCRIPTLET_MAIN.as_bytes()),
+        )
+    })
+}
+
 const SCRIPTLET_MAIN: &str = "\
 #!/bin/sh\n\
 # Name: InkCast 番茄小说\n\
@@ -540,8 +567,14 @@ fn write_if_changed(path: &Path, data: &[u8], force: bool) -> io::Result<bool> {
     }
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent)?;
+        let tmp = parent.join(format!(".{}.tmp-{}", path.file_name().and_then(|n| n.to_str()).unwrap_or("inkcast"), std::process::id()));
+        fs::write(&tmp, data)?;
+        #[cfg(target_os = "windows")]
+        let _ = fs::remove_file(path);
+        fs::rename(&tmp, path)?;
+    } else {
+        fs::write(path, data)?;
     }
-    fs::write(path, data)?;
     Ok(true)
 }
 
@@ -565,10 +598,12 @@ pub fn sync_kindle_usb(
         "# InkCast KPW4 Client Configuration (auto-synced by InkCast Server Studio)\nHOST=\"{}\"\nALT_HOST=\"{}\"\nEXTRA_HOSTS=\"{}\"\nPORT=\"{}\"\nTOKEN_HEX=\"{}\"\n",
         lan_ip, alt_ip, extra_hosts, port, token_hex
     );
+    let version = embedded_bundle_version();
 
     let mut updated = 0usize;
     let items: &[(PathBuf, &[u8])] = &[
         (ext.join("inkcast.conf"), conf.as_bytes()),
+        (ext.join("VERSION"), version.as_bytes()),
         (ext.join("config.xml"), EMBEDDED_CONFIG_XML.as_bytes()),
         (ext.join("menu.json"), EMBEDDED_MENU_JSON.as_bytes()),
         (bin.join("start-inkcast.sh"), EMBEDDED_START_SH.as_bytes()),

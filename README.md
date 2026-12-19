@@ -23,13 +23,13 @@ InkCast 彻底抛弃 Kindle Paperwhite 4（KPW4 / `imx6sll-rex` / 单核 996 MHz
 bash deploy/one-click.sh --fanqie-apk /path/to/fanqie.apk
 ```
 
-如果 APK 已放在 `deploy/apks/fanqie.apk`，可以省略 `--fanqie-apk`。默认只监听本机回环地址。终止前台命令会同时清理 InkcastAgent 与服务端进程，Redroid 容器的数据保存在 Docker volume `redroid_data` 中。
+如果 APK 已放在 `deploy/apks/fanqie.apk`，可以省略 `--fanqie-apk`。未找到本地 APK 时，脚本会从番茄官网自动下载并校验后安装。默认只监听本机回环地址。终止前台命令会同时清理 InkcastAgent 与服务端进程，Redroid 容器的数据保存在 Docker volume `redroid_data` 中。
 
 ### Windows 10/11
 
 Windows 离线包中的桌面客户端提供「一键部署环境」。首次点击会以管理员权限启用 WSL2、安装 BinderFS 内核、导入内置 `InkCast-Redroid` 发行版并自动启动 Redroid。重启完成后，程序会继续启动 Android 环境和 InkCast 服务，不需要 Docker Desktop 或访问 Docker Hub。
 
-构建离线包前需要准备已审核的 `deploy/apks/ADBKeyboard.apk` 与番茄小说 APK（默认路径为 `deploy/apks/fanqie.apk`，也可用 `FANQIE_APK=/path/to/fanqie.apk` 指定）。`tools/build-windows-bundle.sh` 会将 Redroid 12、libhoudini、ADB、两个 APK 和 WSL2 启动脚本打入 `runtime/`，确保干净电脑点击一次即可使用。
+构建离线包前需要准备已审核的 `deploy/apks/ADBKeyboard.apk`。番茄小说 APK 可放在 `deploy/apks/fanqie.apk`，也可用 `FANQIE_APK=/path/to/fanqie.apk` 指定。未提供时，目标电脑首次部署会从番茄官网通过 HTTPS 自动下载并校验。`tools/build-windows-bundle.sh` 会将 Redroid 12、libhoudini、ADB 和 WSL2 启动脚本打入 `runtime/`，确保干净电脑点击一次即可使用。
 
 ## 一键离线验证（WSL2 / Linux）
 
@@ -42,6 +42,10 @@ bash tests/test_e2e_all.sh
 ```bash
 bash tests/test_deploy_contract.sh
 ```
+
+服务端会在检测到 Kindle USB 连接后自动同步最新的 KPW4 客户端、KUAL 配置、脚本和配对参数。每次服务端内嵌客户端重新构建都会更新 `extensions/inkcast/VERSION`，下次连接会自动覆盖旧文件。同步使用临时文件和原子替换，后台轮询也会合并重复同步任务。
+
+Kindle 客户端在连接、断线和重连时会显示对应状态，远程画面首帧到达后自动清除状态提示。客户端继续使用脏 tile、Y1/DU4 和压缩差分传输，服务端 UI 的 USB 与网络状态轮询已降低空闲唤醒频率。
 
 ## 真机 KPW4 首次上机步骤
 

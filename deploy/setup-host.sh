@@ -16,6 +16,7 @@ DEBIAN_FRONTEND=noninteractive apt-get install -y \
     docker.io \
     docker-compose-v2 \
     adb \
+    python3 \
     openjdk-21-jdk-headless \
     android-sdk-platform-23 \
     dalvik-exchange

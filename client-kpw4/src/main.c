@@ -73,6 +73,13 @@ static void mark_nav_tiles_dirty(ink_tile_mask_t *mask) {
     }
 }
 
+static void mark_status_tiles_dirty(ink_tile_mask_t *mask) {
+    /* The local connection banner occupies the first 64 rows, two tile rows. */
+    for (uint16_t idx = 0u; idx < (uint16_t)(INKCAST_GRID_TILES_X * 2u); ++idx) {
+        ink_tile_mask_set(mask, idx);
+    }
+}
+
 static void queue_hud_refresh(ink_epdc_t *epdc, const uint8_t *shadow_y8,
                               ink_tile_mask_t *pending_dirty, uint8_t *pending_wfm) {
     if (!ink_epdc_is_busy(epdc)) {
@@ -88,6 +95,17 @@ static void queue_hud_refresh(ink_epdc_t *epdc, const uint8_t *shadow_y8,
     for (uint16_t idx = 0u; idx < (uint16_t)(INKCAST_GRID_TILES_X * 4u); ++idx) {
         ink_tile_mask_set(pending_dirty, idx);
     }
+}
+
+static void show_connection_status(ink_hud_t *hud, uint8_t *shadow_y8,
+                                   ink_epdc_t *epdc, ink_tile_mask_t *pending_dirty,
+                                   uint8_t *pending_wfm, ink_hud_status_t status) {
+    if (hud->status_visible && hud->status == status) return;
+    if (hud->visible) {
+        ink_hud_close(hud, shadow_y8);
+    }
+    ink_hud_status_show(hud, shadow_y8, status);
+    queue_hud_refresh(epdc, shadow_y8, pending_dirty, pending_wfm);
 }
 
 static int send_ack(ink_net_t *net, uint32_t frame_id, uint8_t status,
@@ -352,17 +370,22 @@ int main(int argc, char **argv) {
     int fail_streak = 0;
     uint64_t last_rx_ns = 0ULL;
     uint64_t ping_sent_ns = 0ULL;
+    int ever_connected = 0;
 
     int      epdc_err_streak = 0;
 
     while (!g_stop) {
         if (net.fd < 0) {
+            show_connection_status(&hud, shadow_y8, &epdc, &pending_dirty, &pending_wfm,
+                                   ever_connected ? INK_STATUS_DISCONNECTED : INK_STATUS_CONNECTING);
             int conn_rc = ink_net_connect_and_auth(&net, resolved_host, port, token);
             if (conn_rc != 0) {
                 if (sim_turns > 0) {
                     fprintf(stderr, "inkcast-kpw4: auth/connect failed in sim mode\n");
                     return 6;
                 }
+                show_connection_status(&hud, shadow_y8, &epdc, &pending_dirty, &pending_wfm,
+                                       INK_STATUS_DISCONNECTED);
                 fail_streak++;
                 if (!dry_run && (fail_streak <= 4 || (fail_streak & 3) == 0)) {
                     fprintf(stderr, "inkcast-net: connect %s:%u failed err=%d (attempt=%d)\n",
@@ -440,6 +463,9 @@ int main(int argc, char **argv) {
             backoff_ms = 200;
             fail_streak = 0;
             cand_idx = 0u;
+            ever_connected = 1;
+            show_connection_status(&hud, shadow_y8, &epdc, &pending_dirty, &pending_wfm,
+                                   INK_STATUS_CONNECTED);
             last_rx_ns = ink_now_ns();
             ping_sent_ns = 0ULL;
             if (!dry_run && sim_turns == 0) {
@@ -646,6 +672,10 @@ int main(int argc, char **argv) {
                 uint64_t t_dec0 = ink_now_ns();
                 ink_tile_mask_t delta_dirty;
                 ink_tile_mask_clear(&delta_dirty);
+                if (hud.status_visible) {
+                    ink_hud_status_clear(&hud, shadow_y8);
+                    mark_status_tiles_dirty(&delta_dirty);
+                }
                 uint32_t fid = 0u;
                 uint8_t wfm = INK_MXCFB_WF_DU4;
                 if (hud.visible) {
@@ -712,6 +742,7 @@ int main(int argc, char **argv) {
     /* Persist atomic RLE-Y8 snapshot on clean exit (0 handles on /mnt/us) */
     if (snap_path && snap_path[0] && frames_received > 0u) {
         if (hud.visible) ink_hud_close(&hud, shadow_y8);
+        if (hud.status_visible) ink_hud_status_clear(&hud, shadow_y8);
         if (hud.nav_visible) ink_hud_close_nav(&hud, shadow_y8);
         (void)ink_snapshot_save_atomic(snap_path, shadow_y8, frame_sz);
     }

@@ -7,7 +7,7 @@
 #     runtime/
 #       adb.exe, AdbWinApi.dll, AdbWinUsbApi.dll
 #       ADBKeyboard.apk
-#       fanqie.apk
+#       fanqie.apk (optional, otherwise downloaded from the official site on first deployment)
 #       bzImage-wsl2-binderfs
 #       inkcast-wsl-rootfs.tar.gz   (Alpine + static runc + pre-baked Redroid 12 + libhoudini OCI bundle)
 #       setup-elevated.ps1, uninstall.ps1
@@ -34,11 +34,11 @@ if [ ! -f "$ROOT/deploy/apks/ADBKeyboard.apk" ]; then
     exit 1
 fi
 FANQIE_APK="${FANQIE_APK:-$ROOT/deploy/apks/fanqie.apk}"
-if [ ! -s "$FANQIE_APK" ]; then
-    echo "ERR: missing Fanqie APK at $FANQIE_APK" >&2
-    echo "     Set FANQIE_APK=/path/to/fanqie.apk or place it at deploy/apks/fanqie.apk." >&2
-    echo "     The Windows offline one-click package must include Fanqie to be usable on a clean PC." >&2
-    exit 1
+if [ -s "$FANQIE_APK" ]; then
+    echo "  Bundling Fanqie APK from $FANQIE_APK"
+else
+    echo "  Fanqie APK not bundled; the target will download it from the official site during first deployment."
+    FANQIE_APK=""
 fi
 
 echo "=== [1/5] Ensuring Fresh Linux + Windows Binaries ==="
@@ -49,7 +49,11 @@ cp -f "$ROOT/deploy/windows/uninstall.ps1" "$RT/uninstall.ps1"
 cp -f "$ROOT/deploy/windows/卸载并还原环境.bat" "$OUT/卸载并还原环境.bat"
 cp -f "$ROOT/deploy/windows/使用说明.txt" "$OUT/使用说明.txt"
 cp -f "$ROOT/deploy/apks/ADBKeyboard.apk" "$RT/ADBKeyboard.apk"
-cp -f "$FANQIE_APK" "$RT/fanqie.apk"
+if [ -n "$FANQIE_APK" ]; then
+    cp -f "$FANQIE_APK" "$RT/fanqie.apk"
+else
+    rm -f "$RT/fanqie.apk"
+fi
 
 echo "=== [2/5] Staging Windows ADB Platform-Tools ==="
 if [ ! -f "$CACHE/adb.exe" ] || [ ! -f "$CACHE/AdbWinApi.dll" ] || [ ! -f "$CACHE/AdbWinUsbApi.dll" ]; then

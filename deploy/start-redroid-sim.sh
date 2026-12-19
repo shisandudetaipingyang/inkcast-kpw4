@@ -201,6 +201,38 @@ if ! adb -s "$ADB_SERIAL" shell pm path com.dragon.read 2>/dev/null | grep -q "^
     fi
 fi
 
+if ! adb -s "$ADB_SERIAL" shell pm path com.dragon.read 2>/dev/null | grep -q "^package:"; then
+    if [ -n "$FANQIE_APK" ] && [ ! -f "$FANQIE_APK" ]; then
+        echo "ERR: Fanqie APK not found: $FANQIE_APK" >&2
+        exit 5
+    fi
+    if [ -z "$FANQIE_APK" ]; then
+        FANQIE_APK="$(mktemp "${TMPDIR:-/tmp}/inkcast-fanqie.XXXXXX.apk")"
+        rm -f "$FANQIE_APK"
+        echo "  Fanqie APK not found locally, downloading from the official site..."
+        if ! bash "$ROOT/deploy/download-fanqie.sh" "$FANQIE_APK"; then
+            rm -f "$FANQIE_APK"
+            echo "ERR: official Fanqie APK download failed. Pass --fanqie-apk to use a local verified APK." >&2
+            exit 5
+        fi
+    fi
+    echo "  Installing Fanqie Novel APK: $FANQIE_APK ..."
+    if ! adb -s "$ADB_SERIAL" install -r "$FANQIE_APK"; then
+        case "$FANQIE_APK" in
+            "${TMPDIR:-/tmp}"/inkcast-fanqie.*.apk) rm -f "$FANQIE_APK" ;;
+        esac
+        echo "ERR: Fanqie APK installation failed" >&2
+        exit 5
+    fi
+    case "$FANQIE_APK" in
+        "${TMPDIR:-/tmp}"/inkcast-fanqie.*.apk) rm -f "$FANQIE_APK" ;;
+    esac
+    if ! adb -s "$ADB_SERIAL" shell pm path com.dragon.read 2>/dev/null | grep -q "^package:"; then
+        echo "ERR: installed APK is not com.dragon.read" >&2
+        exit 5
+    fi
+fi
+
 if adb -s "$ADB_SERIAL" shell pm path com.dragon.read 2>/dev/null | grep -q "^package:" && \
    adb -s "$ADB_SERIAL" shell pm path com.android.adbkeyboard 2>/dev/null | grep -q "^package:"; then
     bash "$ROOT/deploy/fanqie-setup.sh" "$ADB_SERIAL"

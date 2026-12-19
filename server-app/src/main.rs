@@ -138,7 +138,9 @@ fn main() {
         engine.poll_kindle_usb(false);
         println!("INKCAST_SERVER_APP_HEADLESS_OK");
         loop {
-            std::thread::sleep(Duration::from_millis(1200));
+            // USB hot-plug and LAN state are cached in the engine. Keep the
+            // headless loop responsive without waking the process every second.
+            std::thread::sleep(Duration::from_millis(2500));
             engine.poll_kindle_usb(false);
         }
     }
@@ -633,7 +635,9 @@ entry.s-entry {
                         }
                     }
                     tick = tick.wrapping_add(1);
-                    std::thread::sleep(Duration::from_millis(1200));
+                    // Kindle USB detection and LAN candidate enumeration are
+                    // cached. This lowers idle CPU and subprocess churn.
+                    std::thread::sleep(Duration::from_millis(2500));
                 }
             });
         }
