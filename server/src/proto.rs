@@ -1,4 +1,4 @@
-﻿use crate::auth::{compute_msg_mac, verify_msg_mac};
+﻿use crate::auth::{HmacSha256Key};
 
 pub const MAGIC: u32 = 0x314B_4E49; // "INK1" little-endian
 pub const PROTOCOL_VERSION: u8 = 1;
@@ -16,6 +16,8 @@ pub const GRID_TILE_COUNT: u16 = 1564;
 
 pub const FLAG_KEYFRAME: u16 = 0x0001;
 pub const FLAG_RESERVED_MASK: u16 = 0xFFFE;
+/// Capability bit negotiated in Hello.caps / Challenge.server_caps enabling `Codec::Lz4Compact (2)`.
+pub const CAP_COMPACT_CODEC: u32 = 0x0000_0008;
 
 pub const DISCOVERY_PORT: u16 = 8767;
 pub const DISCOVERY_MAGIC_REQ: u32 = 0x444B_4E49;  // "INKD"
@@ -124,6 +126,8 @@ impl TryFrom<u8> for PixelFmt {
 pub enum Codec {
     Raw = 0,
     Lz4Block = 1,
+    /// Solid-tile elision + row-XOR predictive filter + LZ4-HC (negotiated via `CAP_COMPACT_CODEC`).
+    Lz4Compact = 2,
 }
 
 impl TryFrom<u8> for Codec {
@@ -132,6 +136,7 @@ impl TryFrom<u8> for Codec {
         match v {
             0 => Ok(Self::Raw),
             1 => Ok(Self::Lz4Block),
+            2 => Ok(Self::Lz4Compact),
             _ => Err(ProtoError::InvalidField),
         }
     }
@@ -454,11 +459,28 @@ impl FrameDeltaMeta {
         if self.tile_count > GRID_TILE_COUNT {
             return Err(ProtoError::TileOutOfRange);
         }
-        let expected = (self.tile_count as u32)
-            .checked_mul(self.pixel_fmt.tile_record_bytes() as u32)
-            .ok_or(ProtoError::Overflow)?;
-        if self.uncompressed_len != expected || (self.uncompressed_len as usize) > MAX_PAYLOAD_LEN {
-            return Err(ProtoError::LengthMismatch);
+        if self.codec == Codec::Lz4Compact {
+            let min_len = (self.tile_count as u32)
+                .checked_mul(3)
+                .ok_or(ProtoError::Overflow)?;
+            let max_len = (self.tile_count as u32)
+                .checked_mul((self.pixel_fmt.tile_pixel_bytes() + 3) as u32)
+                .ok_or(ProtoError::Overflow)?;
+            if self.uncompressed_len < min_len
+                || self.uncompressed_len > max_len
+                || (self.uncompressed_len as usize) > MAX_PAYLOAD_LEN
+            {
+                return Err(ProtoError::LengthMismatch);
+            }
+        } else {
+            let expected = (self.tile_count as u32)
+                .checked_mul(self.pixel_fmt.tile_record_bytes() as u32)
+                .ok_or(ProtoError::Overflow)?;
+            if self.uncompressed_len != expected
+                || (self.uncompressed_len as usize) > MAX_PAYLOAD_LEN
+            {
+                return Err(ProtoError::LengthMismatch);
+            }
         }
         Ok(())
     }
@@ -628,34 +650,68 @@ pub fn validate_raw_tile_records(
     Ok(())
 }
 
-/// Per-connection session codec enforcing strict monotonic seq, rekey bound, and post-handshake 16B MAC.
-pub struct SessionCodec {
-    tx_key: [u8; 32],
-    rx_key: [u8; 32],
-    authenticated: bool,
+/// Half-duplex TX session codec (precomputed HMAC-SHA256 midstate + zero-alloc wire buffer encode).
+pub struct SessionTx {
+    tx_hmac: Option<HmacSha256Key>,
     tx_seq: u32,
-    rx_last_seq: Option<u32>,
 }
 
-impl SessionCodec {
-    pub fn new_unauthenticated() -> Self {
-        Self {
-            tx_key: [0u8; 32],
-            rx_key: [0u8; 32],
-            authenticated: false,
-            tx_seq: 1,
-            rx_last_seq: None,
-        }
-    }
-
-    pub fn enable_session_mac(&mut self, tx_key: [u8; 32], rx_key: [u8; 32]) {
-        self.tx_key = tx_key;
-        self.rx_key = rx_key;
-        self.authenticated = true;
-    }
-
+impl SessionTx {
     pub fn is_authenticated(&self) -> bool {
-        self.authenticated
+        self.tx_hmac.is_some()
+    }
+
+    pub fn encode_frame_parts_into(
+        &mut self,
+        out: &mut Vec<u8>,
+        msg_type: MsgType,
+        flags: u16,
+        part1: &[u8],
+        part2: &[u8],
+    ) -> Result<(), ProtoError> {
+        if self.tx_seq >= SEQ_REKEY_THRESHOLD {
+            return Err(ProtoError::RekeyRequired);
+        }
+        let payload_len = part1
+            .len()
+            .checked_add(part2.len())
+            .ok_or(ProtoError::Overflow)?;
+        if payload_len > MAX_PAYLOAD_LEN {
+            return Err(ProtoError::PayloadTooLarge);
+        }
+        let hdr = Header {
+            msg_type,
+            flags,
+            seq: self.tx_seq,
+            payload_len: payload_len as u32,
+        };
+        let hdr_bytes = hdr.encode()?;
+        self.tx_seq = self.tx_seq.checked_add(1).ok_or(ProtoError::RekeyRequired)?;
+
+        let mac_len = if self.tx_hmac.is_some() { SESSION_MAC_SIZE } else { 0 };
+        let total = HEADER_SIZE + payload_len + mac_len;
+        out.clear();
+        if out.capacity() < total {
+            out.reserve(total - out.capacity());
+        }
+        out.extend_from_slice(&hdr_bytes);
+        out.extend_from_slice(part1);
+        out.extend_from_slice(part2);
+        if let Some(ref hmac) = self.tx_hmac {
+            let mac = hmac.sign_mac16(out);
+            out.extend_from_slice(&mac);
+        }
+        Ok(())
+    }
+
+    pub fn encode_frame_into(
+        &mut self,
+        out: &mut Vec<u8>,
+        msg_type: MsgType,
+        flags: u16,
+        payload: &[u8],
+    ) -> Result<(), ProtoError> {
+        self.encode_frame_parts_into(out, msg_type, flags, payload, &[])
     }
 
     pub fn encode_frame(
@@ -664,33 +720,27 @@ impl SessionCodec {
         flags: u16,
         payload: &[u8],
     ) -> Result<Vec<u8>, ProtoError> {
-        if self.tx_seq >= SEQ_REKEY_THRESHOLD {
-            return Err(ProtoError::RekeyRequired);
-        }
-        if payload.len() > MAX_PAYLOAD_LEN {
-            return Err(ProtoError::PayloadTooLarge);
-        }
-        let hdr = Header {
-            msg_type,
-            flags,
-            seq: self.tx_seq,
-            payload_len: payload.len() as u32,
-        };
-        let hdr_bytes = hdr.encode()?;
-        self.tx_seq = self.tx_seq.checked_add(1).ok_or(ProtoError::RekeyRequired)?;
-
-        let mac_len = if self.authenticated { SESSION_MAC_SIZE } else { 0 };
-        let mut wire = Vec::with_capacity(HEADER_SIZE + payload.len() + mac_len);
-        wire.extend_from_slice(&hdr_bytes);
-        wire.extend_from_slice(payload);
-        if self.authenticated {
-            let mac = compute_msg_mac(&self.tx_key, &wire);
-            wire.extend_from_slice(&mac);
-        }
+        let mut wire = Vec::new();
+        self.encode_frame_into(&mut wire, msg_type, flags, payload)?;
         Ok(wire)
     }
+}
 
-    pub fn decode_frame(&mut self, wire: &[u8]) -> Result<(Header, Vec<u8>), ProtoError> {
+/// Half-duplex RX session codec (precomputed HMAC-SHA256 midstate + zero-alloc slice verification).
+pub struct SessionRx {
+    rx_hmac: Option<HmacSha256Key>,
+    rx_last_seq: Option<u32>,
+}
+
+impl SessionRx {
+    pub fn is_authenticated(&self) -> bool {
+        self.rx_hmac.is_some()
+    }
+
+    pub fn decode_frame_slice<'a>(
+        &mut self,
+        wire: &'a [u8],
+    ) -> Result<(Header, &'a [u8]), ProtoError> {
         let hdr = Header::decode(wire)?;
         if hdr.seq >= SEQ_REKEY_THRESHOLD {
             return Err(ProtoError::RekeyRequired);
@@ -704,18 +754,78 @@ impl SessionCodec {
             .checked_add(hdr.payload_len as usize)
             .ok_or(ProtoError::Overflow)?;
         let expected_len = body_end
-            .checked_add(if self.authenticated { SESSION_MAC_SIZE } else { 0 })
+            .checked_add(if self.rx_hmac.is_some() { SESSION_MAC_SIZE } else { 0 })
             .ok_or(ProtoError::Overflow)?;
         if wire.len() != expected_len {
             return Err(ProtoError::LengthMismatch);
         }
-        if self.authenticated
-            && !verify_msg_mac(&self.rx_key, &wire[..body_end], &wire[body_end..])
-        {
-            return Err(ProtoError::BadMac);
+        if let Some(ref hmac) = self.rx_hmac {
+            if !hmac.verify_mac16(&wire[..body_end], &wire[body_end..]) {
+                return Err(ProtoError::BadMac);
+            }
         }
         self.rx_last_seq = Some(hdr.seq);
-        Ok((hdr, wire[HEADER_SIZE..body_end].to_vec()))
+        Ok((hdr, &wire[HEADER_SIZE..body_end]))
+    }
+}
+
+/// Per-connection session codec enforcing strict monotonic seq, rekey bound, and post-handshake 16B MAC.
+pub struct SessionCodec {
+    tx: SessionTx,
+    rx: SessionRx,
+}
+
+impl SessionCodec {
+    pub fn new_unauthenticated() -> Self {
+        Self {
+            tx: SessionTx {
+                tx_hmac: None,
+                tx_seq: 1,
+            },
+            rx: SessionRx {
+                rx_hmac: None,
+                rx_last_seq: None,
+            },
+        }
+    }
+
+    pub fn enable_session_mac(&mut self, tx_key: [u8; 32], rx_key: [u8; 32]) {
+        self.tx.tx_hmac = Some(HmacSha256Key::new(&tx_key));
+        self.rx.rx_hmac = Some(HmacSha256Key::new(&rx_key));
+    }
+
+    pub fn split(self) -> (SessionTx, SessionRx) {
+        (self.tx, self.rx)
+    }
+
+    pub fn is_authenticated(&self) -> bool {
+        self.tx.is_authenticated() && self.rx.is_authenticated()
+    }
+
+    pub fn encode_frame_parts_into(
+        &mut self,
+        out: &mut Vec<u8>,
+        msg_type: MsgType,
+        flags: u16,
+        part1: &[u8],
+        part2: &[u8],
+    ) -> Result<(), ProtoError> {
+        self.tx
+            .encode_frame_parts_into(out, msg_type, flags, part1, part2)
+    }
+
+    pub fn encode_frame(
+        &mut self,
+        msg_type: MsgType,
+        flags: u16,
+        payload: &[u8],
+    ) -> Result<Vec<u8>, ProtoError> {
+        self.tx.encode_frame(msg_type, flags, payload)
+    }
+
+    pub fn decode_frame(&mut self, wire: &[u8]) -> Result<(Header, Vec<u8>), ProtoError> {
+        let (hdr, slice) = self.rx.decode_frame_slice(wire)?;
+        Ok((hdr, slice.to_vec()))
     }
 }
 

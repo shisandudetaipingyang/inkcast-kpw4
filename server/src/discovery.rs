@@ -3,7 +3,7 @@ use crate::proto::{
     DISCOVERY_MAGIC_REQ, DISCOVERY_MAGIC_RESP, DISCOVERY_REQ_SIZE, DISCOVERY_RESP_SIZE,
 };
 use std::collections::HashMap;
-use std::net::{Ipv4Addr, SocketAddr, UdpSocket};
+use std::net::{IpAddr, Ipv4Addr, SocketAddr, UdpSocket};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::Arc;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
@@ -45,8 +45,34 @@ pub fn run_discovery_responder_stoppable(
     )
 }
 
+/// Ask the OS kernel routing table which local IPv4 interface reaches `peer` directly.
+/// Guarantees multi-NIC PCs (e.g. Ethernet + Windows Mobile Hotspot 192.168.137.1 + USBNet 192.168.2.1)
+/// ALWAYS advertise the exact IP on the SAME subnet that received the Kindle's discovery packet!
+pub fn local_ipv4_for_peer(peer: IpAddr) -> Option<Ipv4Addr> {
+    let IpAddr::V4(v4) = peer else {
+        return None;
+    };
+    if v4.is_loopback() || v4.is_unspecified() {
+        return None;
+    }
+    let probe = UdpSocket::bind("0.0.0.0:0").ok()?;
+    probe.connect(SocketAddr::from((v4, 8767))).ok()?;
+    match probe.local_addr().ok()? {
+        SocketAddr::V4(loc) => {
+            let ip = *loc.ip();
+            if ip.is_loopback() || ip.is_unspecified() {
+                None
+            } else {
+                Some(ip)
+            }
+        }
+        _ => None,
+    }
+}
+
 /// Stoppable UDP LAN discovery responder that resolves the current advertised IPv4 dynamically
-/// on each discovery request (handles late Wi-Fi connect or DHCP address changes seamlessly).
+/// on each discovery request (prefers the exact local interface matching the requester's subnet,
+/// falling back to `resolve_ipv4()`).
 pub fn run_discovery_responder_dynamic<F>(
     bind_addr: &str,
     resolve_ipv4: F,
@@ -61,7 +87,7 @@ where
     let sock = UdpSocket::bind(bind_addr)?;
     sock.set_read_timeout(Some(Duration::from_millis(200)))?;
     let mut buf = [0u8; 128];
-    let mut last_seen: HashMap<std::net::IpAddr, Instant> = HashMap::new();
+    let mut last_seen: HashMap<IpAddr, Instant> = HashMap::new();
 
     while !stop.load(Ordering::Relaxed) {
         let (n, src) = match sock.recv_from(&mut buf) {
@@ -89,7 +115,7 @@ where
         }
         last_seen.insert(src.ip(), now_inst);
 
-        let adv_ip = resolve_ipv4();
+        let adv_ip = local_ipv4_for_peer(src.ip()).unwrap_or_else(&resolve_ipv4);
         if adv_ip.is_loopback() || adv_ip.is_unspecified() {
             continue;
         }

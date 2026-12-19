@@ -40,6 +40,7 @@ pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
 }
 
 /// Standard FIPS 180-4 SHA-256.
+#[derive(Clone, Copy)]
 pub struct Sha256 {
     h: [u32; 8],
     buf: [u8; 64],
@@ -127,9 +128,9 @@ impl Sha256 {
     pub fn update(&mut self, data: &[u8]) {
         self.len_bytes = self.len_bytes.wrapping_add(data.len() as u64);
         let mut pos = 0usize;
-        while pos < data.len() {
-            let take = (64 - self.used).min(data.len() - pos);
-            self.buf[self.used..self.used + take].copy_from_slice(&data[pos..pos + take]);
+        if self.used > 0 {
+            let take = (64 - self.used).min(data.len());
+            self.buf[self.used..self.used + take].copy_from_slice(&data[..take]);
             self.used += take;
             pos += take;
             if self.used == 64 {
@@ -137,6 +138,16 @@ impl Sha256 {
                 self.compress(&blk);
                 self.used = 0;
             }
+        }
+        while pos + 64 <= data.len() {
+            let blk: &[u8; 64] = data[pos..pos + 64].try_into().unwrap();
+            self.compress(blk);
+            pos += 64;
+        }
+        if pos < data.len() {
+            let rem = data.len() - pos;
+            self.buf[..rem].copy_from_slice(&data[pos..]);
+            self.used = rem;
         }
     }
 
@@ -178,28 +189,60 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     h.finalize()
 }
 
-pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
-    let mut k_pad = [0u8; 64];
-    if key.len() > 64 {
-        k_pad[..32].copy_from_slice(&sha256(key));
-    } else {
-        k_pad[..key.len()].copy_from_slice(key);
-    }
-    let mut ipad = [0x36u8; 64];
-    let mut opad = [0x5cu8; 64];
-    for i in 0..64 {
-        ipad[i] ^= k_pad[i];
-        opad[i] ^= k_pad[i];
-    }
-    let mut inner = Sha256::new();
-    inner.update(&ipad);
-    inner.update(data);
-    let inner_digest = inner.finalize();
+/// Precomputed HMAC-SHA256 midstate (eliminates ipad/opad block compressions per frame).
+#[derive(Clone, Copy)]
+pub struct HmacSha256Key {
+    inner: Sha256,
+    outer: Sha256,
+}
 
-    let mut outer = Sha256::new();
-    outer.update(&opad);
-    outer.update(&inner_digest);
-    outer.finalize()
+impl HmacSha256Key {
+    pub fn new(key: &[u8]) -> Self {
+        let mut k_pad = [0u8; 64];
+        if key.len() > 64 {
+            k_pad[..32].copy_from_slice(&sha256(key));
+        } else {
+            k_pad[..key.len()].copy_from_slice(key);
+        }
+        let mut ipad = [0x36u8; 64];
+        let mut opad = [0x5cu8; 64];
+        for i in 0..64 {
+            ipad[i] ^= k_pad[i];
+            opad[i] ^= k_pad[i];
+        }
+        let mut inner = Sha256::new();
+        inner.update(&ipad);
+        let mut outer = Sha256::new();
+        outer.update(&opad);
+        Self { inner, outer }
+    }
+
+    #[inline]
+    pub fn sign(&self, data: &[u8]) -> [u8; 32] {
+        let mut inner = self.inner;
+        inner.update(data);
+        let inner_digest = inner.finalize();
+        let mut outer = self.outer;
+        outer.update(&inner_digest);
+        outer.finalize()
+    }
+
+    #[inline]
+    pub fn sign_mac16(&self, data: &[u8]) -> [u8; 16] {
+        let full = self.sign(data);
+        let mut tag = [0u8; 16];
+        tag.copy_from_slice(&full[..16]);
+        tag
+    }
+
+    #[inline]
+    pub fn verify_mac16(&self, data: &[u8], tag: &[u8]) -> bool {
+        tag.len() == 16 && ct_eq(&self.sign_mac16(data), tag)
+    }
+}
+
+pub fn hmac_sha256(key: &[u8], data: &[u8]) -> [u8; 32] {
+    HmacSha256Key::new(key).sign(data)
 }
 
 /// Directional session keys derived from `transcript = hello_payload(24B) || challenge_payload(24B)`.

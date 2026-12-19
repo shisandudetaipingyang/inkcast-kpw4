@@ -3,6 +3,7 @@
 #include "hud_zh_font.h"
 #include "../../proto/inkcast_proto.h"
 
+#include <dirent.h>
 #include <fcntl.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -128,12 +129,45 @@ static int read_sysfs_int(const char *path, int fallback) {
     return atoi(buf);
 }
 
+/* Auto-discover Kindle frontlight sysfs node across PW2/PW3/PW4/PW5/Voyage/Oasis 2-3 */
+static void discover_backlight_sysfs(ink_hud_t *h) {
+    static const char *const known_devs[] = {
+        "max77696-bl", "lm36922-bl", "max77796-bl", "bl", "fl_backlight", "fl_ldo"
+    };
+    char p_br[304], p_max[304];
+    for (size_t i = 0u; i < sizeof(known_devs) / sizeof(known_devs[0]); ++i) {
+        snprintf(p_br, sizeof(p_br), "/sys/class/backlight/%s/brightness", known_devs[i]);
+        if (access(p_br, R_OK | W_OK) == 0) {
+            snprintf(h->bl_path, sizeof(h->bl_path), "%s", p_br);
+            snprintf(p_max, sizeof(p_max), "/sys/class/backlight/%s/max_brightness", known_devs[i]);
+            int mb = read_sysfs_int(p_max, 240);
+            h->frontlight_max = (mb > 0) ? mb : 240;
+            return;
+        }
+    }
+    DIR *d = opendir("/sys/class/backlight");
+    if (d) {
+        struct dirent *de;
+        while ((de = readdir(d)) != NULL) {
+            if (de->d_name[0] == '.') continue;
+            snprintf(p_br, sizeof(p_br), "/sys/class/backlight/%s/brightness", de->d_name);
+            if (access(p_br, R_OK | W_OK) == 0) {
+                snprintf(h->bl_path, sizeof(h->bl_path), "%s", p_br);
+                snprintf(p_max, sizeof(p_max), "/sys/class/backlight/%s/max_brightness", de->d_name);
+                int mb = read_sysfs_int(p_max, 240);
+                h->frontlight_max = (mb > 0) ? mb : 240;
+                break;
+            }
+        }
+        closedir(d);
+    }
+}
+
 void ink_hud_adjust_frontlight(ink_hud_t *h, int delta, int dry_run) {
     if (!dry_run && !h->frontlight_synced) {
-        int max_br = read_sysfs_int("/sys/class/backlight/max77696-bl/max_brightness", 240);
-        if (max_br <= 0) max_br = 240;
-        h->frontlight_max = max_br;
-        int cur = read_sysfs_int("/sys/class/backlight/max77696-bl/brightness", -1);
+        discover_backlight_sysfs(h);
+        int max_br = (h->frontlight_max > 0) ? h->frontlight_max : 240;
+        int cur = (h->bl_path[0] != '\0') ? read_sysfs_int(h->bl_path, -1) : -1;
         if (cur >= 0) {
             /* Map cur in [0..max_br] -> [0..24] without hardware division (IDIV=0) */
             int lvl = 0;
@@ -149,9 +183,9 @@ void ink_hud_adjust_frontlight(ink_hud_t *h, int delta, int dry_run) {
     h->frontlight += delta;
     if (h->frontlight < 0) h->frontlight = 0;
     if (h->frontlight > 24) h->frontlight = 24;
-    if (dry_run) return;
-    /* Direct sysfs backlight write on KPW4 (zero fork, zero lipc blocking) */
-    int fd = open("/sys/class/backlight/max77696-bl/brightness", O_WRONLY | O_CLOEXEC);
+    if (dry_run || h->bl_path[0] == '\0') return;
+    /* Direct sysfs backlight write (zero fork, zero lipc blocking) */
+    int fd = open(h->bl_path, O_WRONLY | O_CLOEXEC);
     if (fd >= 0) {
         char buf[16];
         int max_br = (h->frontlight_max > 0) ? h->frontlight_max : 240;

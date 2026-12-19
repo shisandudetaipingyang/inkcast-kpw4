@@ -113,6 +113,9 @@ extern "system" {
     fn MessageBoxW(h_wnd: HWND, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
     fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> HWND;
     fn SetForegroundWindow(h_wnd: HWND) -> i32;
+    fn SetProcessDPIAware() -> i32;
+    fn GetDC(h_wnd: HWND) -> HDC;
+    fn ReleaseDC(h_wnd: HWND, h_dc: HDC) -> i32;
 }
 
 const ERROR_ALREADY_EXISTS: u32 = 183;
@@ -146,7 +149,10 @@ extern "system" {
     fn DeleteObject(ho: *mut c_void) -> i32;
     fn SetTextColor(hdc: HDC, color: u32) -> u32;
     fn SetBkColor(hdc: HDC, color: u32) -> u32;
+    fn GetDeviceCaps(hdc: HDC, index: i32) -> i32;
 }
+
+const LOGPIXELSX: i32 = 88;
 
 const WS_OVERLAPPED: u32 = 0x0000_0000;
 const WS_CAPTION: u32 = 0x00C0_0000;
@@ -518,6 +524,21 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
             return;
         }
 
+        // Enable crisp HiDPI rendering on 125% / 150% / 200% Windows 10/11 displays (Windows Vista+ API)
+        let _ = SetProcessDPIAware();
+        let dpi = {
+            let hdc = GetDC(ptr::null_mut());
+            let d = if !hdc.is_null() {
+                let v = GetDeviceCaps(hdc, LOGPIXELSX);
+                ReleaseDC(ptr::null_mut(), hdc);
+                v
+            } else {
+                96
+            };
+            d.clamp(96, 288)
+        };
+        let sc = |v: i32| -> i32 { (v * dpi + 48) / 96 };
+
         let hinst = GetModuleHandleW(ptr::null());
         let bg_brush = CreateSolidBrush(0x0014_1111); // Verdoid dark #111114
         let wc = WNDCLASSW {
@@ -538,8 +559,8 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
         let mut wr = RECT {
             left: 0,
             top: 0,
-            right: 504,
-            bottom: 408,
+            right: sc(504),
+            bottom: sc(408),
         };
         AdjustWindowRect(&mut wr, style, 0);
         let title = to_wide("InkCast 番茄阅读助手 (Windows)");
@@ -559,8 +580,8 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
         );
 
         let font_face = to_wide("Microsoft YaHei UI");
-        let font_big = CreateFontW(-20, 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_face.as_ptr());
-        let font_ui = CreateFontW(-15, 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, font_face.as_ptr());
+        let font_big = CreateFontW(-sc(20), 0, 0, 0, 700, 0, 0, 0, 1, 0, 0, 5, 0, font_face.as_ptr());
+        let font_ui = CreateFontW(-sc(15), 0, 0, 0, 400, 0, 0, 0, 1, 0, 0, 5, 0, font_face.as_ptr());
 
         let mk_static = |txt: &str, x: i32, y: i32, w: i32, h: i32, f: HFONT| -> usize {
             let cls = to_wide("STATIC");
@@ -570,10 +591,10 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
                 cls.as_ptr(),
                 t.as_ptr(),
                 WS_CHILD | WS_VISIBLE | SS_LEFT,
-                x,
-                y,
-                w,
-                h,
+                sc(x),
+                sc(y),
+                sc(w),
+                sc(h),
                 hwnd,
                 ptr::null_mut(),
                 hinst,
@@ -591,10 +612,10 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
                 cls.as_ptr(),
                 t.as_ptr(),
                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_PUSHBUTTON,
-                x,
-                y,
-                w,
-                h,
+                sc(x),
+                sc(y),
+                sc(w),
+                sc(h),
                 hwnd,
                 id as HMENU,
                 hinst,
@@ -623,10 +644,10 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
             edit_cls.as_ptr(),
             empty.as_ptr(),
             WS_CHILD | WS_VISIBLE | WS_BORDER | WS_TABSTOP | ES_AUTOHSCROLL,
-            22,
-            288,
-            364,
-            34,
+            sc(22),
+            sc(288),
+            sc(364),
+            sc(34),
             hwnd,
             ID_EDIT_TEXT as HMENU,
             hinst,
@@ -657,22 +678,31 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
                     let now_deploying = eng.deploying.load(Ordering::Acquire);
                     if eng.is_running() {
                         dep_slot.store(false, Ordering::Release);
-                    } else if !now_deploying && (was_deploying || (tick > 0 && tick % 12 == 0)) {
-                        // Avoid spawning wsl.exe every 1.2s; re-probe only after deploy finishes or every ~14s
+                    } else if !now_deploying && (was_deploying || (tick > 0 && tick % 10 == 0)) {
                         dep_slot.store(crate::win_deploy::needs_first_time_deploy(), Ordering::Release);
                     }
                     was_deploying = now_deploying;
-                    tick = tick.wrapping_add(1);
                     let cur = eng.collect_snapshot(false);
+                    let active = cur.active_clients > 0 || now_deploying || eng.is_starting();
                     if let Ok(mut g) = sn.lock() {
                         *g = cur;
                     }
-                    if let Some(ip) = detect_primary_lan_ipv4() {
-                        if let Ok(mut g) = ip_slot.lock() {
-                            *g = ip;
+                    // Refresh cached LAN IP every ~25s (zero ipconfig.exe spam on Windows!)
+                    if tick % 10 == 0 {
+                        if let Some(ip) = detect_primary_lan_ipv4() {
+                            if let Ok(mut g) = ip_slot.lock() {
+                                *g = ip;
+                            }
                         }
                     }
-                    std::thread::sleep(Duration::from_millis(1200));
+                    tick = tick.wrapping_add(1);
+                    let sleep_ms = if active { 1500 } else { 3000 };
+                    for _ in 0..(sleep_ms / 250) {
+                        if sb.load(Ordering::Relaxed) {
+                            break;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
                 }
             });
         }
@@ -707,7 +737,7 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
         } else {
             engine.log("检测到离线部署包，点击「一键部署环境」即可全自动配置并启动");
         }
-        SetTimer(hwnd, TIMER_REFRESH, 650, ptr::null());
+        SetTimer(hwnd, TIMER_REFRESH, 1000, ptr::null());
         ShowWindow(hwnd, SW_SHOW);
         UpdateWindow(hwnd);
         refresh_ui();

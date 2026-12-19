@@ -7,12 +7,14 @@
 #include <arpa/inet.h>
 #include <errno.h>
 #include <fcntl.h>
+#include <net/if.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
 #include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/ioctl.h>
 #include <sys/socket.h>
 #include <sys/time.h>
 #include <time.h>
@@ -88,6 +90,58 @@ static int recv_exact_timeout(int fd, uint8_t *buf, size_t len, int timeout_ms) 
     return 1;
 }
 
+static int get_iface_ipv4(const char *ifname, uint32_t *out_ip_host, uint32_t *out_brd_host) {
+    int s = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
+    if (s < 0) return -1;
+    struct ifreq ifr;
+    memset(&ifr, 0, sizeof(ifr));
+    snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+    if (ioctl(s, SIOCGIFADDR, &ifr) != 0) {
+        close(s);
+        return -1;
+    }
+    uint32_t ip_h = ntohl(((struct sockaddr_in *)&ifr.ifr_addr)->sin_addr.s_addr);
+    if (ip_h == 0u || (ip_h >> 24) == 127u) {
+        close(s);
+        return -1;
+    }
+    if (out_ip_host) *out_ip_host = ip_h;
+    if (out_brd_host) {
+        uint32_t brd_h = (ip_h & 0xFFFFFF00u) | 0x000000FFu;
+        memset(&ifr, 0, sizeof(ifr));
+        snprintf(ifr.ifr_name, sizeof(ifr.ifr_name), "%s", ifname);
+        if (ioctl(s, SIOCGIFBRDADDR, &ifr) == 0) {
+            uint32_t b = ntohl(((struct sockaddr_in *)&ifr.ifr_broadaddr)->sin_addr.s_addr);
+            if (b != 0u && b != 0xFFFFFFFFu) brd_h = b;
+        }
+        *out_brd_host = brd_h;
+    }
+    close(s);
+    return 0;
+}
+
+static void send_discovery_burst(int fd, const uint8_t req[INKCAST_DISCOVERY_REQUEST_SIZE]) {
+    struct sockaddr_in dst;
+    memset(&dst, 0, sizeof(dst));
+    dst.sin_family = AF_INET;
+    dst.sin_port = htons(INKCAST_DISCOVERY_PORT);
+
+    /* 1. Limited broadcast (255.255.255.255) */
+    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
+    (void)sendto(fd, req, INKCAST_DISCOVERY_REQUEST_SIZE, 0, (struct sockaddr *)&dst, sizeof(dst));
+
+    /* 2. Subnet-directed broadcasts on wlan0 and usb0 (survives routers that drop 255.255.255.255) */
+    static const char *const ifaces[2] = { "wlan0", "usb0" };
+    for (size_t i = 0u; i < 2u; ++i) {
+        uint32_t brd_h = 0u;
+        if (get_iface_ipv4(ifaces[i], NULL, &brd_h) == 0 && brd_h != 0u) {
+            dst.sin_addr.s_addr = htonl(brd_h);
+            (void)sendto(fd, req, INKCAST_DISCOVERY_REQUEST_SIZE, 0,
+                         (struct sockaddr *)&dst, sizeof(dst));
+        }
+    }
+}
+
 int ink_discover_lan(const uint8_t token[32], char out_ip[64], uint16_t *out_port, int timeout_ms) {
     int fd = socket(AF_INET, SOCK_DGRAM | SOCK_CLOEXEC, 0);
     if (fd < 0) return -errno;
@@ -104,30 +158,33 @@ int ink_discover_lan(const uint8_t token[32], char out_ip[64], uint16_t *out_por
     }
     ink_wr_u64(req + 24u, (uint64_t)time(NULL));
 
-    struct sockaddr_in dst;
-    memset(&dst, 0, sizeof(dst));
-    dst.sin_family = AF_INET;
-    dst.sin_port = htons(INKCAST_DISCOVERY_PORT);
-    dst.sin_addr.s_addr = htonl(INADDR_BROADCAST);
-    (void)sendto(fd, req, sizeof(req), 0, (struct sockaddr *)&dst, sizeof(dst));
+    send_discovery_burst(fd, req);
 
-    uint64_t deadline_us = ink_now_us() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 1000) * 1000ULL;
+    uint64_t start_us = ink_now_us();
+    uint64_t total_us = (uint64_t)(timeout_ms > 0 ? timeout_ms : 1000) * 1000ULL;
+    uint64_t deadline_us = start_us + total_us;
+    uint64_t retry_us = start_us + 300000ULL;
+    int sent_retry = 0;
+
     for (;;) {
         uint64_t now_us = ink_now_us();
         if (now_us >= deadline_us) {
             close(fd);
             return -ETIMEDOUT;
         }
-        uint64_t rem_us = deadline_us - now_us;
+        if (!sent_retry && now_us >= retry_us) {
+            sent_retry = 1;
+            ink_wr_u64(req + 24u, (uint64_t)time(NULL));
+            send_discovery_burst(fd, req);
+        }
+        uint64_t next_stop = (!sent_retry && retry_us < deadline_us) ? retry_us : deadline_us;
+        uint64_t rem_us = (next_stop > now_us) ? (next_stop - now_us) : 1000ULL;
         int wait_ms = (int)((rem_us * 4294967ULL) >> 32);
         if (wait_ms < 1) wait_ms = 1;
 
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
         int pr = poll(&pfd, 1, wait_ms);
-        if (pr == 0) {
-            close(fd);
-            return -ETIMEDOUT;
-        }
+        if (pr == 0) continue;
         if (pr < 0) {
             if (errno == EINTR) continue;
             int err = -errno;
@@ -151,6 +208,200 @@ int ink_discover_lan(const uint8_t token[32], char out_ip[64], uint16_t *out_por
         *out_port = rport;
         return 0;
     }
+}
+
+static size_t probe_tcp_batch(const uint32_t *ips_host, size_t count, uint16_t port,
+                              int timeout_ms, uint32_t *open_ips, size_t max_open) {
+    if (count == 0u) return 0u;
+    if (count > 32u) count = 32u;
+
+    int fds[32];
+    struct pollfd pfds[32];
+    int done[32];
+    size_t active = 0u;
+
+    for (size_t i = 0u; i < count; ++i) {
+        fds[i] = -1;
+        done[i] = 1;
+        pfds[i].fd = -1;
+        pfds[i].events = POLLOUT;
+        pfds[i].revents = 0;
+
+        int fd = socket(AF_INET, SOCK_STREAM | SOCK_CLOEXEC | SOCK_NONBLOCK, 0);
+        if (fd < 0) continue;
+        struct sockaddr_in sa;
+        memset(&sa, 0, sizeof(sa));
+        sa.sin_family = AF_INET;
+        sa.sin_port = htons(port);
+        sa.sin_addr.s_addr = htonl(ips_host[i]);
+        int rc = connect(fd, (struct sockaddr *)&sa, sizeof(sa));
+        if (rc == 0) {
+            fds[i] = fd;
+            pfds[i].fd = fd;
+            done[i] = 0;
+            active++;
+        } else if (errno == EINPROGRESS) {
+            fds[i] = fd;
+            pfds[i].fd = fd;
+            done[i] = 0;
+            active++;
+        } else {
+            close(fd);
+        }
+    }
+
+    size_t found = 0u;
+    uint64_t deadline_us = ink_now_us() + (uint64_t)timeout_ms * 1000ULL;
+    while (active > 0u) {
+        uint64_t now_us = ink_now_us();
+        if (now_us >= deadline_us) break;
+        uint64_t rem_us = deadline_us - now_us;
+        int wait_ms = (int)((rem_us * 4294967ULL) >> 32);
+        if (wait_ms < 1) wait_ms = 1;
+
+        int pr = poll(pfds, (nfds_t)count, wait_ms);
+        if (pr <= 0) {
+            if (pr < 0 && errno == EINTR) continue;
+            break;
+        }
+        for (size_t i = 0u; i < count; ++i) {
+            if (done[i] || pfds[i].revents == 0) continue;
+            int so_err = 0;
+            socklen_t slen = sizeof(so_err);
+            if ((pfds[i].revents & (POLLOUT | POLLERR | POLLHUP)) != 0) {
+                if ((pfds[i].revents & POLLOUT) != 0 &&
+                    getsockopt(fds[i], SOL_SOCKET, SO_ERROR, &so_err, &slen) == 0 &&
+                    so_err == 0 && found < max_open) {
+                    open_ips[found++] = ips_host[i];
+                }
+                close(fds[i]);
+                fds[i] = -1;
+                pfds[i].fd = -1;
+                done[i] = 1;
+                active--;
+            }
+        }
+    }
+    for (size_t i = 0u; i < count; ++i) {
+        if (fds[i] >= 0) close(fds[i]);
+    }
+    return found;
+}
+
+static int verify_scanned_candidates(const uint32_t *open_ips, size_t n_open,
+                                     uint16_t port, const uint8_t token[32], char out_ip[64]) {
+    for (size_t i = 0u; i < n_open; ++i) {
+        uint32_t h = open_ips[i];
+        char cand[64];
+        snprintf(cand, sizeof(cand), "%u.%u.%u.%u",
+                 (unsigned)((h >> 24) & 0xFFu),
+                 (unsigned)((h >> 16) & 0xFFu),
+                 (unsigned)((h >> 8) & 0xFFu),
+                 (unsigned)(h & 0xFFu));
+        ink_net_t probe;
+        if (ink_net_connect_and_auth(&probe, cand, port, token) == 0) {
+            ink_net_close(&probe);
+            snprintf(out_ip, 64u, "%s", cand);
+            return 0;
+        }
+    }
+    return -ENOENT;
+}
+
+static int ip_in_list(const uint32_t *list, size_t n, uint32_t ip) {
+    for (size_t i = 0u; i < n; ++i) {
+        if (list[i] == ip) return 1;
+    }
+    return 0;
+}
+
+/* Zero-broadcast, clock-skew-immune LAN failsafe:
+ * 1) Fast ARP neighbor + router gateway + DHCP-drift (±8) probe (~250ms)
+ * 2) Parallel 32-socket /24 subnet sweep (~1.8s) with full 32B HMAC-SHA256 verification. */
+int ink_scan_lan_server(const uint8_t token[32], uint16_t port, const char *hint_ip, char out_ip[64]) {
+    uint32_t self_ip = 0u;
+    if (get_iface_ipv4("wlan0", &self_ip, NULL) != 0 &&
+        get_iface_ipv4("usb0", &self_ip, NULL) != 0) {
+        return -ENETUNREACH;
+    }
+    uint32_t net24 = self_ip & 0xFFFFFF00u;
+
+    uint32_t fast_list[64];
+    size_t fast_n = 0u;
+
+    /* 1. Active ARP neighbors from /proc/net/arp */
+    FILE *fp = fopen("/proc/net/arp", "r");
+    if (fp) {
+        char line[256];
+        if (fgets(line, sizeof(line), fp)) {
+            while (fgets(line, sizeof(line), fp) && fast_n < 40u) {
+                char ip_s[64] = {0};
+                unsigned hw = 0u, flags = 0u;
+                if (sscanf(line, "%63s %x %x", ip_s, &hw, &flags) == 3 && flags != 0u) {
+                    struct in_addr ia;
+                    if (inet_pton(AF_INET, ip_s, &ia) == 1) {
+                        uint32_t h = ntohl(ia.s_addr);
+                        if (h != self_ip && (h >> 24) != 127u && !ip_in_list(fast_list, fast_n, h)) {
+                            fast_list[fast_n++] = h;
+                        }
+                    }
+                }
+            }
+        }
+        fclose(fp);
+    }
+
+    /* 2. Gateway (.1) and ±8 around hint_ip last octet (catches DHCP lease drift in <250ms) */
+    uint32_t gw = net24 | 1u;
+    if (gw != self_ip && fast_n < 64u && !ip_in_list(fast_list, fast_n, gw)) {
+        fast_list[fast_n++] = gw;
+    }
+    if (hint_ip && hint_ip[0] != '\0') {
+        struct in_addr hia;
+        if (inet_pton(AF_INET, hint_ip, &hia) == 1) {
+            uint32_t hh = ntohl(hia.s_addr);
+            if ((hh & 0xFFFFFF00u) == net24) {
+                int base = (int)(hh & 0xFFu);
+                for (int d = -8; d <= 8 && fast_n < 64u; ++d) {
+                    int oct = base + d;
+                    if (oct >= 1 && oct <= 254) {
+                        uint32_t c = net24 | (uint32_t)oct;
+                        if (c != self_ip && !ip_in_list(fast_list, fast_n, c)) {
+                            fast_list[fast_n++] = c;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    for (size_t off = 0u; off < fast_n; off += 32u) {
+        size_t chunk = fast_n - off;
+        if (chunk > 32u) chunk = 32u;
+        uint32_t open_ips[16];
+        size_t n_open = probe_tcp_batch(fast_list + off, chunk, port, 240, open_ips, 16u);
+        if (n_open > 0u && verify_scanned_candidates(open_ips, n_open, port, token, out_ip) == 0) {
+            return 0;
+        }
+    }
+
+    /* 3. Sweep remaining /24 subnet in 32-socket parallel batches (~1.8s total) */
+    uint32_t batch[32];
+    size_t bn = 0u;
+    for (uint32_t oct = 1u; oct <= 254u; ++oct) {
+        uint32_t c = net24 | oct;
+        if (c == self_ip || ip_in_list(fast_list, fast_n, c)) continue;
+        batch[bn++] = c;
+        if (bn == 32u || oct == 254u) {
+            uint32_t open_ips[16];
+            size_t n_open = probe_tcp_batch(batch, bn, port, 220, open_ips, 16u);
+            if (n_open > 0u && verify_scanned_candidates(open_ips, n_open, port, token, out_ip) == 0) {
+                return 0;
+            }
+            bn = 0u;
+        }
+    }
+    return -ENOENT;
 }
 
 int ink_net_send_msg(ink_net_t *n, uint8_t msg_type, uint16_t flags,
@@ -252,6 +503,17 @@ int ink_net_connect_and_auth(ink_net_t *n, const char *host, uint16_t port, cons
     if (fd < 0) return -errno;
     int one = 1;
     (void)setsockopt(fd, IPPROTO_TCP, TCP_NODELAY, &one, sizeof(one));
+    (void)setsockopt(fd, SOL_SOCKET, SO_KEEPALIVE, &one, sizeof(one));
+#ifdef TCP_KEEPIDLE
+    int ka_idle = 15, ka_intvl = 5, ka_cnt = 3;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPIDLE, &ka_idle, sizeof(ka_idle));
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPINTVL, &ka_intvl, sizeof(ka_intvl));
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_KEEPCNT, &ka_cnt, sizeof(ka_cnt));
+#endif
+#ifdef TCP_USER_TIMEOUT
+    unsigned int user_to_ms = 12000u;
+    (void)setsockopt(fd, IPPROTO_TCP, TCP_USER_TIMEOUT, &user_to_ms, sizeof(user_to_ms));
+#endif
 
     struct sockaddr_in sa;
     memset(&sa, 0, sizeof(sa));
@@ -293,7 +555,7 @@ int ink_net_connect_and_auth(ink_net_t *n, const char *host, uint16_t port, cons
     uint8_t hello[INKCAST_HELLO_SIZE];
     ink_wr_u16(hello + 0u, INKCAST_GRID_W);
     ink_wr_u16(hello + 2u, INKCAST_GRID_H);
-    ink_wr_u32(hello + 4u, 0x00000007u);
+    ink_wr_u32(hello + 4u, 0x0000000Fu);
     if (fill_urandom(hello + 8u, 16u) != 0) {
         ink_net_close(n);
         return -EIO;

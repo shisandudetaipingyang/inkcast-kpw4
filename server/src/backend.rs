@@ -1,13 +1,14 @@
 use crate::auth::ct_eq;
+use crate::lz4_block::decompress_block_exact;
 use crate::pipeline::{lut_bytes, TonePreset, BAND_HEIGHT, FRAME_PIXELS};
 use crate::proto::{GRID_H, GRID_TILES_Y, GRID_W};
-use std::io::{self, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::io::{self, BufReader, Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::thread::JoinHandle;
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 /// Resolve the `adb` binary path across bundled, PATH, Android SDK, and Windows emulator locations.
 pub fn find_adb_path() -> std::path::PathBuf {
@@ -100,14 +101,17 @@ pub enum FrameColorSpace {
     Rgba,
     /// Raw Rec.601 luma (1 byte/pixel, before InkCast tone LUT).
     Y8,
-    /// Already tone-LUT-mapped and 4-bit quantized by `InkcastAgent` (`PKT_Y4_RLE_DELTA`),
-    /// expanded into `0x00, 0x11, ..., 0xFF` bytes so `pipeline.rs` skips redundant LUT & dithering.
+    /// Already tone-LUT-mapped and 4-bit quantized by `InkcastAgent`, expanded to Y8 bytes.
     MappedY8,
+    /// Native 4-bit packed Y4 stored as 46 per-band `Arc<[u8]>` slices (17.1 KB/band, zero 1.55MB frame copy).
+    PackedY4,
 }
 
 #[derive(Clone, Debug)]
 pub struct CapturedFrame {
     pub data: Arc<[u8]>,
+    /// Populated when `color_space == FrameColorSpace::PackedY4`: 46 per-band packed-Y4 slices.
+    pub bands_y4: Option<[Arc<[u8]>; GRID_TILES_Y as usize]>,
     pub color_space: FrameColorSpace,
     /// 46-bit mask of 32-row bands modified since previous frame (`u64::MAX` for full/coalesced).
     pub dirty_band_mask: u64,
@@ -143,6 +147,12 @@ pub trait AndroidBackend: Send + Sync {
     fn request_force_frame(&self) -> io::Result<()> {
         Ok(())
     }
+    /// Lightweight 1-byte liveness probe (`CMD_PING 0x16 -> PKT_PONG 0x06`) to detect dead ADB reverse tunnels.
+    fn ping_agent(&self) -> io::Result<()> {
+        Ok(())
+    }
+    /// Wake any thread sleeping inside `wait_for_frame` (used by full-duplex session RX on urgent control msgs).
+    fn wake_waiters(&self) {}
     /// Push the active 256-byte tone LUT to `InkcastAgent` (`CMD_LUT 0x15`) so tone mapping &
     /// 4-bit quantization happen at the capture source before delta RLE.
     fn sync_tone_lut(&self, _lut: &[u8; 256]) -> io::Result<()> {
@@ -224,6 +234,14 @@ struct AgentCounters {
     rx_wire_bytes: AtomicU64,
     rx_equiv_rgba_bytes: AtomicU64,
     reconnects: AtomicU64,
+    last_rx_ms: AtomicU64,
+}
+
+fn now_epoch_ms() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as u64)
+        .unwrap_or(0)
 }
 
 impl Default for AgentCounters {
@@ -233,6 +251,7 @@ impl Default for AgentCounters {
             rx_wire_bytes: AtomicU64::new(0),
             rx_equiv_rgba_bytes: AtomicU64::new(0),
             reconnects: AtomicU64::new(0),
+            last_rx_ms: AtomicU64::new(now_epoch_ms()),
         }
     }
 }
@@ -312,6 +331,7 @@ fn authenticate_agent_stream(
         ));
     }
     stream.set_read_timeout(None)?;
+    stream.set_write_timeout(Some(Duration::from_millis(800)))?;
     Ok(())
 }
 
@@ -323,27 +343,78 @@ fn send_lut_on_stream(stream: &mut TcpStream, lut: &[u8; 256]) -> io::Result<()>
     stream.flush()
 }
 
+/// Read exact bytes from a buffered TCP stream configured with a short 500ms read timeout,
+/// respecting an overall body deadline and immediate `stop` cancellation with zero `setsockopt` churn.
+fn read_exact_deadline(
+    reader: &mut BufReader<TcpStream>,
+    mut dst: &mut [u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    while !dst.is_empty() {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        match reader.read(dst) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
+            Ok(n) => dst = &mut dst[n..],
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                if Instant::now() >= deadline {
+                    return Err(io::Error::new(io::ErrorKind::TimedOut, "agent body timeout"));
+                }
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
+fn init_y4_bands() -> [Arc<[u8]>; GRID_TILES_Y as usize] {
+    let half_w = (GRID_W as usize) / 2;
+    let h = GRID_H as usize;
+    let full_white: Arc<[u8]> = Arc::from(vec![0xFFu8; BAND_HEIGHT * half_w]);
+    std::array::from_fn(|b| {
+        let rows = BAND_HEIGHT.min(h.saturating_sub(b * BAND_HEIGHT));
+        if rows == BAND_HEIGHT {
+            Arc::clone(&full_white)
+        } else {
+            Arc::from(vec![0xFFu8; rows * half_w])
+        }
+    })
+}
+
 fn pump_agent_rx(
-    mut rx_stream: TcpStream,
+    rx_stream: TcpStream,
     latest: &Arc<(Mutex<LatestSlot>, Condvar)>,
     counters: &Arc<AgentCounters>,
     stop: &Arc<AtomicBool>,
     y8_canvas: &mut Vec<u8>,
+    y4_bands: &mut [Arc<[u8]>; GRID_TILES_Y as usize],
     rle_scratch: &mut Vec<u8>,
     y4_scratch: &mut Vec<u8>,
 ) {
+    let _ = rx_stream.set_read_timeout(Some(Duration::from_millis(500)));
+    let mut reader = BufReader::with_capacity(65_536, rx_stream);
     let mut pkt = [0u8; 1];
     let mut ts_buf = [0u8; 8];
     let w = GRID_W as usize;
+    let half_w = w / 2;
     let h = GRID_H as usize;
+    let empty_arc: Arc<[u8]> = Arc::from(&[][..]);
+    let solid_white_32: Arc<[u8]> = Arc::from(vec![0xFFu8; BAND_HEIGHT * half_w]);
+    let solid_black_32: Arc<[u8]> = Arc::from(vec![0x00u8; BAND_HEIGHT * half_w]);
 
     loop {
         if stop.load(Ordering::Acquire) {
             break;
         }
-        let _ = rx_stream.set_read_timeout(Some(Duration::from_millis(500)));
-        match rx_stream.read_exact(&mut pkt) {
-            Ok(()) => {}
+        match reader.read(&mut pkt) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
             Err(ref e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
@@ -351,13 +422,18 @@ fn pump_agent_rx(
             }
             Err(_) => break,
         }
-        let _ = rx_stream.set_read_timeout(Some(Duration::from_secs(5)));
+        counters.last_rx_ms.store(now_epoch_ms(), Ordering::Relaxed);
+        let body_deadline = Instant::now() + Duration::from_secs(5);
         match pkt[0] {
+            0x06 => {
+                // PKT_PONG (liveness heartbeat reply from InkcastAgent)
+                continue;
+            }
             0x02 => {
                 // Legacy PKT_RGBA: [0x02][tsNs:8B][len:4B][rgba]
                 let mut len_buf = [0u8; 4];
-                if rx_stream.read_exact(&mut ts_buf).is_err()
-                    || rx_stream.read_exact(&mut len_buf).is_err()
+                if read_exact_deadline(&mut reader, &mut ts_buf, body_deadline, stop).is_err()
+                    || read_exact_deadline(&mut reader, &mut len_buf, body_deadline, stop).is_err()
                 {
                     break;
                 }
@@ -366,7 +442,7 @@ fn pump_agent_rx(
                     break;
                 }
                 let mut rgba = vec![0u8; len];
-                if rx_stream.read_exact(&mut rgba).is_err() {
+                if read_exact_deadline(&mut reader, &mut rgba, body_deadline, stop).is_err() {
                     break;
                 }
                 let data: Arc<[u8]> = Arc::from(rgba);
@@ -380,6 +456,7 @@ fn pump_agent_rx(
                     g.seq += 1;
                     g.frame = Some(CapturedFrame {
                         data,
+                        bands_y4: None,
                         color_space: FrameColorSpace::Rgba,
                         dirty_band_mask: u64::MAX,
                         captured_at: Instant::now(),
@@ -394,11 +471,12 @@ fn pump_agent_rx(
                 //   0x03: [bandIdx:2B][rows:2B][raw_y8]
                 //   0x04: [bandIdx:2B][rows:2B][encFlag:1B][payLen:4B][payload_y8]
                 //   0x05: [bandIdx:2B][rows:2B][encFlag:1B][payLen:4B][payload_y4_packed]
+                //   encFlag: 0=raw, 1=PackBits RLE, 2=1B solid fill
                 let is_rle_pkt = pkt[0] == 0x04 || pkt[0] == 0x05;
                 let is_y4_pkt = pkt[0] == 0x05;
                 let mut cnt_buf = [0u8; 2];
-                if rx_stream.read_exact(&mut ts_buf).is_err()
-                    || rx_stream.read_exact(&mut cnt_buf).is_err()
+                if read_exact_deadline(&mut reader, &mut ts_buf, body_deadline, stop).is_err()
+                    || read_exact_deadline(&mut reader, &mut cnt_buf, body_deadline, stop).is_err()
                 {
                     break;
                 }
@@ -411,7 +489,7 @@ fn pump_agent_rx(
                 let mut ok = true;
                 for _ in 0..band_count {
                     let mut bhdr = [0u8; 4];
-                    if rx_stream.read_exact(&mut bhdr).is_err() {
+                    if read_exact_deadline(&mut reader, &mut bhdr, body_deadline, stop).is_err() {
                         ok = false;
                         break;
                     }
@@ -427,14 +505,12 @@ fn pump_agent_rx(
                         ok = false;
                         break;
                     }
-                    let start = y0 * w;
                     let y8_len = rows * w;
-                    let raw_len = if is_y4_pkt { y8_len / 2 } else { y8_len };
-                    let dst = &mut y8_canvas[start..start + y8_len];
+                    let raw_len = if is_y4_pkt { rows * half_w } else { y8_len };
 
                     if is_rle_pkt {
                         let mut ehdr = [0u8; 5];
-                        if rx_stream.read_exact(&mut ehdr).is_err() {
+                        if read_exact_deadline(&mut reader, &mut ehdr, body_deadline, stop).is_err() {
                             ok = false;
                             break;
                         }
@@ -448,16 +524,91 @@ fn pump_agent_rx(
                         }
                         wire_bytes += pay_len as u64;
                         if is_y4_pkt {
-                            y4_scratch.resize(raw_len, 0);
-                            if enc_flag == 0 {
-                                if pay_len != raw_len || rx_stream.read_exact(y4_scratch).is_err() {
+                            // Zero-copy per-band PackedY4 path (17 KB/band or 0 B for cached solid white/black!)
+                            if enc_flag == 2 {
+                                if pay_len != 1 {
+                                    ok = false;
+                                    break;
+                                }
+                                let mut fill = [0u8; 1];
+                                if read_exact_deadline(&mut reader, &mut fill, body_deadline, stop).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                                y4_bands[band_idx] = if rows == BAND_HEIGHT && fill[0] == 0xFF {
+                                    Arc::clone(&solid_white_32)
+                                } else if rows == BAND_HEIGHT && fill[0] == 0x00 {
+                                    Arc::clone(&solid_black_32)
+                                } else {
+                                    Arc::from(vec![fill[0]; raw_len])
+                                };
+                            } else if enc_flag == 0 {
+                                if pay_len != raw_len {
+                                    ok = false;
+                                    break;
+                                }
+                                let mut band_vec = vec![0u8; raw_len];
+                                if read_exact_deadline(&mut reader, &mut band_vec, body_deadline, stop).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                                y4_bands[band_idx] = Arc::from(band_vec);
+                            } else if enc_flag == 1 {
+                                rle_scratch.resize(pay_len, 0);
+                                y4_scratch.resize(raw_len, 0);
+                                if read_exact_deadline(&mut reader, rle_scratch, body_deadline, stop).is_err()
+                                    || decode_agent_rle_into(rle_scratch, y4_scratch).is_err()
+                                {
+                                    ok = false;
+                                    break;
+                                }
+                                y4_bands[band_idx] = Arc::from(y4_scratch.as_slice());
+                            } else if enc_flag == 3 {
+                                // encFlag = 3 (LZ4 raw block band from InkcastAgent)
+                                rle_scratch.resize(pay_len, 0);
+                                if read_exact_deadline(&mut reader, rle_scratch, body_deadline, stop).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                                match decompress_block_exact(rle_scratch, raw_len) {
+                                    Ok(dec) => y4_bands[band_idx] = Arc::from(dec),
+                                    Err(_) => {
+                                        ok = false;
+                                        break;
+                                    }
+                                }
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            if y8_canvas.len() != FRAME_PIXELS {
+                                y8_canvas.resize(FRAME_PIXELS, 0xFFu8);
+                            }
+                            let start = y0 * w;
+                            let dst = &mut y8_canvas[start..start + y8_len];
+                            if enc_flag == 2 {
+                                if pay_len != 1 {
+                                    ok = false;
+                                    break;
+                                }
+                                let mut fill = [0u8; 1];
+                                if read_exact_deadline(&mut reader, &mut fill, body_deadline, stop).is_err() {
+                                    ok = false;
+                                    break;
+                                }
+                                dst.fill(fill[0]);
+                            } else if enc_flag == 0 {
+                                if pay_len != raw_len
+                                    || read_exact_deadline(&mut reader, dst, body_deadline, stop).is_err()
+                                {
                                     ok = false;
                                     break;
                                 }
                             } else if enc_flag == 1 {
                                 rle_scratch.resize(pay_len, 0);
-                                if rx_stream.read_exact(rle_scratch).is_err()
-                                    || decode_agent_rle_into(rle_scratch, y4_scratch).is_err()
+                                if read_exact_deadline(&mut reader, rle_scratch, body_deadline, stop).is_err()
+                                    || decode_agent_rle_into(rle_scratch, dst).is_err()
                                 {
                                     ok = false;
                                     break;
@@ -466,31 +617,17 @@ fn pump_agent_rx(
                                 ok = false;
                                 break;
                             }
-                            if expand_y4_packed_into(y4_scratch, dst).is_err() {
-                                ok = false;
-                                break;
-                            }
-                        } else if enc_flag == 0 {
-                            if pay_len != raw_len || rx_stream.read_exact(dst).is_err() {
-                                ok = false;
-                                break;
-                            }
-                        } else if enc_flag == 1 {
-                            rle_scratch.resize(pay_len, 0);
-                            if rx_stream.read_exact(rle_scratch).is_err()
-                                || decode_agent_rle_into(rle_scratch, dst).is_err()
-                            {
-                                ok = false;
-                                break;
-                            }
-                        } else {
+                        }
+                    } else {
+                        if y8_canvas.len() != FRAME_PIXELS {
+                            y8_canvas.resize(FRAME_PIXELS, 0xFFu8);
+                        }
+                        let start = y0 * w;
+                        let dst = &mut y8_canvas[start..start + y8_len];
+                        if read_exact_deadline(&mut reader, dst, body_deadline, stop).is_err() {
                             ok = false;
                             break;
                         }
-                    } else if rx_stream.read_exact(dst).is_err() {
-                        ok = false;
-                        break;
-                    } else {
                         wire_bytes += raw_len as u64;
                     }
                     mask |= 1u64 << band_idx;
@@ -498,30 +635,44 @@ fn pump_agent_rx(
                 if !ok {
                     break;
                 }
-                let data: Arc<[u8]> = Arc::from(y8_canvas.as_slice());
                 counters.rx_frames.fetch_add(1, Ordering::Relaxed);
                 counters.rx_wire_bytes.fetch_add(wire_bytes, Ordering::Relaxed);
                 counters
                     .rx_equiv_rgba_bytes
                     .fetch_add((FRAME_PIXELS * 4) as u64, Ordering::Relaxed);
-                let (lock, cv) = &**latest;
-                if let Ok(mut g) = lock.lock() {
-                    g.seq += 1;
-                    g.frame = Some(CapturedFrame {
-                        data,
-                        color_space: if is_y4_pkt {
-                            FrameColorSpace::MappedY8
-                        } else {
-                            FrameColorSpace::Y8
-                        },
+                let frame = if is_y4_pkt {
+                    CapturedFrame {
+                        data: Arc::clone(&empty_arc),
+                        bands_y4: Some(y4_bands.clone()),
+                        color_space: FrameColorSpace::PackedY4,
                         dirty_band_mask: if band_count == GRID_TILES_Y as usize {
                             u64::MAX
                         } else {
                             mask
                         },
                         captured_at: Instant::now(),
-                        seq: g.seq,
-                    });
+                        seq: 0,
+                    }
+                } else {
+                    CapturedFrame {
+                        data: Arc::from(y8_canvas.as_slice()),
+                        bands_y4: None,
+                        color_space: FrameColorSpace::Y8,
+                        dirty_band_mask: if band_count == GRID_TILES_Y as usize {
+                            u64::MAX
+                        } else {
+                            mask
+                        },
+                        captured_at: Instant::now(),
+                        seq: 0,
+                    }
+                };
+                let (lock, cv) = &**latest;
+                if let Ok(mut g) = lock.lock() {
+                    g.seq += 1;
+                    let mut f = frame;
+                    f.seq = g.seq;
+                    g.frame = Some(f);
                     cv.notify_all();
                 }
             }
@@ -608,8 +759,10 @@ impl RedroidAgentBackend {
 
         // Single owner thread drives current agent RX, then loops accepting hot-reconnecting agents!
         let rx_handle = std::thread::spawn(move || {
-            let mut y8_canvas = vec![0xFFu8; FRAME_PIXELS];
-            let mut rle_scratch = Vec::with_capacity(GRID_W as usize * BAND_HEIGHT + 64);
+            // Lazy-allocate legacy Y8 canvas (saves 1.55 MB in production PackedY4 mode!)
+            let mut y8_canvas: Vec<u8> = Vec::new();
+            let mut y4_bands = init_y4_bands();
+            let mut rle_scratch = Vec::with_capacity((GRID_W as usize / 2) * BAND_HEIGHT + 64);
             let mut y4_scratch = Vec::with_capacity((GRID_W as usize / 2) * BAND_HEIGHT);
 
             pump_agent_rx(
@@ -618,11 +771,14 @@ impl RedroidAgentBackend {
                 &counters_bg,
                 &stop_bg,
                 &mut y8_canvas,
+                &mut y4_bands,
                 &mut rle_scratch,
                 &mut y4_scratch,
             );
             if let Ok(mut g) = agent_stream_bg.lock() {
-                *g = None;
+                if let Some(s) = g.take() {
+                    let _ = s.shutdown(Shutdown::Both);
+                }
             }
             if stop_bg.load(Ordering::Acquire) {
                 return;
@@ -653,11 +809,12 @@ impl RedroidAgentBackend {
                 {
                     let mut g = agent_stream_bg.lock().unwrap_or_else(|e| e.into_inner());
                     if stop_bg.load(Ordering::Acquire) {
-                        let _ = next.shutdown(std::net::Shutdown::Both);
+                        let _ = next.shutdown(Shutdown::Both);
                         break;
                     }
                     *g = Some(next);
                 }
+                counters_bg.last_rx_ms.store(now_epoch_ms(), Ordering::Relaxed);
                 counters_bg.reconnects.fetch_add(1, Ordering::Relaxed);
                 eprintln!("inkcast-server: InkcastAgent hot-reconnected cleanly");
                 pump_agent_rx(
@@ -666,11 +823,14 @@ impl RedroidAgentBackend {
                     &counters_bg,
                     &stop_bg,
                     &mut y8_canvas,
+                    &mut y4_bands,
                     &mut rle_scratch,
                     &mut y4_scratch,
                 );
                 if let Ok(mut g) = agent_stream_bg.lock() {
-                    *g = None;
+                    if let Some(s) = g.take() {
+                        let _ = s.shutdown(Shutdown::Both);
+                    }
                 }
                 if !stop_bg.load(Ordering::Acquire) {
                     eprintln!("inkcast-server: InkcastAgent disconnected; awaiting hot-reconnect...");
@@ -692,9 +852,10 @@ impl RedroidAgentBackend {
 
     pub fn close_agent_stream(&self) {
         self.stop_flag.store(true, Ordering::Release);
+        self.wake_waiters();
         if let Ok(mut g) = self.agent_stream.lock() {
             if let Some(s) = g.take() {
-                let _ = s.shutdown(std::net::Shutdown::Both);
+                let _ = s.shutdown(Shutdown::Both);
             }
         }
         if let Ok(mut g) = self.rx_thread.lock() {
@@ -702,6 +863,36 @@ impl RedroidAgentBackend {
                 let _ = h.join();
             }
         }
+    }
+
+    pub fn last_rx_age_ms(&self) -> u64 {
+        let last = self.counters.last_rx_ms.load(Ordering::Relaxed);
+        now_epoch_ms().saturating_sub(last)
+    }
+
+    /// Close a silent/half-open agent socket without stopping the background reconnect loop.
+    pub fn drop_agent_stream_for_reconnect(&self) {
+        if let Ok(mut g) = self.agent_stream.lock() {
+            if let Some(s) = g.take() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+    }
+
+    /// Bounded write to InkcastAgent; on timeout/broken-pipe immediately closes the half-open
+    /// stream so KPW4 sessions never stall and the reconnect supervisor heals the tunnel cleanly.
+    fn write_agent_bytes(&self, bytes: &[u8]) -> io::Result<()> {
+        let mut g = self.agent_stream.lock().unwrap_or_else(|e| e.into_inner());
+        let res = match g.as_mut() {
+            Some(s) => s.write_all(bytes).and_then(|()| s.flush()),
+            None => return Err(io::Error::new(io::ErrorKind::NotConnected, "agent closed")),
+        };
+        if res.is_err() {
+            if let Some(s) = g.take() {
+                let _ = s.shutdown(Shutdown::Both);
+            }
+        }
+        res
     }
 }
 
@@ -742,17 +933,12 @@ impl AndroidBackend for RedroidAgentBackend {
     }
 
     fn inject_touch(&self, action: u8, x: u16, y: u16) -> io::Result<()> {
-        let mut g = self.agent_stream.lock().unwrap_or_else(|e| e.into_inner());
-        let s = g
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "agent closed"))?;
         let mut buf = [0u8; 6];
         buf[0] = 0x10;
         buf[1] = action;
         buf[2..4].copy_from_slice(&x.to_be_bytes());
         buf[4..6].copy_from_slice(&y.to_be_bytes());
-        s.write_all(&buf)?;
-        s.flush()
+        self.write_agent_bytes(&buf)
     }
 
     fn inject_key(&self, cmd: u8) -> io::Result<()> {
@@ -782,15 +968,10 @@ impl AndroidBackend for RedroidAgentBackend {
             4 => 25, // KEYCODE_VOLUME_DOWN
             _ => return Ok(()),
         };
-        let mut g = self.agent_stream.lock().unwrap_or_else(|e| e.into_inner());
-        let s = g
-            .as_mut()
-            .ok_or_else(|| io::Error::new(io::ErrorKind::NotConnected, "agent closed"))?;
         let mut buf = [0u8; 5];
         buf[0] = 0x11;
         buf[1..5].copy_from_slice(&keycode.to_be_bytes());
-        s.write_all(&buf)?;
-        s.flush()
+        self.write_agent_bytes(&buf)
     }
 
     fn inject_utf8_text(&self, text: &str) -> io::Result<()> {
@@ -798,18 +979,12 @@ impl AndroidBackend for RedroidAgentBackend {
         // Fast path: send CMD_TEXT (0x14) directly over open InkcastAgent tunnel (~5ms vs ~400ms adb fork).
         // Match InkcastAgent.isValidBase64() 8192-byte cap so oversized payloads never get silently dropped.
         if b64.len() <= 8192 {
-            if let Ok(mut g) = self.agent_stream.lock() {
-                if let Some(s) = g.as_mut() {
-                    let mut hdr = [0u8; 3];
-                    hdr[0] = 0x14;
-                    hdr[1..3].copy_from_slice(&(b64.len() as u16).to_be_bytes());
-                    if s.write_all(&hdr).is_ok()
-                        && s.write_all(b64.as_bytes()).is_ok()
-                        && s.flush().is_ok()
-                    {
-                        return Ok(());
-                    }
-                }
+            let mut pkt = Vec::with_capacity(3 + b64.len());
+            pkt.push(0x14);
+            pkt.extend_from_slice(&(b64.len() as u16).to_be_bytes());
+            pkt.extend_from_slice(b64.as_bytes());
+            if self.write_agent_bytes(&pkt).is_ok() {
+                return Ok(());
             }
         }
         // Fallback path: briefly switch to AdbIME, broadcast ADB_INPUT_B64, then restore previous IME
@@ -839,32 +1014,42 @@ impl AndroidBackend for RedroidAgentBackend {
     }
 
     fn set_sleeping(&self, sleeping: bool) -> io::Result<()> {
-        let mut g = self.agent_stream.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = g.as_mut() {
-            s.write_all(&[0x12, if sleeping { 1 } else { 0 }])?;
-            s.flush()?;
+        match self.write_agent_bytes(&[0x12, if sleeping { 1 } else { 0 }]) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
     fn request_force_frame(&self) -> io::Result<()> {
-        let mut g = self.agent_stream.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = g.as_mut() {
-            s.write_all(&[0x13])?;
-            s.flush()?;
+        match self.write_agent_bytes(&[0x13]) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+            Err(e) => Err(e),
         }
-        Ok(())
+    }
+
+    fn ping_agent(&self) -> io::Result<()> {
+        self.write_agent_bytes(&[0x16])
+    }
+
+    fn wake_waiters(&self) {
+        let (_, cv) = &*self.latest;
+        cv.notify_all();
     }
 
     fn sync_tone_lut(&self, lut: &[u8; 256]) -> io::Result<()> {
         if let Ok(mut saved) = self.active_lut.lock() {
             *saved = *lut;
         }
-        let mut g = self.agent_stream.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(s) = g.as_mut() {
-            send_lut_on_stream(s, lut)?;
+        let mut pkt = [0u8; 257];
+        pkt[0] = 0x15;
+        pkt[1..257].copy_from_slice(lut);
+        match self.write_agent_bytes(&pkt) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == io::ErrorKind::NotConnected => Ok(()),
+            Err(e) => Err(e),
         }
-        Ok(())
     }
 
     fn adb_serial(&self) -> Option<&str> {
@@ -1225,6 +1410,7 @@ impl AndroidBackend for MockFanqieBackend {
         if g.seq > last_seen_seq {
             Some(CapturedFrame {
                 data: Arc::clone(&g.frame_arc),
+                bands_y4: None,
                 color_space: FrameColorSpace::Rgba,
                 dirty_band_mask: u64::MAX,
                 captured_at: Instant::now(),
@@ -1244,6 +1430,7 @@ impl AndroidBackend for MockFanqieBackend {
         if g.seq > last_seen_seq {
             Some(CapturedFrame {
                 data: Arc::clone(&g.frame_arc),
+                bands_y4: None,
                 color_space: FrameColorSpace::Rgba,
                 dirty_band_mask: u64::MAX,
                 captured_at: Instant::now(),
@@ -1252,6 +1439,10 @@ impl AndroidBackend for MockFanqieBackend {
         } else {
             None
         }
+    }
+
+    fn wake_waiters(&self) {
+        self.cv.notify_all();
     }
 
     fn inject_touch(&self, action: u8, x: u16, y: u16) -> io::Result<()> {

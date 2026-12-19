@@ -24,6 +24,7 @@ typedef struct {
 
 int  ink_parse_token_hex(const char *hex, uint8_t out[32]);
 int  ink_discover_lan(const uint8_t token[32], char out_ip[64], uint16_t *out_port, int timeout_ms);
+int  ink_scan_lan_server(const uint8_t token[32], uint16_t port, const char *hint_ip, char out_ip[64]);
 int  ink_net_connect_and_auth(ink_net_t *n, const char *host, uint16_t port, const uint8_t token[32]);
 void ink_net_close(ink_net_t *n);
 

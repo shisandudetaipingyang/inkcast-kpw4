@@ -11,23 +11,30 @@ pub enum Lz4Error {
     TrailingBytes,
 }
 
-const HASH_LOG: usize = 14;
+const HASH_LOG: usize = 15;
 const HASH_SIZE: usize = 1 << HASH_LOG;
+const WINDOW_SIZE: usize = 1 << 16;
+const WINDOW_MASK: usize = WINDOW_SIZE - 1;
 const MIN_MATCH: usize = 4;
 const LAST_LITERALS: usize = 5;
 const MF_LIMIT: usize = 12;
 const MAX_DISTANCE: usize = 65535;
-const NO_ENTRY: u32 = u32::MAX;
 
-/// Reusable 64 KB (`[u32; 16384]`) workspace for zero-allocation LZ4 block compression.
+/// Reusable LZ4-HC workspace (~256 KB, fits in host L2 cache, zero per-frame allocations).
+/// Uses a monotonic `base` epoch in `head[]` + 64 KB circular `chain[]` deltas so there is
+/// ZERO per-frame `memset` while walking up to 24 historical match candidates within 64 KB.
 pub struct Lz4Workspace {
-    table: [u32; HASH_SIZE],
+    head: Vec<u32>,
+    chain: Vec<u16>,
+    base: u32,
 }
 
 impl Lz4Workspace {
     pub fn new() -> Self {
         Self {
-            table: [NO_ENTRY; HASH_SIZE],
+            head: vec![0u32; HASH_SIZE],
+            chain: vec![0u16; WINDOW_SIZE],
+            base: 1,
         }
     }
 }
@@ -62,8 +69,155 @@ fn read_u64_ne(src: &[u8], i: usize) -> u64 {
     ])
 }
 
-/// Zero-allocation LZ4 raw block compression into a reusable output `Vec<u8>`.
-pub fn compress_block_into(src: &[u8], out: &mut Vec<u8>, ws: &mut Lz4Workspace) {
+#[inline(always)]
+fn extend_match_forward(src: &[u8], candidate: usize, ip: usize, matchlimit: usize) -> usize {
+    let mut mlen = MIN_MATCH;
+    while ip + mlen + 8 <= matchlimit {
+        let diff = read_u64_ne(src, candidate + mlen) ^ read_u64_ne(src, ip + mlen);
+        if diff != 0 {
+            #[cfg(target_endian = "little")]
+            {
+                mlen += (diff.trailing_zeros() >> 3) as usize;
+            }
+            #[cfg(target_endian = "big")]
+            {
+                mlen += (diff.leading_zeros() >> 3) as usize;
+            }
+            return mlen;
+        }
+        mlen += 8;
+    }
+    while ip + mlen < matchlimit && src[candidate + mlen] == src[ip + mlen] {
+        mlen += 1;
+    }
+    mlen
+}
+
+#[inline(always)]
+fn hc_insert(
+    src: &[u8],
+    head: &mut [u32],
+    chain: &mut [u16],
+    base: u32,
+    pos: usize,
+) -> Option<usize> {
+    let h = hash4(read_u32_le(src, pos));
+    let prev_tag = head[h];
+    head[h] = base + (pos as u32);
+    if prev_tag >= base {
+        let prev = (prev_tag - base) as usize;
+        let delta = pos.wrapping_sub(prev);
+        if delta > 0 && delta <= MAX_DISTANCE {
+            chain[pos & WINDOW_MASK] = delta as u16;
+            return Some(prev);
+        }
+    }
+    chain[pos & WINDOW_MASK] = 0;
+    None
+}
+
+#[inline]
+fn hc_find_best_match(
+    src: &[u8],
+    chain: &[u16],
+    first_cand: usize,
+    ip: usize,
+    anchor: usize,
+    matchlimit: usize,
+    max_depth: usize,
+) -> (usize, usize, usize) {
+    let cur = read_u32_le(src, ip);
+    let mut cand = first_cand;
+    let mut best_mlen = 0usize;
+    let mut best_cand = 0usize;
+    let mut best_ip = ip;
+    let mut depth = 0usize;
+
+    while depth < max_depth {
+        depth += 1;
+        if ip > cand && ip - cand <= MAX_DISTANCE && read_u32_le(src, cand) == cur {
+            let mut mlen = extend_match_forward(src, cand, ip, matchlimit);
+            let mut cur_ip = ip;
+            let mut cur_cand = cand;
+            while cur_cand > 0 && cur_ip > anchor && src[cur_cand - 1] == src[cur_ip - 1] {
+                cur_cand -= 1;
+                cur_ip -= 1;
+                mlen += 1;
+            }
+            if mlen > best_mlen {
+                best_mlen = mlen;
+                best_cand = cur_cand;
+                best_ip = cur_ip;
+                if best_mlen >= 128 {
+                    break;
+                }
+            }
+        }
+        let step = chain[cand & WINDOW_MASK] as usize;
+        if step == 0 || step > cand {
+            break;
+        }
+        let next = cand - step;
+        if ip - next > MAX_DISTANCE {
+            break;
+        }
+        cand = next;
+    }
+    (best_mlen, best_cand, best_ip)
+}
+
+#[inline]
+fn emit_sequence(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    anchor: usize,
+    ip: usize,
+    cand: usize,
+    mlen: usize,
+) {
+    let lit_len = ip - anchor;
+    let token_pos = out.len();
+    out.push(0);
+
+    if lit_len >= 15 {
+        out[token_pos] = 0xF0;
+        let mut rem = lit_len - 15;
+        while rem >= 255 {
+            out.push(255);
+            rem -= 255;
+        }
+        out.push(rem as u8);
+    } else {
+        out[token_pos] = (lit_len as u8) << 4;
+    }
+    out.extend_from_slice(&src[anchor..ip]);
+
+    let offset = (ip - cand) as u16;
+    out.extend_from_slice(&offset.to_le_bytes());
+
+    let match_extra = mlen - MIN_MATCH;
+    if match_extra >= 15 {
+        out[token_pos] |= 0x0F;
+        let mut rem = match_extra - 15;
+        while rem >= 255 {
+            out.push(255);
+            rem -= 255;
+        }
+        out.push(rem as u8);
+    } else {
+        out[token_pos] |= match_extra as u8;
+    }
+}
+
+/// Zero-allocation hash-chain LZ4-HC compressor (100% standard raw LZ4 block wire format).
+/// Walks up to `max_depth` candidates within the 64 KB sliding window with Lazy-1 lookahead
+/// and backward match extension for maximum Wi-Fi bandwidth savings & faster client decoding.
+pub fn compress_block_hc_into(
+    src: &[u8],
+    out: &mut Vec<u8>,
+    ws: &mut Lz4Workspace,
+    max_depth: usize,
+) {
     out.clear();
     let n = src.len();
     if n == 0 {
@@ -78,93 +232,78 @@ pub fn compress_block_into(src: &[u8], out: &mut Vec<u8>, ws: &mut Lz4Workspace)
         return;
     }
 
-    ws.table.fill(NO_ENTRY);
-    let table = &mut ws.table;
+    if n > (1 << 28) || (ws.base as u64) + (n as u64) + 16 >= (u32::MAX as u64) {
+        ws.head.fill(0);
+        ws.base = 1;
+    }
+    let base = ws.base;
+    let head = &mut ws.head;
+    let chain = &mut ws.chain;
+    let depth = max_depth.clamp(2, 32);
 
     let mut anchor = 0usize;
     let mut ip = 0usize;
+    let mut next_to_insert = 0usize;
     let mflimit = n - MF_LIMIT;
     let matchlimit = n - LAST_LITERALS;
 
     while ip <= mflimit {
-        let cur = read_u32_le(src, ip);
-        let h = hash4(cur);
-        let cand_u32 = table[h];
-        table[h] = ip as u32;
+        // Keep hash chain fully populated up to ip (capped for giant matches so O(N) stays blazing fast)
+        while next_to_insert < ip {
+            let _ = hc_insert(src, head, chain, base, next_to_insert);
+            next_to_insert += 1;
+        }
+        let first_cand = hc_insert(src, head, chain, base, ip);
+        next_to_insert = ip + 1;
 
-        if cand_u32 != NO_ENTRY {
-            let candidate = cand_u32 as usize;
-            if ip > candidate
-                && ip - candidate <= MAX_DISTANCE
-                && read_u32_le(src, candidate) == cur
-            {
-                let lit_len = ip - anchor;
-                let token_pos = out.len();
-                out.push(0);
+        let Some(fc) = first_cand else {
+            ip += 1;
+            continue;
+        };
 
-                if lit_len >= 15 {
-                    out[token_pos] = 0xF0;
-                    let mut rem = lit_len - 15;
-                    while rem >= 255 {
-                        out.push(255);
-                        rem -= 255;
-                    }
-                    out.push(rem as u8);
-                } else {
-                    out[token_pos] = (lit_len as u8) << 4;
+        let (mut best_mlen, mut best_cand, mut best_ip) =
+            hc_find_best_match(src, chain, fc, ip, anchor, matchlimit, depth);
+
+        if best_mlen < MIN_MATCH {
+            ip += 1;
+            continue;
+        }
+
+        // Lazy-1 evaluation: if current match is modest, check ip+1 for a strictly better match
+        if best_mlen < 48 && ip + 1 <= mflimit {
+            let ip1 = ip + 1;
+            if let Some(fc1) = hc_insert(src, head, chain, base, ip1) {
+                next_to_insert = ip1 + 1;
+                let (m1, c1, p1) =
+                    hc_find_best_match(src, chain, fc1, ip1, anchor, matchlimit, depth);
+                let extra_lits = p1.saturating_sub(best_ip);
+                if m1 >= best_mlen + extra_lits + 2 {
+                    best_mlen = m1;
+                    best_cand = c1;
+                    best_ip = p1;
                 }
-                out.extend_from_slice(&src[anchor..ip]);
-
-                let offset = (ip - candidate) as u16;
-                out.extend_from_slice(&offset.to_le_bytes());
-
-                // 64-bit word-accelerated match extension (8 bytes per cycle)
-                let mut mlen = MIN_MATCH;
-                while ip + mlen + 8 <= matchlimit {
-                    let diff = read_u64_ne(src, candidate + mlen) ^ read_u64_ne(src, ip + mlen);
-                    if diff != 0 {
-                        #[cfg(target_endian = "little")]
-                        {
-                            mlen += (diff.trailing_zeros() >> 3) as usize;
-                        }
-                        #[cfg(target_endian = "big")]
-                        {
-                            mlen += (diff.leading_zeros() >> 3) as usize;
-                        }
-                        break;
-                    }
-                    mlen += 8;
-                }
-                while ip + mlen < matchlimit && src[candidate + mlen] == src[ip + mlen] {
-                    mlen += 1;
-                }
-
-                let match_extra = mlen - MIN_MATCH;
-                if match_extra >= 15 {
-                    out[token_pos] |= 0x0F;
-                    let mut rem = match_extra - 15;
-                    while rem >= 255 {
-                        out.push(255);
-                        rem -= 255;
-                    }
-                    out.push(rem as u8);
-                } else {
-                    out[token_pos] |= match_extra as u8;
-                }
-
-                ip += mlen;
-                anchor = ip;
-                continue;
+            } else {
+                next_to_insert = ip1 + 1;
             }
         }
 
-        // Text-friendly LZ4 acceleration: preserve full CJK stroke match discovery up to 128B,
-        // then accelerate smoothly over incompressible photo/cover regions.
-        let step = 1usize + ((ip - anchor) >> 7);
-        ip += step;
+        emit_sequence(src, out, anchor, best_ip, best_cand, best_mlen);
+        let match_end = best_ip + best_mlen;
+        // For very long solid runs (>= 64B), skip inserting interior identical bytes into chain
+        if best_mlen >= 64 {
+            next_to_insert = match_end.saturating_sub(2).min(mflimit);
+        }
+        ip = match_end;
+        anchor = ip;
     }
 
     emit_last_literals(&src[anchor..], out);
+    ws.base = base.wrapping_add(n as u32).wrapping_add(1);
+}
+
+/// Default zero-allocation LZ4-HC raw block compression (depth 16).
+pub fn compress_block_into(src: &[u8], out: &mut Vec<u8>, ws: &mut Lz4Workspace) {
+    compress_block_hc_into(src, out, ws, 16);
 }
 
 pub fn compress_block(src: &[u8]) -> Vec<u8> {

@@ -5,7 +5,8 @@ use std::io;
 use std::net::{Ipv4Addr, SocketAddr, TcpStream, UdpSocket};
 use std::path::{Path, PathBuf};
 use std::process::Command;
-use std::time::Duration;
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, Instant};
 
 pub const EMBEDDED_KPW4_ARM: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inkcast-kpw4-arm"));
 pub const EMBEDDED_KPW4_PROBE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/kpw4-probe-arm"));
@@ -41,86 +42,371 @@ pub struct SyncReport {
     pub last_run_hint: Option<String>,
 }
 
-/// Detect primary LAN IPv4 (prefers physical Wi-Fi/Ethernet subnet over Docker/Tailscale).
-pub fn detect_primary_lan_ipv4() -> Option<Ipv4Addr> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("192.168.1.1:80")
-        .or_else(|_| sock.connect("192.168.0.1:80"))
-        .or_else(|_| sock.connect("10.0.0.1:80"))
-        .or_else(|_| sock.connect("8.8.8.8:80"))
-        .ok()?;
-    match sock.local_addr().ok()? {
-        SocketAddr::V4(v4) if !v4.ip().is_loopback() => Some(*v4.ip()),
-        _ => None,
-    }
+/// Returns true for IPv4 ranges belonging to VPNs, Clash TUN/Fake-IP, Tailscale/CGNAT, APIPA, or loopback.
+pub fn is_virtual_or_vpn_ipv4(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    ip.is_loopback()
+        || ip.is_unspecified()
+        || (a == 169 && b == 254)              // APIPA link-local
+        || (a == 198 && (b == 18 || b == 19))  // Clash / Mihomo TUN Fake-IP (198.18.0.0/15)
+        || (a == 100 && (64..=127).contains(&b)) // Tailscale / CGNAT (100.64.0.0/10)
 }
 
-/// Detect optional secondary IPv4 (e.g., another LAN NIC or Tailscale overlay) as fallback.
-#[cfg(not(target_os = "windows"))]
-pub fn detect_alt_ipv4(primary: &str) -> Option<String> {
-    let out = Command::new("ip")
-        .args(["-4", "-o", "addr", "show", "scope", "global"])
-        .output()
-        .ok()?;
-    if !out.status.success() {
-        return None;
-    }
-    let text = String::from_utf8_lossy(&out.stdout);
-    for line in text.lines() {
-        let parts: Vec<&str> = line.split_whitespace().collect();
-        if parts.len() >= 4 {
-            let iface = parts[1];
-            if iface.starts_with("docker") || iface.starts_with("br-") || iface.starts_with("veth") {
-                continue;
-            }
-            let ip = parts[3].split('/').next().unwrap_or("");
-            if !ip.is_empty() && ip != primary && ip != "127.0.0.1" {
-                return Some(ip.to_string());
+fn is_rfc1918(ip: Ipv4Addr) -> bool {
+    let [a, b, _, _] = ip.octets();
+    a == 192 && b == 168 || a == 10 || (a == 172 && (16..=31).contains(&b))
+}
+
+fn is_virtual_iface_name(name: &str) -> bool {
+    let lower = name.to_ascii_lowercase();
+    lower.starts_with("docker")
+        || lower.starts_with("br-")
+        || lower.starts_with("veth")
+        || lower.starts_with("virbr")
+        || lower.starts_with("tailscale")
+        || lower.starts_with("utun")
+        || lower.starts_with("tun")
+        || lower.starts_with("tap")
+        || lower.starts_with("wg")
+        || lower.starts_with("zt")
+        || lower.starts_with("mihomo")
+        || lower.starts_with("clash")
+        || lower.starts_with("meta")
+        || lower.contains("vethernet")
+        || lower.contains("wsl")
+        || lower.contains("hyper-v")
+        || lower.contains("vmware")
+        || lower.contains("virtualbox")
+        || lower.contains("loopback")
+        || lower.contains("npcap")
+        || lower.contains("zerotier")
+        || lower.contains("radmin")
+        || lower.contains("hamachi")
+        || lower.contains("wintun")
+        || lower.contains("sing-box")
+}
+
+/// Cached LAN candidate list (20s TTL) so Windows GUI polling never spams `ipconfig.exe`
+/// subprocesses (eliminates Windows Defender AV scan CPU overhead on idle polling).
+static LAN_CANDIDATES_CACHE: OnceLock<Mutex<Option<(Instant, Vec<Ipv4Addr>)>>> = OnceLock::new();
+
+pub fn detect_lan_candidates() -> Vec<Ipv4Addr> {
+    let lock = LAN_CANDIDATES_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((ts, ref list)) = *g {
+            if ts.elapsed() < Duration::from_secs(20) {
+                return list.clone();
             }
         }
     }
-    None
+    detect_lan_candidates_fresh()
+}
+
+pub fn detect_lan_candidates_fresh() -> Vec<Ipv4Addr> {
+    let list = detect_lan_candidates_uncached();
+    let lock = LAN_CANDIDATES_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((Instant::now(), list.clone()));
+    }
+    list
+}
+
+/// Enumerate all usable local LAN IPv4 addresses sorted by reliability for Kindle connectivity:
+/// physical Wi-Fi/Ethernet with default gateway first, then Mobile Hotspot / USBNet fallbacks,
+/// excluding Clash TUN (`198.18.*`), Tailscale (`100.64.*`), Docker, WSL, and VMware virtual NICs.
+#[cfg(not(target_os = "windows"))]
+fn detect_lan_candidates_uncached() -> Vec<Ipv4Addr> {
+    // Identify physical default-route interface name from /proc/net/route
+    let mut default_ifaces: Vec<String> = Vec::new();
+    if let Ok(route) = fs::read_to_string("/proc/net/route") {
+        for line in route.lines().skip(1) {
+            let cols: Vec<&str> = line.split_whitespace().collect();
+            if cols.len() >= 3 && cols[1] == "00000000" && !is_virtual_iface_name(cols[0]) {
+                default_ifaces.push(cols[0].to_string());
+            }
+        }
+    }
+
+    let mut scored: Vec<(i32, Ipv4Addr)> = Vec::new();
+    if let Ok(out) = Command::new("ip")
+        .args(["-4", "-o", "addr", "show", "scope", "global"])
+        .output()
+    {
+        if out.status.success() {
+            let text = String::from_utf8_lossy(&out.stdout);
+            for line in text.lines() {
+                let parts: Vec<&str> = line.split_whitespace().collect();
+                if parts.len() < 4 {
+                    continue;
+                }
+                let iface = parts[1];
+                let ip_str = parts[3].split('/').next().unwrap_or("");
+                let Ok(ip) = ip_str.parse::<Ipv4Addr>() else {
+                    continue;
+                };
+                if is_virtual_or_vpn_ipv4(ip) || is_virtual_iface_name(iface) {
+                    continue;
+                }
+                let mut score = if is_rfc1918(ip) { 100 } else { 40 };
+                let il = iface.to_ascii_lowercase();
+                if default_ifaces.iter().any(|d| d == iface) {
+                    score += 40;
+                }
+                if il.starts_with("wl") || il.starts_with("en") || il.starts_with("eth") {
+                    score += 20;
+                } else if il.starts_with("usb") || il.starts_with("rndis") {
+                    score -= 10; // Keep USBNet as high-value secondary fallback
+                }
+                // Linux NetworkManager hotspot (10.42.0.1) is a great fallback but shouldn't beat main Wi-Fi
+                if ip == Ipv4Addr::new(10, 42, 0, 1) {
+                    score = 95;
+                }
+                scored.push((score, ip));
+            }
+        }
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    for (_, ip) in scored {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    if out.is_empty() {
+        if let Some(ip) = udp_probe_lan_ipv4() {
+            out.push(ip);
+        }
+    }
+    out
 }
 
 #[cfg(target_os = "windows")]
-pub fn detect_alt_ipv4(primary: &str) -> Option<String> {
+fn detect_lan_candidates_uncached() -> Vec<Ipv4Addr> {
     use std::os::windows::process::CommandExt;
-    let out = Command::new("ipconfig")
+    let mut scored: Vec<(i32, Ipv4Addr)> = Vec::new();
+    if let Ok(out) = Command::new("ipconfig")
         .creation_flags(0x0800_0000)
         .output()
-        .ok()?;
-    let text = String::from_utf8_lossy(&out.stdout);
-    let mut skip_adapter = false;
-    for line in text.lines() {
-        let trimmed = line.trim_end();
-        if !trimmed.is_empty() && !trimmed.starts_with(char::is_whitespace) && trimmed.ends_with(':') {
-            let lower = trimmed.to_ascii_lowercase();
-            skip_adapter = lower.contains("vethernet")
-                || lower.contains("wsl")
-                || lower.contains("hyper-v")
-                || lower.contains("docker")
-                || lower.contains("vmware")
-                || lower.contains("virtualbox")
-                || lower.contains("loopback")
-                || lower.contains("npcap");
-            continue;
-        }
-        if skip_adapter {
-            continue;
-        }
-        if line.contains("IPv4") || line.contains("IP Address") {
+    {
+        // 100% codepage/locale-independent parser (works on Chinese GBK CP936, Japanese Shift-JIS,
+        // English, European Windows identically — relies on IPv4 structure, never localized labels!).
+        let text = String::from_utf8_lossy(&out.stdout);
+        let mut cur_adapter = String::new();
+        let mut cur_ip: Option<Ipv4Addr> = None;
+        let mut saw_mask = false;
+        let mut cur_has_gw = false;
+
+        let flush = |adapter: &str, ip_opt: Option<Ipv4Addr>, has_gw: bool, list: &mut Vec<(i32, Ipv4Addr)>| {
+            let Some(ip) = ip_opt else { return };
+            if is_virtual_or_vpn_ipv4(ip) || is_virtual_iface_name(adapter) {
+                return;
+            }
+            let al = adapter.to_ascii_lowercase();
+            let mut score = if is_rfc1918(ip) { 100 } else { 40 };
+            if has_gw {
+                score += 40;
+            }
+            if al.contains("wi-fi") || al.contains("wlan") || al.contains("ethernet") {
+                score += 20;
+            }
+            // Windows Mobile Hotspot (192.168.137.1) -> keep as top fallback without beating main router NIC
+            if ip == Ipv4Addr::new(192, 168, 137, 1) || al.contains("local area connection*") {
+                score = 95;
+            }
+            list.push((score, ip));
+        };
+
+        for line in text.lines() {
+            let trimmed = line.trim_end();
+            if !trimmed.is_empty() && !trimmed.starts_with(char::is_whitespace) && trimmed.ends_with(':') {
+                flush(&cur_adapter, cur_ip, cur_has_gw, &mut scored);
+                cur_adapter = trimmed.to_string();
+                cur_ip = None;
+                saw_mask = false;
+                cur_has_gw = false;
+                continue;
+            }
             if let Some((_, rhs)) = line.rsplit_once(':') {
-                // Works across all Windows locales: strips "(Preferred)", "(首选)", etc.
-                let ip = rhs.trim().split('(').next().unwrap_or("").trim();
-                if let Ok(v4) = ip.parse::<Ipv4Addr>() {
-                    if !v4.is_loopback() && ip != primary && !ip.starts_with("169.254.") {
-                        return Some(ip.to_string());
+                let cand = rhs.trim().split('(').next().unwrap_or("").trim();
+                if let Ok(v4) = cand.parse::<Ipv4Addr>() {
+                    let oct = v4.octets();
+                    let is_subnet_mask = oct[0] == 255 && (oct[1] == 255 || oct[1] == 0);
+                    if is_subnet_mask {
+                        saw_mask = true;
+                    } else if cur_ip.is_none() && !saw_mask {
+                        cur_ip = Some(v4);
+                    } else if saw_mask && !v4.is_unspecified() {
+                        cur_has_gw = true;
                     }
+                }
+            }
+        }
+        flush(&cur_adapter, cur_ip, cur_has_gw, &mut scored);
+    }
+
+    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.cmp(&b.1)));
+    let mut out: Vec<Ipv4Addr> = Vec::new();
+    for (_, ip) in scored {
+        if !out.contains(&ip) {
+            out.push(ip);
+        }
+    }
+    if out.is_empty() {
+        if let Some(ip) = udp_probe_lan_ipv4() {
+            out.push(ip);
+        }
+    }
+    out
+}
+
+fn udp_probe_lan_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    for target in ["192.168.1.1:80", "192.168.0.1:80", "192.168.31.1:80", "10.0.0.1:80", "8.8.8.8:80"] {
+        if sock.connect(target).is_ok() {
+            if let Ok(SocketAddr::V4(v4)) = sock.local_addr() {
+                let ip = *v4.ip();
+                if !is_virtual_or_vpn_ipv4(ip) {
+                    return Some(ip);
                 }
             }
         }
     }
     None
+}
+
+/// Detect primary physical LAN IPv4 (immune to Clash TUN 198.18.*, Tailscale 100.64.*, Docker, WSL, VMware).
+pub fn detect_primary_lan_ipv4() -> Option<Ipv4Addr> {
+    detect_lan_candidates().into_iter().next()
+}
+
+/// Detect optional secondary LAN/Hotspot/USBNet IPv4 fallback.
+pub fn detect_alt_ipv4(primary: &str) -> Option<String> {
+    detect_lan_candidates()
+        .into_iter()
+        .map(|ip| ip.to_string())
+        .find(|s| s != primary)
+}
+
+/// Detect extra candidate IPv4s (3rd..6th NIC/Hotspot/USBNet) as comma-separated fallback list.
+pub fn detect_extra_ipv4s(primary: &str, alt: &str) -> String {
+    let mut extras: Vec<String> = detect_lan_candidates()
+        .into_iter()
+        .map(|ip| ip.to_string())
+        .filter(|s| s != primary && s != alt)
+        .take(4)
+        .collect();
+    // Always ensure standard PC Hotspot & USBNet gateway IPs can be tried by Kindle if present
+    for well_known in ["192.168.137.1", "10.42.0.1", "192.168.2.1"] {
+        if extras.len() >= 5 {
+            break;
+        }
+        if well_known != primary && well_known != alt && !extras.iter().any(|e| e == well_known) {
+            extras.push(well_known.to_string());
+        }
+    }
+    extras.join(",")
+}
+
+/// Proactive LAN & firewall health doctor (non-blocking, read-only): detects VPN/Clash TUN,
+/// missing Windows Firewall inbound rules / Public Wi-Fi profile, or active Linux ufw/firewalld.
+pub fn diagnose_lan_health(primary_ip: &str, tcp_port: u16) -> Vec<String> {
+    let mut hints = Vec::new();
+    if primary_ip.is_empty() || primary_ip == "127.0.0.1" {
+        hints.push("⚠ 未检测到物理局域网 IP：请确认电脑已连接 Wi-Fi/网线，或开启电脑「移动热点(2.4GHz)」让 Kindle 直连".to_string());
+        return hints;
+    }
+
+    #[cfg(not(target_os = "windows"))]
+    {
+        if let Ok(out) = Command::new("ip").args(["-4", "-o", "addr", "show"]).output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            let has_vpn = txt.lines().any(|l| {
+                let ll = l.to_ascii_lowercase();
+                ll.contains("tailscale") || ll.contains("utun") || ll.contains("mihomo") || ll.contains("clash") || ll.contains("198.18.")
+            });
+            if has_vpn {
+                hints.push(format!(
+                    "ℹ 检测到 VPN/代理虚拟网卡，已自动锁定物理局域网 IP {}（若开启了 Clash TUN，请确认开启「绕过局域网 / Bypass LAN」）",
+                    primary_ip
+                ));
+            }
+        }
+        if let Ok(out) = Command::new("ufw").arg("status").output() {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if txt.contains("Status: active") && !txt.contains(&tcp_port.to_string()) {
+                hints.push(format!(
+                    "⚠ 检测到 Linux UFW 防火墙已启用且未见 {} 规则，如 Kindle 连不上请执行: sudo ufw allow {}/tcp && sudo ufw allow 8767/udp",
+                    tcp_port, tcp_port
+                ));
+            }
+        } else if let Ok(out) = Command::new("firewall-cmd").args(["--state"]).output() {
+            if String::from_utf8_lossy(&out.stdout).trim() == "running" {
+                let ports = Command::new("firewall-cmd")
+                    .args(["--list-ports"])
+                    .output()
+                    .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+                    .unwrap_or_default();
+                if !ports.contains(&tcp_port.to_string()) {
+                    hints.push(format!(
+                        "⚠ 检测到 firewalld 正在运行，如 Kindle 连不上请执行: sudo firewall-cmd --add-port={}/tcp --add-port=8767/udp",
+                        tcp_port
+                    ));
+                }
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    {
+        use std::os::windows::process::CommandExt;
+        let ps = format!(
+            "$r1=Get-NetFirewallRule -DisplayName 'InkCast-TCP-{}' -ErrorAction SilentlyContinue; \
+             $r2=Get-NetFirewallRule -DisplayName 'InkCast-UDP-8767' -ErrorAction SilentlyContinue; \
+             $pub=(Get-NetConnectionProfile -ErrorAction SilentlyContinue | Where-Object {{$_.NetworkCategory -eq 'Public'}} | Measure-Object).Count; \
+             $vpn=(Get-NetIPAddress -AddressFamily IPv4 -ErrorAction SilentlyContinue | Where-Object {{$_.IPAddress -like '198.18.*' -or $_.IPAddress -like '100.*'}} | Measure-Object).Count; \
+             Write-Output \"FW=$($null -ne $r1 -and $null -ne $r2);PUB=$pub;VPN=$vpn\"",
+            tcp_port
+        );
+        if let Ok(out) = Command::new("powershell")
+            .args(["-NoProfile", "-WindowStyle", "Hidden", "-Command", &ps])
+            .creation_flags(0x0800_0000)
+            .output()
+        {
+            let txt = String::from_utf8_lossy(&out.stdout);
+            if txt.contains("FW=False") {
+                hints.push(format!(
+                    "⚠ Windows 防火墙尚未添加 InkCast 入站放行规则 (TCP {} / UDP 8767)；如 Kindle 超时连不上，请右键以管理员运行一次或手动放行",
+                    tcp_port
+                ));
+            }
+            if txt.contains("PUB=") && !txt.contains("PUB=0") {
+                hints.push("ℹ 当前 Windows 网络被识别为「公用网络」：若防火墙拦截，建议在 Windows Wi-Fi 设置中切换为「专有网络」".to_string());
+            }
+            if txt.contains("VPN=") && !txt.contains("VPN=0") {
+                hints.push(format!(
+                    "ℹ 检测到代理/VPN 虚拟网卡，已自动锁定物理局域网 IP {}（如使用 Clash TUN 请开启「绕过局域网」）",
+                    primary_ip
+                ));
+            }
+        }
+    }
+
+    hints
+}
+
+fn explain_kindle_last_log(raw: &str) -> String {
+    if raw.contains("ETIMEDOUT") || raw.contains("err=-110") {
+        format!("{} -> 常见原因：电脑防火墙拦截 8766 端口，或路由器开启了「AP隔离 / 2.4G与5G隔离」（兜底：开启电脑 2.4GHz 移动热点直连）", raw)
+    } else if raw.contains("ECONNREFUSED") || raw.contains("err=-111") {
+        format!("{} -> 服务端当时未启动或监听端口不一致", raw)
+    } else if raw.contains("ENETUNREACH") || raw.contains("EHOSTUNREACH") || raw.contains("err=-101") || raw.contains("err=-113") {
+        format!("{} -> Kindle Wi-Fi 未连上或与电脑不在同一子网", raw)
+    } else if raw.contains("EACCES") || raw.contains("err=-13") {
+        format!("{} -> 配对 Token 不匹配（本次 USB 同步已自动更新）", raw)
+    } else {
+        raw.to_string()
+    }
 }
 
 /// Detect a USB-mounted Kindle Paperwhite 4 root directory (Linux & Windows).
@@ -202,6 +488,8 @@ pub fn detect_kindle_mount() -> Option<PathBuf> {
         let label_is_kindle = label.eq_ignore_ascii_case("Kindle");
         let has_kindle_marker = p.join("system/.mrch").exists()
             || p.join("system/com.amazon.ebook.booklet.reader").is_dir()
+            || p.join("system/thumbnails").is_dir()
+            || p.join("DK_Documents").is_dir()
             || p.join(".active_content_sandbox").is_dir();
         if is_kindle_root(&p) && (label_is_kindle || has_kindle_marker) {
             return Some(p);
@@ -248,11 +536,12 @@ fn write_if_changed(path: &Path, data: &[u8], force: bool) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Automatically check network readiness & sync latest IP/Token/Client/Scriptlets onto a USB-mounted Kindle.
+/// Automatically check network readiness & sync latest IP/Fallbacks/Token/Client/Scriptlets onto a USB-mounted Kindle.
 pub fn sync_kindle_usb(
     mount: &Path,
     lan_ip: &str,
     alt_ip: &str,
+    extra_hosts: &str,
     port: u16,
     token_hex: &str,
     force: bool,
@@ -264,8 +553,8 @@ pub fn sync_kindle_usb(
     fs::create_dir_all(&docs)?;
 
     let conf = format!(
-        "# InkCast KPW4 Client Configuration (auto-synced by InkCast Server Studio)\nHOST=\"{}\"\nALT_HOST=\"{}\"\nPORT=\"{}\"\nTOKEN_HEX=\"{}\"\n",
-        lan_ip, alt_ip, port, token_hex
+        "# InkCast KPW4 Client Configuration (auto-synced by InkCast Server Studio)\nHOST=\"{}\"\nALT_HOST=\"{}\"\nEXTRA_HOSTS=\"{}\"\nPORT=\"{}\"\nTOKEN_HEX=\"{}\"\n",
+        lan_ip, alt_ip, extra_hosts, port, token_hex
     );
 
     let mut updated = 0usize;
@@ -297,7 +586,7 @@ pub fn sync_kindle_usb(
             txt.lines()
                 .rev()
                 .find(|l| !l.trim().is_empty())
-                .map(|l| l.trim().to_string())
+                .map(|l| explain_kindle_last_log(l.trim()))
         });
 
     let (net_ok, net_detail) = verify_server_network(lan_ip, port);

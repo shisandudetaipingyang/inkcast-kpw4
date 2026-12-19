@@ -1,7 +1,8 @@
 use crate::backend::{adb_command, AndroidBackend};
 use crate::session::Telemetry;
+use std::io::Read;
 use std::path::PathBuf;
-use std::process::Command;
+use std::process::{Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -52,13 +53,20 @@ pub struct PanelSnapshot {
     pub android: AndroidSnapshot,
 }
 
+struct AndroidCache {
+    fast_ts: Instant,
+    full_ts: Instant,
+    snap: AndroidSnapshot,
+}
+
 pub struct PanelContext {
     pub started_at: Instant,
     pub backend: Arc<dyn AndroidBackend>,
     pub telemetry: Arc<Mutex<Telemetry>>,
     pub active_clients: Arc<AtomicUsize>,
     pub repo_root: PathBuf,
-    android_cache: Mutex<Option<(Instant, AndroidSnapshot)>>,
+    android_cache: Mutex<Option<AndroidCache>>,
+    probing: AtomicBool,
     compile_running: Arc<AtomicBool>,
     compile_status: Arc<Mutex<String>>,
 }
@@ -84,6 +92,7 @@ impl PanelContext {
             active_clients,
             repo_root,
             android_cache: Mutex::new(None),
+            probing: AtomicBool::new(false),
             compile_running: Arc::new(AtomicBool::new(false)),
             compile_status: Arc::new(Mutex::new("idle".to_string())),
         })
@@ -125,6 +134,94 @@ fn parse_action_field(body: &str) -> Option<String> {
     Some(val[..end].to_string())
 }
 
+/// Run `adb -s <serial> shell <script>` with a strict wall-clock timeout so a wedged `adbd`
+/// can never hang UI polling or HTTP control handlers.
+fn run_adb_shell_timeout(serial: &str, script: &str, timeout: Duration) -> Option<String> {
+    let mut child = adb_command()
+        .args(["-s", serial, "shell", script])
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    let mut stdout = child.stdout.take()?;
+    let reader = std::thread::spawn(move || {
+        let mut buf = Vec::with_capacity(4096);
+        let _ = stdout.read_to_end(&mut buf);
+        buf
+    });
+    let deadline = Instant::now() + timeout;
+    let exited_ok = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st.success(),
+            Ok(None) => {
+                if Instant::now() >= deadline {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    let _ = reader.join();
+                    return None;
+                }
+                std::thread::sleep(Duration::from_millis(15));
+            }
+            Err(_) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                let _ = reader.join();
+                return None;
+            }
+        }
+    };
+    let bytes = reader.join().ok()?;
+    if !exited_ok {
+        return None;
+    }
+    Some(String::from_utf8_lossy(&bytes).into_owned())
+}
+
+/// Lightweight 5s probe (zero `pm list` / zero `dumpsys package` lock contention inside Redroid!):
+/// only reads Fanqie PID, `/proc/$PID/status` VmRSS, and current focused window.
+fn probe_android_fast_into(serial: &str, base: &AndroidSnapshot) -> AndroidSnapshot {
+    let script = r#"
+FQ_PID=$(pidof com.dragon.read 2>/dev/null | awk '{print $1}')
+[ -z "$FQ_PID" ] && FQ_PID="-"
+echo "FQ_PID=$FQ_PID"
+if [ "$FQ_PID" != "-" ] && [ -r "/proc/$FQ_PID/status" ]; then
+  awk '/^VmRSS:/ {print "FQ_RSS=" int($2/1024)}' "/proc/$FQ_PID/status" 2>/dev/null
+else
+  echo "FQ_RSS=0"
+fi
+echo "FOCUS=$(dumpsys window displays 2>/dev/null | grep -m 1 mCurrentFocus)"
+"#;
+    let Some(text) = run_adb_shell_timeout(serial, script, Duration::from_secs(3)) else {
+        let mut off = base.clone();
+        off.online = false;
+        return off;
+    };
+    let mut snap = base.clone();
+    snap.online = true;
+    for raw_line in text.lines() {
+        let line = raw_line.trim();
+        if let Some((k, v)) = line.split_once('=') {
+            let v = v.trim();
+            match k {
+                "FQ_PID" => snap.fanqie_pid = v.split_whitespace().next().unwrap_or("-").to_string(),
+                "FQ_RSS" => snap.fanqie_rss_mb = v.parse().unwrap_or(snap.fanqie_rss_mb),
+                "FOCUS" => {
+                    if !v.is_empty() {
+                        let clean = v
+                            .split_whitespace()
+                            .last()
+                            .unwrap_or(v)
+                            .trim_end_matches('}');
+                        snap.focused_app = clean.to_string();
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    snap
+}
+
 pub fn probe_android_live(serial: &str) -> AndroidSnapshot {
     let script = r#"
 echo "SDK=$(getprop ro.build.version.sdk)"
@@ -136,7 +233,7 @@ echo "WM_SIZE=$(wm size 2>/dev/null | tail -n 1)"
 echo "WM_DENS=$(wm density 2>/dev/null | tail -n 1)"
 echo "EN_PKGS=$(pm list packages -e 2>/dev/null | wc -l)"
 echo "FQ_PID=$(pidof com.dragon.read 2>/dev/null || echo -)"
-echo "FOCUS=$(dumpsys window 2>/dev/null | grep -m 1 mCurrentFocus)"
+echo "FOCUS=$(dumpsys window displays 2>/dev/null | grep -m 1 mCurrentFocus)"
 echo "DEXOPT=$(dumpsys package com.dragon.read 2>/dev/null | grep -m 1 'status=')"
 echo "OAT_ART=$(stat -c %s /data/app/*/com.dragon.read-*/oat/*/base.art 2>/dev/null | head -n 1 || echo 0)"
 echo "OAT_ODEX=$(stat -c %s /data/app/*/com.dragon.read-*/oat/*/base.odex 2>/dev/null | head -n 1 || echo 0)"
@@ -144,14 +241,9 @@ echo "OAT_VDEX=$(stat -c %s /data/app/*/com.dragon.read-*/oat/*/base.vdex 2>/dev
 echo "---PROCS---"
 ps -A -o USER,PID,RSS,NAME 2>/dev/null | grep -E '^u0_a|^system|^radio|^bluetoo' | sort -k3 -nr | head -n 10
 "#;
-    let out = match adb_command()
-        .args(["-s", serial, "shell", script])
-        .output()
-    {
-        Ok(o) if o.status.success() => o,
-        _ => return AndroidSnapshot::default(),
+    let Some(text) = run_adb_shell_timeout(serial, script, Duration::from_secs(5)) else {
+        return AndroidSnapshot::default();
     };
-    let text = String::from_utf8_lossy(&out.stdout);
     let mut snap = AndroidSnapshot {
         online: true,
         ..Default::default()
@@ -213,18 +305,54 @@ fn get_android_snapshot(ctx: &PanelContext, force_refresh: bool) -> AndroidSnaps
     let Some(serial) = ctx.backend.adb_serial() else {
         return AndroidSnapshot::default();
     };
+    let cached = ctx
+        .android_cache
+        .lock()
+        .ok()
+        .and_then(|g| g.as_ref().map(|c| (c.fast_ts, c.full_ts, c.snap.clone())));
+
     if !force_refresh {
-        if let Ok(g) = ctx.android_cache.lock() {
-            if let Some((ts, ref snap)) = *g {
-                if ts.elapsed() < Duration::from_secs(3) {
-                    return snap.clone();
-                }
+        if let Some((fast_ts, _, ref snap)) = cached {
+            if fast_ts.elapsed() < Duration::from_secs(5) {
+                return snap.clone();
             }
         }
     }
-    let fresh = probe_android_live(serial);
+
+    // Singleflight guard: if another thread is already probing ADB, return the latest cached snapshot
+    // instead of stampeding concurrent `adb shell` processes into Redroid!
+    if ctx.probing.swap(true, Ordering::AcqRel) {
+        return cached.map(|(_, _, s)| s).unwrap_or_default();
+    }
+
+    struct ProbeGuard<'a>(&'a AtomicBool);
+    impl Drop for ProbeGuard<'_> {
+        fn drop(&mut self) {
+            self.0.store(false, Ordering::Release);
+        }
+    }
+    let _pg = ProbeGuard(&ctx.probing);
+
+    let now = Instant::now();
+    let need_full = force_refresh
+        || match cached {
+            None => true,
+            Some((_, full_ts, ref s)) => !s.online || full_ts.elapsed() >= Duration::from_secs(60),
+        };
+
+    let (fresh, full_ts) = if need_full {
+        (probe_android_live(serial), now)
+    } else {
+        let (_, prev_full_ts, prev_snap) = cached.unwrap();
+        (probe_android_fast_into(serial, &prev_snap), prev_full_ts)
+    };
+
     if let Ok(mut g) = ctx.android_cache.lock() {
-        *g = Some((Instant::now(), fresh.clone()));
+        *g = Some(AndroidCache {
+            fast_ts: Instant::now(),
+            full_ts,
+            snap: fresh.clone(),
+        });
     }
     fresh
 }

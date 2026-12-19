@@ -15,7 +15,7 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::ptr;
 use std::sync::atomic::Ordering;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
@@ -148,15 +148,49 @@ pub fn has_offline_bundle() -> bool {
         && rt.join("setup-elevated.ps1").is_file()
 }
 
-pub fn is_wsl_distro_installed() -> bool {
-    let Ok(out) = wsl_cmd().args(["-l", "-q"]).output() else {
-        return false;
-    };
-    if !out.status.success() {
-        return false;
+static WSL_INSTALLED_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
+
+pub fn invalidate_wsl_cache() {
+    if let Some(lock) = WSL_INSTALLED_CACHE.get() {
+        if let Ok(mut g) = lock.lock() {
+            *g = None;
+        }
     }
-    let text = decode_wsl_output(&out.stdout);
-    text.lines().any(|l| l.trim().eq_ignore_ascii_case(WSL_DISTRO_NAME))
+}
+
+pub fn is_wsl_distro_installed() -> bool {
+    let lock = WSL_INSTALLED_CACHE.get_or_init(|| Mutex::new(None));
+    if let Ok(g) = lock.lock() {
+        if let Some((ts, val)) = *g {
+            if ts.elapsed() < Duration::from_secs(15) {
+                return val;
+            }
+        }
+    }
+    let val = match wsl_cmd().args(["-l", "-q"]).output() {
+        Ok(out) if out.status.success() => {
+            let text = decode_wsl_output(&out.stdout);
+            text.lines().any(|l| l.trim().eq_ignore_ascii_case(WSL_DISTRO_NAME))
+        }
+        _ => false,
+    };
+    if let Ok(mut g) = lock.lock() {
+        *g = Some((Instant::now(), val));
+    }
+    val
+}
+
+/// Gracefully stop Redroid inside our isolated `InkCast-Redroid` WSL2 distro and terminate ONLY
+/// our own distro (never `--shutdown`, so other user WSL distros remain untouched). Reclaims 100%
+/// of Redroid RAM & CPU immediately when the user stops the server or closes the Windows app.
+pub fn stop_wsl_redroid_graceful() {
+    if !is_wsl_distro_installed() {
+        return;
+    }
+    let _ = wsl_cmd()
+        .args(["-d", WSL_DISTRO_NAME, "--", "/opt/inkcast/stop-redroid.sh"])
+        .output();
+    let _ = wsl_cmd().args(["--terminate", WSL_DISTRO_NAME]).output();
 }
 
 pub fn is_wslconfig_ready() -> bool {
@@ -175,11 +209,19 @@ pub fn needs_first_time_deploy() -> bool {
 }
 
 fn wsl_data_dir() -> PathBuf {
+    // Prefer %LOCALAPPDATA%\InkCast\wsl-redroid when ASCII-only; fall back to pure-ASCII
+    // %ProgramData%\InkCast\wsl-redroid on Chinese/non-ASCII Windows usernames so WSL2 VHD import never fails.
     if let Ok(la) = std::env::var("LOCALAPPDATA") {
-        PathBuf::from(la).join("InkCast").join("wsl-redroid")
-    } else {
-        exe_dir().join("wsl-data")
+        if !la.is_empty() && la.is_ascii() {
+            return PathBuf::from(la).join("InkCast").join("wsl-redroid");
+        }
     }
+    if let Ok(pd) = std::env::var("ProgramData") {
+        if !pd.is_empty() && pd.is_ascii() {
+            return PathBuf::from(pd).join("InkCast").join("wsl-redroid");
+        }
+    }
+    PathBuf::from(r"C:\ProgramData\InkCast\wsl-redroid")
 }
 
 /// Run `runtime/setup-elevated.ps1` once with Windows UAC elevation.
@@ -294,7 +336,21 @@ pub fn ensure_wsl_redroid_awake(engine: &ServerEngine) -> io::Result<()> {
         }
     }
 
-    engine.log("正在唤醒内置 Redroid 安卓环境（免 Docker Desktop）...");
+    engine.log("正在唤醒内置 Redroid 安卓环境（免 Docker Desktop · 省内存低占用模式）...");
+    // Idempotently apply low-RAM/low-CPU Redroid OCI tuning (12fps, 384MB Dalvik cap, 128K logd)
+    // so both fresh and already-imported Windows WSL2 distros get instant resource savings!
+    let _ = wsl_cmd()
+        .args([
+            "-d",
+            WSL_DISTRO_NAME,
+            "--",
+            "/bin/sh",
+            "-c",
+            "CFG=/opt/inkcast/bundle/config.json; [ -f \"$CFG\" ] && \
+             sed -i 's/androidboot.redroid_fps=15/androidboot.redroid_fps=12/g; s/persist.logd.size=256K/persist.logd.size=128K/g' \"$CFG\" && \
+             (grep -q 'dalvik.vm.heapsize' \"$CFG\" || sed -i 's|\"persist.logd.size=128K\",|\"persist.logd.size=128K\",\"dalvik.vm.heapstartsize=16m\",\"dalvik.vm.heapgrowthlimit=192m\",\"dalvik.vm.heapsize=384m\",\"dalvik.vm.heaptargetutilization=0.75\",\"ro.surface_flinger.max_frame_buffer_acquired_buffers=2\",|' \"$CFG\") || true",
+        ])
+        .output();
     let out = wsl_cmd()
         .args(["-d", WSL_DISTRO_NAME, "--", "/opt/inkcast/start-redroid.sh"])
         .output()?;
@@ -392,6 +448,7 @@ fn deploy_inner(engine: &ServerEngine, hwnd: HWND) -> io::Result<bool> {
     let _ = wsl_cmd().arg("--shutdown").output();
 
     // Step 2: Offline import InkCast-Redroid WSL2 distro (zero Docker Hub / zero network!)
+    invalidate_wsl_cache();
     if !is_wsl_distro_installed() {
         engine.log("步骤 2/3：正在离线导入精简 Redroid 环境（约需 20–40 秒，全程免联网）...");
         let data_dir = wsl_data_dir();
@@ -420,6 +477,7 @@ fn deploy_inner(engine: &ServerEngine, hwnd: HWND) -> io::Result<bool> {
     }
 
     // Step 3: Boot Redroid via static runc inside WSL2
+    invalidate_wsl_cache();
     engine.log("步骤 3/3：正在首次拉起 Redroid 安卓内核与 ADB...");
     ensure_wsl_redroid_awake(engine)?;
     Ok(false)

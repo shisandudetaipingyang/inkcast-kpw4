@@ -50,6 +50,7 @@ CONF="$RUN_DIR/inkcast.conf"
 
 HOST=""
 ALT_HOST=""
+EXTRA_HOSTS=""
 PORT="8766"
 TOKEN_HEX=""
 if [ -f "$CONF" ]; then
@@ -97,12 +98,15 @@ printf "%s\n" "$$" > "$PID_FILE"
 trap restore_kindle EXIT INT TERM HUP
 
 sleep 1
-# Ensure Kindle Wi-Fi is awake and has an IPv4 address (especially after wake from sleep)
+# Ensure Kindle Wi-Fi (or USBNet usb0) is awake and has an IPv4 address (especially after sleep)
 lipc-set-prop com.lab126.cmd wirelessEnable 1 2>/dev/null || true
 lipc-set-prop com.lab126.powerd preventScreenSaver 1 2>/dev/null || true
-for _w in 1 2 3 4 5 6; do
-    if ip -4 addr show wlan0 2>/dev/null | grep -q 'inet '; then
+for _w in 1 2 3 4 5 6 7 8 9 10; do
+    if ip -4 addr show wlan0 2>/dev/null | grep -q 'inet ' || ip -4 addr show usb0 2>/dev/null | grep -q 'inet '; then
         break
+    fi
+    if [ "$_w" -eq 4 ]; then
+        lipc-set-prop com.lab126.wifid cmConnect 1 2>/dev/null || true
     fi
     sleep 0.5
 done
@@ -119,6 +123,9 @@ if [ -n "$HOST" ]; then
 fi
 if [ -n "$ALT_HOST" ]; then
     set -- "$@" --alt-host "$ALT_HOST"
+fi
+if [ -n "$EXTRA_HOSTS" ]; then
+    set -- "$@" --extra-hosts "$EXTRA_HOSTS"
 fi
 if [ -n "$DISCOVER_FLAG" ]; then
     set -- "$@" "$DISCOVER_FLAG"

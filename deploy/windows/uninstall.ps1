@@ -17,7 +17,8 @@ Write-Host "[1/4] 正在停止并卸载 InkCast-Redroid 安卓容器环境..."
 Write-Host "[2/4] 正在清理本地缓存、配对密钥与自动续装项..."
 foreach ($dir in @(
     (Join-Path $env:LOCALAPPDATA "InkCast"),
-    (Join-Path $env:APPDATA "InkCast")
+    (Join-Path $env:APPDATA "InkCast"),
+    (Join-Path $env:ProgramData "InkCast")
 )) {
     if ($dir -and (Test-Path $dir)) {
         Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
@@ -40,7 +41,7 @@ if (Test-Path $wslBakPath) {
 
 # 4. Remove Windows Firewall rules added by InkCast
 Write-Host "[4/4] 正在移除 InkCast 防火墙放行规则..."
-foreach ($name in @("InkCast-TCP-8766", "InkCast-UDP-8767")) {
+foreach ($name in @("InkCast-TCP-8766", "InkCast-UDP-8767", "InkCast-App")) {
     Remove-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue
 }
 

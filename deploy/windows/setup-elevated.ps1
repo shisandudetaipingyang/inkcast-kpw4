@@ -21,11 +21,56 @@ foreach ($feat in @("Microsoft-Windows-Subsystem-Linux", "VirtualMachinePlatform
         }
     }
 }
+# Ensure Windows Hypervisor launch is enabled (fixes 0x80370102 on laptops where VMware/anti-cheat disabled it)
+try {
+    $bcd = & bcdedit.exe /enum "{current}" 2>$null | Out-String
+    if ($bcd -and $bcd -match '(?i)hypervisorlaunchtype\s+off') {
+        & bcdedit.exe /set hypervisorlaunchtype auto 2>$null | Out-Null
+        $needReboot = $true
+    }
+} catch {}
 
-# 2. Configure %USERPROFILE%\.wslconfig with bundled BinderFS kernel (preserving existing user settings & backup)
+# 2. Copy BinderFS kernel to a guaranteed pure-ASCII path (WSL2 .wslconfig rejects non-ASCII/Chinese paths!)
+#    and configure %USERPROFILE%\.wslconfig with low-footprint RAM/CPU caps (preserving existing user settings).
+$asciiKernelDir = Join-Path $env:ProgramData "InkCast"
+if (-not (Test-Path $asciiKernelDir)) {
+    New-Item -Path $asciiKernelDir -ItemType Directory -Force | Out-Null
+}
+$asciiKernelPath = Join-Path $asciiKernelDir "bzImage-wsl2-binderfs"
+if (Test-Path $KernelPath) {
+    Copy-Item -Path $KernelPath -Destination $asciiKernelPath -Force
+}
+$effectiveKernel = if (Test-Path $asciiKernelPath) { $asciiKernelPath } else { $KernelPath }
+
 $wslCfgPath = Join-Path $env:USERPROFILE ".wslconfig"
 $wslBakPath = Join-Path $env:USERPROFILE ".wslconfig.inkcast-bak"
-$escapedKernel = $KernelPath.Replace("\", "\\")
+$escapedKernel = $effectiveKernel.Replace("\", "\\")
+
+$hostRamGb = 8
+try {
+    $cs = Get-CimInstance -ClassName Win32_ComputerSystem -ErrorAction SilentlyContinue
+    if ($cs -and $cs.TotalPhysicalMemory) {
+        $hostRamGb = [math]::Round($cs.TotalPhysicalMemory / 1GB)
+    }
+} catch {}
+$hostCores = [int]([Environment]::ProcessorCount)
+$wslMem = if ($hostRamGb -le 8) { "1536MB" } else { "2048MB" }
+$wslProcs = if ($hostCores -le 4) { "2" } else { "3" }
+
+$desiredWsl2 = [ordered]@{
+    "kernel"                = $escapedKernel
+    "memory"                = $wslMem
+    "processors"            = $wslProcs
+    "swap"                  = "512MB"
+    "localhostForwarding"   = "true"
+    "guiApplications"       = "false"
+    "pageReporting"         = "true"
+    "nestedVirtualization"  = "false"
+}
+$desiredExp = [ordered]@{
+    "autoMemoryReclaim"     = "gradual"
+    "sparseVhd"             = "true"
+}
 
 if (Test-Path $wslCfgPath) {
     if (-not (Test-Path $wslBakPath)) {
@@ -34,37 +79,83 @@ if (Test-Path $wslCfgPath) {
     $lines = Get-Content -Path $wslCfgPath -ErrorAction SilentlyContinue
     if ($null -eq $lines) { $lines = @() }
     $out = New-Object System.Collections.Generic.List[string]
-    $inWsl2 = $false
-    $wroteKernel = $false
+    $section = ""
     $sawWsl2 = $false
+    $sawExp = $false
+    $seenWsl2 = @{}
+    $seenExp = @{}
+
     foreach ($ln in $lines) {
         $trim = $ln.Trim()
         if ($trim -match '^\[(.+)\]$') {
-            if ($inWsl2 -and -not $wroteKernel) {
-                $out.Add("kernel=$escapedKernel")
-                $wroteKernel = $true
+            if ($section -eq "wsl2") {
+                foreach ($k in $desiredWsl2.Keys) {
+                    if (-not $seenWsl2.ContainsKey($k.ToLower())) {
+                        $out.Add("$k=$($desiredWsl2[$k])")
+                        $seenWsl2[$k.ToLower()] = $true
+                    }
+                }
+            } elseif ($section -eq "experimental") {
+                foreach ($k in $desiredExp.Keys) {
+                    if (-not $seenExp.ContainsKey($k.ToLower())) {
+                        $out.Add("$k=$($desiredExp[$k])")
+                        $seenExp[$k.ToLower()] = $true
+                    }
+                }
             }
-            $inWsl2 = ($Matches[1].ToLower() -eq "wsl2")
-            if ($inWsl2) { $sawWsl2 = $true }
+            $section = $Matches[1].ToLower()
+            if ($section -eq "wsl2") { $sawWsl2 = $true }
+            if ($section -eq "experimental") { $sawExp = $true }
             $out.Add($ln)
             continue
         }
-        if ($inWsl2 -and $trim -match '^(?i)kernel\s*=') {
-            if (-not $wroteKernel) {
-                $out.Add("kernel=$escapedKernel")
-                $wroteKernel = $true
+        if ($section -eq "wsl2" -and $trim -match '^([A-Za-z0-9_]+)\s*=') {
+            $keyLower = $Matches[1].ToLower()
+            if ($keyLower -eq "kernel") {
+                if (-not $seenWsl2.ContainsKey("kernel")) {
+                    $out.Add("kernel=$escapedKernel")
+                    $seenWsl2["kernel"] = $true
+                }
+                continue
             }
+            $seenWsl2[$keyLower] = $true
+            $out.Add($ln)
+            continue
+        }
+        if ($section -eq "experimental" -and $trim -match '^([A-Za-z0-9_]+)\s*=') {
+            $seenExp[$Matches[1].ToLower()] = $true
+            $out.Add($ln)
             continue
         }
         $out.Add($ln)
     }
+
+    if ($section -eq "wsl2") {
+        foreach ($k in $desiredWsl2.Keys) {
+            if (-not $seenWsl2.ContainsKey($k.ToLower())) {
+                $out.Add("$k=$($desiredWsl2[$k])")
+            }
+        }
+    } elseif ($section -eq "experimental") {
+        foreach ($k in $desiredExp.Keys) {
+            if (-not $seenExp.ContainsKey($k.ToLower())) {
+                $out.Add("$k=$($desiredExp[$k])")
+            }
+        }
+    }
     if (-not $sawWsl2) {
         $out.Add("")
         $out.Add("[wsl2]")
-        $out.Add("kernel=$escapedKernel")
-        $out.Add("localhostForwarding=true")
-    } elseif ($inWsl2 -and -not $wroteKernel) {
-        $out.Add("kernel=$escapedKernel")
+        foreach ($k in $desiredWsl2.Keys) {
+            $out.Add("$k=$($desiredWsl2[$k])")
+        }
+    }
+    if (-not $sawExp) {
+        $out.Add("")
+        $out.Add("[experimental]")
+        foreach ($k in $desiredExp.Keys) {
+            $out.Add("$k=$($desiredExp[$k])")
+        }
     }
     $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
     [System.IO.File]::WriteAllText($wslCfgPath, ($out -join "`r`n") + "`r`n", $utf8NoBom)
@@ -73,12 +164,22 @@ if (Test-Path $wslCfgPath) {
     $defaultCfg = @(
         "[wsl2]"
         "kernel=$escapedKernel"
+        "memory=$wslMem"
+        "processors=$wslProcs"
+        "swap=512MB"
         "localhostForwarding=true"
+        "guiApplications=false"
+        "pageReporting=true"
+        "nestedVirtualization=false"
+        ""
+        "[experimental]"
+        "autoMemoryReclaim=gradual"
+        "sparseVhd=true"
     ) -join "`r`n"
     [System.IO.File]::WriteAllText($wslCfgPath, $defaultCfg + "`r`n", $utf8NoBom)
 }
 
-# 3. Allow Kindle Wi-Fi connections through Windows Firewall (TCP 8766 + UDP 8767)
+# 3. Allow Kindle Wi-Fi connections through Windows Firewall (TCP 8766 + UDP 8767 + App, both Private & Public)
 foreach ($rule in @(
     @{ Name = "InkCast-TCP-8766"; Protocol = "TCP"; Port = 8766 },
     @{ Name = "InkCast-UDP-8767"; Protocol = "UDP"; Port = 8767 }
@@ -93,6 +194,18 @@ foreach ($rule in @(
             -LocalPort $rule.Port `
             -Profile Any | Out-Null
     }
+}
+if ($ResumeExe -and (Test-Path $ResumeExe)) {
+    $appRule = Get-NetFirewallRule -DisplayName "InkCast-App" -ErrorAction SilentlyContinue
+    if ($appRule) {
+        Remove-NetFirewallRule -DisplayName "InkCast-App" -ErrorAction SilentlyContinue
+    }
+    New-NetFirewallRule `
+        -DisplayName "InkCast-App" `
+        -Direction Inbound `
+        -Action Allow `
+        -Program $ResumeExe `
+        -Profile Any | Out-Null
 }
 
 # 4. Set WSL default version to 2 (best-effort; succeeds once WSL2 is active)

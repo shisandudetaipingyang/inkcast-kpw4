@@ -140,6 +140,7 @@ fn codec_name(c: Codec) -> &'static str {
     match c {
         Codec::Raw => "RAW",
         Codec::Lz4Block => "LZ4",
+        Codec::Lz4Compact => "LZ4C",
     }
 }
 
@@ -247,7 +248,7 @@ fn run_single_session(
     let hello = HelloPayload {
         panel_w: GRID_W,
         panel_h: GRID_H,
-        caps: 0x0000_0007,
+        caps: 0x0000_000F,
         client_nonce,
     };
     let hello_arr = hello.encode();

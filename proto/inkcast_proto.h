@@ -34,6 +34,7 @@ extern "C" {
 #define INKCAST_OFF_PAYLOAD_LEN 12u
 #define INKCAST_FLAG_KEYFRAME ((uint16_t)0x0001u)
 #define INKCAST_FLAG_RESERVED_MASK ((uint16_t)0xFFFEu)
+#define INKCAST_CAP_COMPACT_CODEC ((uint32_t)0x00000008u)
 
 #define INKCAST_HELLO_SIZE 24u
 #define INKCAST_CHALLENGE_SIZE 24u
@@ -68,7 +69,7 @@ typedef enum ink_msg_type {
 
 typedef enum ink_wfm { INK_WFM_DU = 1, INK_WFM_GC16 = 2, INK_WFM_A2 = 4, INK_WFM_GL16 = 5, INK_WFM_GLR16 = 6, INK_WFM_DU4 = 7 } ink_wfm;
 typedef enum ink_pixel_fmt { INK_PIXEL_Y1 = 1, INK_PIXEL_Y4 = 2, INK_PIXEL_Y8 = 3 } ink_pixel_fmt;
-typedef enum ink_codec { INK_CODEC_RAW = 0, INK_CODEC_LZ4_BLOCK = 1 } ink_codec;
+typedef enum ink_codec { INK_CODEC_RAW = 0, INK_CODEC_LZ4_BLOCK = 1, INK_CODEC_LZ4_COMPACT = 2 } ink_codec;
 typedef enum ink_ack_status { INK_ACK_OK = 0, INK_ACK_BUSY_DROPPED = 1, INK_ACK_DECODE_ERR = 2, INK_ACK_EPDC_ERR = 3, INK_ACK_NEED_KEYFRAME = 4 } ink_ack_status;
 typedef enum ink_welcome_status { INK_WELCOME_OK = 0, INK_WELCOME_BAD_AUTH = 1, INK_WELCOME_VER_MISMATCH = 2, INK_WELCOME_RATE_LIMITED = 3 } ink_welcome_status;
 typedef enum ink_touch_action { INK_TOUCH_DOWN = 0, INK_TOUCH_MOVE = 1, INK_TOUCH_UP = 2, INK_TOUCH_CANCEL = 3 } ink_touch_action;
@@ -126,7 +127,7 @@ static inline int ink_validate_frame_delta_meta(const uint8_t *p, size_t len, ui
     size_t rec_size;
     if (p == NULL || len < INKCAST_FRAME_DELTA_META_SIZE) return 0;
     pixel_fmt = p[5]; codec = p[6];
-    if (p[7] != 1u || (codec != INK_CODEC_RAW && codec != INK_CODEC_LZ4_BLOCK)) return 0;
+    if (p[7] != 1u || (codec != INK_CODEC_RAW && codec != INK_CODEC_LZ4_BLOCK && codec != INK_CODEC_LZ4_COMPACT)) return 0;
     if (p[4] != INK_WFM_DU && p[4] != INK_WFM_GC16 && p[4] != INK_WFM_A2 && p[4] != INK_WFM_GL16 && p[4] != INK_WFM_GLR16 && p[4] != INK_WFM_DU4) return 0;
     bx = ink_rd_u16(p + 8u); by = ink_rd_u16(p + 10u);
     bw = ink_rd_u16(p + 12u); bh = ink_rd_u16(p + 14u);
@@ -135,7 +136,13 @@ static inline int ink_validate_frame_delta_meta(const uint8_t *p, size_t len, ui
     if (tile_count > INKCAST_GRID_TILE_COUNT || reserved != 0u) return 0;
     rec_size = ink_tile_record_size(pixel_fmt);
     if (rec_size == 0u) return 0;
-    if (uncompressed_len != (uint32_t)tile_count * (uint32_t)rec_size || uncompressed_len > INKCAST_MAX_PAYLOAD) return 0;
+    if (codec == INK_CODEC_LZ4_COMPACT) {
+        uint32_t min_len = (uint32_t)tile_count * 3u;
+        uint32_t max_len = (uint32_t)tile_count * (uint32_t)(ink_tile_pixel_bytes(pixel_fmt) + 3u);
+        if (uncompressed_len < min_len || uncompressed_len > max_len || uncompressed_len > INKCAST_MAX_PAYLOAD) return 0;
+    } else {
+        if (uncompressed_len != (uint32_t)tile_count * (uint32_t)rec_size || uncompressed_len > INKCAST_MAX_PAYLOAD) return 0;
+    }
     if (frame_id_out != NULL) *frame_id_out = ink_rd_u32(p);
     if (pixel_fmt_out != NULL) *pixel_fmt_out = pixel_fmt;
     if (codec_out != NULL) *codec_out = codec;

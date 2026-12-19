@@ -115,6 +115,56 @@ static inline void unpack_y1_row32(const uint8_t src4[4], uint8_t dst32[32]) {
 #endif
 }
 
+static void apply_tile_pixels(uint8_t *shadow_y8, uint16_t tidx, uint8_t pixel_fmt,
+                              const uint8_t *pix) {
+    uint16_t x0 = g_tile_x0[tidx];
+    uint16_t y0 = g_tile_y0[tidx];
+    size_t valid_w = (size_t)(INKCAST_GRID_W - x0);
+    if (valid_w > 32u) valid_w = 32u;
+    size_t valid_h = (size_t)(INKCAST_GRID_H - y0);
+    if (valid_h > 32u) valid_h = 32u;
+    uint8_t row_tmp[32];
+
+    if (pixel_fmt == INK_PIXEL_Y4) {
+        for (size_t dy = 0u; dy < valid_h; ++dy) {
+            uint8_t *dst = shadow_y8 + (size_t)(y0 + dy) * INKCAST_GRID_W + x0;
+            if (valid_w == 32u) {
+                unpack_y4_row32(pix + dy * 16u, dst);
+            } else {
+                unpack_y4_row32(pix + dy * 16u, row_tmp);
+                memcpy(dst, row_tmp, valid_w);
+            }
+        }
+    } else if (pixel_fmt == INK_PIXEL_Y1) {
+        for (size_t dy = 0u; dy < valid_h; ++dy) {
+            uint8_t *dst = shadow_y8 + (size_t)(y0 + dy) * INKCAST_GRID_W + x0;
+            if (valid_w == 32u) {
+                unpack_y1_row32(pix + dy * 4u, dst);
+            } else {
+                unpack_y1_row32(pix + dy * 4u, row_tmp);
+                memcpy(dst, row_tmp, valid_w);
+            }
+        }
+    } else if (pixel_fmt == INK_PIXEL_Y8) {
+        for (size_t dy = 0u; dy < valid_h; ++dy) {
+            uint8_t *dst = shadow_y8 + (size_t)(y0 + dy) * INKCAST_GRID_W + x0;
+            memcpy(dst, pix + dy * 32u, valid_w);
+        }
+    }
+}
+
+static void apply_tile_solid(uint8_t *shadow_y8, uint16_t tidx, uint8_t fill) {
+    uint16_t x0 = g_tile_x0[tidx];
+    uint16_t y0 = g_tile_y0[tidx];
+    size_t valid_w = (size_t)(INKCAST_GRID_W - x0);
+    if (valid_w > 32u) valid_w = 32u;
+    size_t valid_h = (size_t)(INKCAST_GRID_H - y0);
+    if (valid_h > 32u) valid_h = 32u;
+    for (size_t dy = 0u; dy < valid_h; ++dy) {
+        memset(shadow_y8 + (size_t)(y0 + dy) * INKCAST_GRID_W + x0, fill, valid_w);
+    }
+}
+
 int ink_decode_frame_delta(const uint8_t *payload, size_t payload_len,
                            uint8_t *shadow_y8,
                            uint8_t *scratch_raw, size_t scratch_cap,
@@ -137,8 +187,66 @@ int ink_decode_frame_delta(const uint8_t *payload, size_t payload_len,
 
     const uint8_t *body = payload + INKCAST_FRAME_DELTA_META_SIZE;
     size_t body_len = payload_len - INKCAST_FRAME_DELTA_META_SIZE;
-    const uint8_t *raw = NULL;
 
+    if (codec == INK_CODEC_LZ4_COMPACT) {
+        if (ink_lz4_decompress_exact(body, body_len, scratch_raw, (size_t)uncompressed_len) != 0) {
+            return -5;
+        }
+        size_t hdr_bytes = (size_t)tile_count * 3u;
+        size_t pix_bytes = ink_tile_pixel_bytes(pixel_fmt);
+        size_t row_bytes = (pixel_fmt == INK_PIXEL_Y1) ? 4u : ((pixel_fmt == INK_PIXEL_Y4) ? 16u : 32u);
+        if (hdr_bytes > (size_t)uncompressed_len || pix_bytes == 0u) return -7;
+
+        /* Pass 1: Strict validation (no duplicate/out-of-range tiles, valid modes, exact length) */
+        uint64_t seen[25] = { 0u };
+        size_t mixed_count = 0u;
+        for (uint16_t i = 0u; i < tile_count; ++i) {
+            const uint8_t *ent = scratch_raw + (size_t)i * 3u;
+            uint16_t tidx = ink_rd_u16(ent);
+            uint8_t mode = ent[2];
+            if (tidx >= INKCAST_GRID_TILE_COUNT) return -7;
+            uint64_t bit = UINT64_C(1) << (tidx & 63u);
+            if ((seen[tidx >> 6] & bit) != 0u) return -7;
+            seen[tidx >> 6] |= bit;
+            if (mode == 0x00u || mode == 0x01u || mode == 0x02u) {
+                mixed_count++;
+            } else if (mode != 0x80u && mode != 0x81u) {
+                return -7;
+            }
+        }
+        if (hdr_bytes + mixed_count * pix_bytes != (size_t)uncompressed_len) return -7;
+
+        /* Pass 2: Apply solid fills & reverse row-XOR filter on mixed tiles */
+        const uint8_t *pix_cursor = scratch_raw + hdr_bytes;
+        uint8_t dec_tile[1024];
+        for (uint16_t i = 0u; i < tile_count; ++i) {
+            const uint8_t *ent = scratch_raw + (size_t)i * 3u;
+            uint16_t tidx = ink_rd_u16(ent);
+            uint8_t mode = ent[2];
+            ink_tile_mask_set(out_dirty, tidx);
+            if (mode == 0x80u) {
+                apply_tile_solid(shadow_y8, tidx, 0xFFu);
+            } else if (mode == 0x81u) {
+                apply_tile_solid(shadow_y8, tidx, 0x00u);
+            } else if (mode == 0x00u) {
+                apply_tile_pixels(shadow_y8, tidx, pixel_fmt, pix_cursor);
+                pix_cursor += pix_bytes;
+            } else {
+                size_t stride = (mode == 0x01u) ? row_bytes : (row_bytes << 2);
+                memcpy(dec_tile, pix_cursor, pix_bytes);
+                pix_cursor += pix_bytes;
+                for (size_t k = stride; k < pix_bytes; ++k) {
+                    dec_tile[k] ^= dec_tile[k - stride];
+                }
+                apply_tile_pixels(shadow_y8, tidx, pixel_fmt, dec_tile);
+            }
+        }
+        if (out_frame_id) *out_frame_id = frame_id;
+        if (out_wfm) *out_wfm = payload[4];
+        return 0;
+    }
+
+    const uint8_t *raw = NULL;
     if (codec == INK_CODEC_RAW) {
         if (body_len != (size_t)uncompressed_len) return -4;
         raw = body;
@@ -157,47 +265,11 @@ int ink_decode_frame_delta(const uint8_t *payload, size_t payload_len,
     }
 
     size_t rec_size = ink_tile_record_size(pixel_fmt);
-    uint8_t row_tmp[32];
-
     for (uint16_t i = 0u; i < tile_count; ++i) {
         const uint8_t *rec = raw + (size_t)i * rec_size;
         uint16_t tidx = ink_rd_u16(rec);
-        const uint8_t *pix = rec + 2u;
-        uint16_t x0 = g_tile_x0[tidx];
-        uint16_t y0 = g_tile_y0[tidx];
-        size_t valid_w = (size_t)(INKCAST_GRID_W - x0);
-        if (valid_w > 32u) valid_w = 32u;
-        size_t valid_h = (size_t)(INKCAST_GRID_H - y0);
-        if (valid_h > 32u) valid_h = 32u;
-
         ink_tile_mask_set(out_dirty, tidx);
-
-        if (pixel_fmt == INK_PIXEL_Y4) {
-            for (size_t dy = 0u; dy < valid_h; ++dy) {
-                uint8_t *dst = shadow_y8 + (size_t)(y0 + dy) * INKCAST_GRID_W + x0;
-                if (valid_w == 32u) {
-                    unpack_y4_row32(pix + dy * 16u, dst);
-                } else {
-                    unpack_y4_row32(pix + dy * 16u, row_tmp);
-                    memcpy(dst, row_tmp, valid_w);
-                }
-            }
-        } else if (pixel_fmt == INK_PIXEL_Y1) {
-            for (size_t dy = 0u; dy < valid_h; ++dy) {
-                uint8_t *dst = shadow_y8 + (size_t)(y0 + dy) * INKCAST_GRID_W + x0;
-                if (valid_w == 32u) {
-                    unpack_y1_row32(pix + dy * 4u, dst);
-                } else {
-                    unpack_y1_row32(pix + dy * 4u, row_tmp);
-                    memcpy(dst, row_tmp, valid_w);
-                }
-            }
-        } else if (pixel_fmt == INK_PIXEL_Y8) {
-            for (size_t dy = 0u; dy < valid_h; ++dy) {
-                uint8_t *dst = shadow_y8 + (size_t)(y0 + dy) * INKCAST_GRID_W + x0;
-                memcpy(dst, pix + dy * 32u, valid_w);
-            }
-        }
+        apply_tile_pixels(shadow_y8, tidx, pixel_fmt, rec + 2u);
     }
 
     if (out_frame_id) *out_frame_id = frame_id;

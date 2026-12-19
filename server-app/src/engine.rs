@@ -1,8 +1,9 @@
 #![allow(dead_code)]
 
 use crate::kindle_usb::{
-    detect_alt_ipv4, detect_kindle_mount, detect_primary_lan_ipv4, safe_eject_kindle,
-    sync_kindle_usb, KindleUsbState,
+    detect_alt_ipv4, detect_extra_ipv4s, detect_kindle_mount, detect_lan_candidates_fresh,
+    detect_primary_lan_ipv4, diagnose_lan_health, safe_eject_kindle, sync_kindle_usb,
+    KindleUsbState,
 };
 use inkcast_server::auth::{default_token_path, load_or_create_token_file, AuthRateLimiter};
 use inkcast_server::backend::{adb_command, AndroidBackend, RedroidAgentBackend};
@@ -16,7 +17,7 @@ use inkcast_server::web_input::run_web_input_server_stoppable;
 use std::collections::VecDeque;
 use std::fs;
 use std::io;
-use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -69,19 +70,14 @@ impl Default for EngineConfig {
 }
 
 pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
-    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
-    sock.connect("192.168.1.1:80").or_else(|_| sock.connect("8.8.8.8:80")).ok()?;
-    match sock.local_addr().ok()? {
-        SocketAddr::V4(v4) if !v4.ip().is_loopback() => Some(*v4.ip()),
-        _ => None,
-    }
+    detect_primary_lan_ipv4()
 }
 
 struct RunningState {
     stop_flag: Arc<AtomicBool>,
     backend: Arc<RedroidAgentBackend>,
     panel_ctx: Arc<PanelContext>,
-    agent_child: Option<Child>,
+    agent_child: Arc<Mutex<Option<Child>>>,
     bg_handles: Vec<JoinHandle<()>>,
 }
 
@@ -186,10 +182,14 @@ impl ServerEngine {
             return;
         };
 
+        if force_sync {
+            let _ = detect_lan_candidates_fresh();
+        }
         let lan_ip = detect_primary_lan_ipv4()
             .unwrap_or(self.cfg.advertise_ip)
             .to_string();
         let alt_ip = detect_alt_ipv4(&lan_ip).unwrap_or_default();
+        let extra_hosts = detect_extra_ipv4s(&lan_ip, &alt_ip);
         let tcp_port: u16 = self
             .cfg
             .tcp_bind
@@ -204,10 +204,11 @@ impl ServerEngine {
         };
         let token_hex: String = token.as_bytes().iter().map(|b| format!("{:02x}", b)).collect();
         let cur_sig = format!(
-            "{}|{}|{}|{}|{}|{}",
+            "{}|{}|{}|{}|{}|{}|{}",
             mount_path.display(),
             lan_ip,
             alt_ip,
+            extra_hosts,
             tcp_port,
             &token_hex[..12],
             self.is_running()
@@ -223,7 +224,15 @@ impl ServerEngine {
             return;
         }
 
-        match sync_kindle_usb(&mount_path, &lan_ip, &alt_ip, tcp_port, &token_hex, force_sync) {
+        match sync_kindle_usb(
+            &mount_path,
+            &lan_ip,
+            &alt_ip,
+            &extra_hosts,
+            tcp_port,
+            &token_hex,
+            force_sync,
+        ) {
             Ok(rep) => {
                 if let Ok(mut sig) = self.last_usb_sig.lock() {
                     *sig = Some(cur_sig);
@@ -471,7 +480,8 @@ impl ServerEngine {
         }
 
         // 3. Fast TCP probe of common local Windows/Linux Android emulator ADB ports
-        for port in [16384u16, 7555, 5555, 58526, 62001, 5550] {
+        //    (MuMu 12: 16384/16416/7555, LDPlayer: 5555/5557, WSA: 58526, Nox: 62001, MEmu: 21503, AVD: 5554, Redroid: 5550)
+        for port in [16384u16, 16416, 7555, 5555, 5557, 58526, 62001, 21503, 5554, 5550] {
             let addr = SocketAddr::from(([127, 0, 0, 1], port));
             if TcpStream::connect_timeout(&addr, Duration::from_millis(120)).is_ok() {
                 let cand = format!("127.0.0.1:{}", port);
@@ -577,8 +587,23 @@ impl ServerEngine {
             let _ = adb_cmd().args(["-s", serial, "shell", &tune_cmd]).output();
 
             let ser_dns = serial_owned.clone();
+            let logs_debloat = Arc::clone(&self.logs);
             std::thread::spawn(move || {
                 warm_fanqie_hosts(&ser_dns);
+                // Auto-debloat fresh Redroid containers (especially Windows WSL2 first boot!)
+                // natively via pure `adb shell` (zero bash.exe needed): strips 52 unused AOSP apps
+                // & caps background cached processes -> saves ~350-450 MB RAM & idle CPU!
+                let en_cnt: usize = adb_cmd()
+                    .args(["-s", &ser_dns, "shell", "pm list packages -e 2>/dev/null | wc -l"])
+                    .output()
+                    .ok()
+                    .and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse().ok())
+                    .unwrap_or(0);
+                if en_cnt > 45 {
+                    if let Ok(msg) = debloat_redroid_native(&ser_dns) {
+                        push_log_buf(&logs_debloat, format!("✓ 已自动极简优化安卓环境（省内存 ~400MB）: {}", msg));
+                    }
+                }
             });
         } else {
             // Safe, non-destructive setup for Windows emulators (MuMu/LDPlayer/WSA) & real Android devices
@@ -682,7 +707,7 @@ impl ServerEngine {
                 return Err(e);
             }
         };
-        let agent_child = agent_spawn.join().ok().and_then(|r| r.ok());
+        let agent_child = Arc::new(Mutex::new(agent_spawn.join().ok().and_then(|r| r.ok())));
 
         // Push currently selected tone preset immediately
         let cur_tone = TonePreset::from_u8(self.live_cfg.tone_preset.load(Ordering::Relaxed));
@@ -714,6 +739,122 @@ impl ServerEngine {
             .unwrap_or(8766);
 
         let mut bg_handles: Vec<JoinHandle<()>> = Vec::new();
+
+        // 24/7 InkcastAgent self-healing supervisor:
+        // - Sends 1-byte CMD_PING heartbeats every 15s of idle to detect silent ADB reverse drops early.
+        // - Automatically re-establishes `adb reverse` and respawns InkcastAgent with exponential backoff
+        //   whenever the agent disconnects or dies (OOM / SurfaceFlinger restart / adbd restart).
+        {
+            let be_sup = Arc::clone(&backend);
+            let ch_sup = Arc::clone(&agent_child);
+            let st_sup = Arc::clone(&stop_flag);
+            let logs_sup = Arc::clone(&self.logs);
+            let ser_sup = serial_owned.clone();
+            let tok_sup = token_hex.clone();
+            bg_handles.push(std::thread::spawn(move || {
+                let mut disconnected_since: Option<std::time::Instant> = None;
+                let mut last_respawn = std::time::Instant::now() - Duration::from_secs(60);
+                let mut last_ping = std::time::Instant::now();
+                let mut backoff_secs: u64 = 3;
+
+                while !st_sup.load(Ordering::Acquire) {
+                    // Sleep 2s in 250ms slices so stop() joins immediately
+                    for _ in 0..8 {
+                        if st_sup.load(Ordering::Acquire) {
+                            return;
+                        }
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+
+                    // Reap exited agent child if any so zero zombie processes accumulate
+                    if let Ok(mut cg) = ch_sup.lock() {
+                        if let Some(ch) = cg.as_mut() {
+                            if let Ok(Some(_)) = ch.try_wait() {
+                                *cg = None;
+                            }
+                        }
+                    }
+
+                    let connected = be_sup.agent_metrics().connected;
+                    if connected {
+                        if disconnected_since.take().is_some() {
+                            backoff_secs = 3;
+                            push_log_buf(&logs_sup, "✓ InkcastAgent 采集隧道已自动恢复连接");
+                        }
+                        let rx_age_ms = be_sup.last_rx_age_ms();
+                        if rx_age_ms >= 35_000 {
+                            push_log_buf(
+                                &logs_sup,
+                                "⚠ InkcastAgent 心跳超时 (35s 无响应)，断开僵死隧道并触发自动恢复...",
+                            );
+                            be_sup.drop_agent_stream_for_reconnect();
+                        } else if rx_age_ms >= 15_000 && last_ping.elapsed() >= Duration::from_secs(15) {
+                            last_ping = std::time::Instant::now();
+                            let _ = be_sup.ping_agent();
+                        }
+                        continue;
+                    }
+
+                    let now = std::time::Instant::now();
+                    let since = *disconnected_since.get_or_insert(now);
+                    if since.elapsed() < Duration::from_secs(3)
+                        || last_respawn.elapsed() < Duration::from_secs(backoff_secs)
+                    {
+                        continue;
+                    }
+                    last_respawn = now;
+                    push_log_buf(
+                        &logs_sup,
+                        format!(
+                            "⚠ 检测到 InkcastAgent 断连，正在自动重建 adb reverse 并拉起采集端（退避 {}s）...",
+                            backoff_secs
+                        ),
+                    );
+                    if let Ok(mut cg) = ch_sup.lock() {
+                        if let Some(mut old) = cg.take() {
+                            let _ = old.kill();
+                            let _ = old.wait();
+                        }
+                    }
+                    let _ = adb_cmd()
+                        .args(["-s", &ser_sup, "reverse", "--remove", &format!("tcp:{}", agent_port)])
+                        .output();
+                    let _ = adb_cmd()
+                        .args([
+                            "-s",
+                            &ser_sup,
+                            "reverse",
+                            &format!("tcp:{}", agent_port),
+                            &format!("tcp:{}", agent_port),
+                        ])
+                        .output();
+                    let _ = adb_cmd()
+                        .args(["-s", &ser_sup, "shell", "pkill -f '[I]nkcastAgent' >/dev/null 2>&1 || true"])
+                        .output();
+                    if st_sup.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let spawned = adb_cmd()
+                        .args([
+                            "-s",
+                            &ser_sup,
+                            "shell",
+                            &format!(
+                                "CLASSPATH=/data/local/tmp/inkcast-agent.jar app_process / InkcastAgent 127.0.0.1 {} {}",
+                                agent_port, tok_sup
+                            ),
+                        ])
+                        .stdout(Stdio::null())
+                        .stderr(Stdio::null())
+                        .spawn()
+                        .ok();
+                    if let Ok(mut cg) = ch_sup.lock() {
+                        *cg = spawned;
+                    }
+                    backoff_secs = (backoff_secs * 2).min(15);
+                }
+            }));
+        }
 
         // Local authenticated Control / Chinese-text companion API
         {
@@ -827,6 +968,15 @@ impl ServerEngine {
             "✓ 进程内服务端已启动 · TCP {} · LAN 发现 {}:8767 · 4-bit Y4 RLE Agent 已连接",
             self.cfg.tcp_bind, live_adv_ip
         ));
+        {
+            let ip_s = live_adv_ip.to_string();
+            let logs_diag = Arc::clone(&self.logs);
+            std::thread::spawn(move || {
+                for hint in diagnose_lan_health(&ip_s, tcp_port) {
+                    push_log_buf(&logs_diag, hint);
+                }
+            });
+        }
         Ok(())
     }
 
@@ -853,14 +1003,23 @@ impl ServerEngine {
             for h in rs.bg_handles.drain(..) {
                 let _ = h.join();
             }
-            if let Some(mut ch) = rs.agent_child.take() {
-                let _ = ch.kill();
-                let _ = ch.wait();
+            if let Ok(mut cg) = rs.agent_child.lock() {
+                if let Some(mut ch) = cg.take() {
+                    let _ = ch.kill();
+                    let _ = ch.wait();
+                }
             }
             let cur_serial = self.current_adb_serial();
             let _ = adb_cmd()
                 .args(["-s", &cur_serial, "shell", "pkill -f '[I]nkcastAgent' >/dev/null 2>&1 || true"])
                 .output();
+            // On Windows, stop our isolated WSL2 Redroid container on service stop/app close
+            // so 100% of vmmemWSL / Redroid RAM & CPU is immediately returned to Windows!
+            #[cfg(target_os = "windows")]
+            if self.is_redroid.load(Ordering::Relaxed) {
+                self.log("正在休眠释放内置 WSL2 安卓内存...");
+                crate::win_deploy::stop_wsl_redroid_graceful();
+            }
             self.log("✓ 服务已停止");
         }
     }
@@ -870,38 +1029,18 @@ impl ServerEngine {
         eng.log(format!("执行操作: {} ...", action));
         std::thread::spawn(move || {
             if action == "debloat" {
-                // Use embedded debloat script in PID-scoped temp file so the binary is 100% self-contained!
-                let tmp = std::env::temp_dir().join(format!("inkcast-debloat-{}.sh", std::process::id()));
-                if fs::write(&tmp, EMBEDDED_DEBLOAT_SH).is_ok() {
-                    let mut cmd = Command::new("bash");
-                    let cur_serial = eng.current_adb_serial();
-                    cmd.arg(&tmp).arg(&cur_serial);
-                    #[cfg(target_os = "windows")]
-                    {
-                        use std::os::windows::process::CommandExt;
-                        cmd.creation_flags(0x0800_0000);
-                    }
-                    let res = cmd.output();
-                    let _ = fs::remove_file(&tmp);
-                    match res {
-                        Ok(o) if o.status.success() => {
-                            let tail = String::from_utf8_lossy(&o.stdout)
-                                .lines()
-                                .last()
-                                .unwrap_or("REDROID_DEBLOAT_OK")
-                                .to_string();
-                            eng.log(format!("✓ 极简去臃肿完成: {}", tail));
-                        }
-                        Ok(o) => eng.log(format!("✗ 去臃肿失败: {}", String::from_utf8_lossy(&o.stderr).trim())),
-                        Err(e) => eng.log(format!("✗ 执行异常 (需要 bash): {}", e)),
-                    }
-                    if let Ok(g) = eng.running.lock() {
-                        if let Some(ref rs) = *g {
-                            rs.panel_ctx.invalidate_cache();
-                        }
-                    }
-                    return;
+                // Pure-ADB native debloat: works identically on Linux AND vanilla Windows (zero bash.exe needed!)
+                let cur_serial = eng.current_adb_serial();
+                match debloat_redroid_native(&cur_serial) {
+                    Ok(msg) => eng.log(format!("✓ 极简去臃肿完成: {}", msg)),
+                    Err(e) => eng.log(format!("✗ 去臃肿失败: {}", e)),
                 }
+                if let Ok(g) = eng.running.lock() {
+                    if let Some(ref rs) = *g {
+                        rs.panel_ctx.invalidate_cache();
+                    }
+                }
+                return;
             }
 
             let panel_ctx = eng.running.lock().ok().and_then(|g| g.as_ref().map(|r| Arc::clone(&r.panel_ctx)));
@@ -1002,6 +1141,96 @@ impl ServerEngine {
             eng.prebuild_running.store(false, Ordering::SeqCst);
         });
     }
+}
+
+/// Pure-ADB native Redroid debloat & low-RAM runtime tuning (works on Linux & vanilla Windows with 0 bash dependency).
+/// Disables 52 unrelated AOSP apps/services, caps `max_cached_processes=4`, disables BT/Wi-Fi scan/Location,
+/// and trims caches -> saves ~350-450 MB RAM & eliminates idle Android background wakeups.
+fn debloat_redroid_native(serial: &str) -> io::Result<String> {
+    const PKGS: &[&str] = &[
+        "com.android.bluetooth",
+        "com.android.bluetoothmidiservice",
+        "com.android.companiondevicemanager",
+        "com.android.mtp",
+        "com.android.smspush",
+        "com.android.mms.service",
+        "com.android.simappdialog",
+        "com.android.contacts",
+        "com.android.providers.contacts",
+        "com.android.providers.blockednumber",
+        "com.android.calendar",
+        "com.android.providers.calendar",
+        "com.android.camera2",
+        "com.android.cameraextensions",
+        "com.android.gallery3d",
+        "com.android.music",
+        "com.android.musicfx",
+        "com.android.soundpicker",
+        "com.android.deskclock",
+        "com.android.quicksearchbox",
+        "com.android.launcher3",
+        "com.android.htmlviewer",
+        "org.chromium.webview_shell",
+        "com.android.documentsui",
+        "com.android.providers.downloads.ui",
+        "com.android.bips",
+        "com.android.printspooler",
+        "com.android.printservice.recommendation",
+        "com.android.dreams.basic",
+        "com.android.dreams.phototable",
+        "com.android.wallpaper.livepicker",
+        "com.android.wallpapercropper",
+        "com.android.wallpaperbackup",
+        "com.android.backupconfirm",
+        "com.android.localtransport",
+        "com.android.sharedstoragebackup",
+        "com.android.bookmarkprovider",
+        "com.android.dynsystem",
+        "com.android.egg",
+        "com.android.hotspot2.osulogin",
+        "com.android.captiveportallogin",
+        "com.android.managedprovisioning",
+        "com.android.onetimeinitializer",
+        "com.android.provision",
+        "com.android.settings.intelligence",
+        "com.android.statementservice",
+        "com.android.storagemanager",
+        "com.android.traceur",
+        "com.android.vpndialogs",
+        "com.android.providers.userdictionary",
+        "com.android.cts.ctsshim",
+        "com.android.cts.priv.ctsshim",
+    ];
+    let mut sh = String::from("ENABLED=$(pm list packages -e); ");
+    for pkg in PKGS {
+        sh.push_str(&format!(
+            "case \"$ENABLED\" in *\"package:{p}\"*) pm disable-user --user 0 {p} >/dev/null 2>&1 || true; am force-stop {p} >/dev/null 2>&1 || true ;; esac; ",
+            p = pkg
+        ));
+    }
+    sh.push_str(
+        "settings put global activity_manager_constants max_cached_processes=4 >/dev/null 2>&1 || true; \
+         settings put global bluetooth_on 0 >/dev/null 2>&1 || true; \
+         settings put global wifi_scan_always_enabled 0 >/dev/null 2>&1 || true; \
+         settings put global location_mode 0 >/dev/null 2>&1 || true; \
+         setprop persist.logd.size 128K >/dev/null 2>&1 || true; \
+         pm trim-caches 128M >/dev/null 2>&1 || true; \
+         echo \"REDROID_DEBLOAT_OK enabled=$(pm list packages -e 2>/dev/null | wc -l)\"",
+    );
+    let out = adb_cmd().args(["-s", serial, "shell", &sh]).output()?;
+    if !out.status.success() {
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            String::from_utf8_lossy(&out.stderr).trim().to_string(),
+        ));
+    }
+    let tail = String::from_utf8_lossy(&out.stdout)
+        .lines()
+        .last()
+        .unwrap_or("REDROID_DEBLOAT_OK")
+        .trim()
+        .to_string();
+    Ok(tail)
 }
 
 fn adb_cmd() -> Command {

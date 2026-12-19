@@ -26,6 +26,7 @@ typedef struct {
     int     frontlight;        /* 0..24 */
     int     frontlight_max;    /* sysfs max_brightness (default 240) */
     int     frontlight_synced; /* 1 once read from sysfs */
+    char    bl_path[304];      /* auto-discovered /sys/class/backlight/<dev>/brightness */
     uint8_t saved_top[1072 * INK_HUD_HEIGHT];
 } ink_hud_t;
 

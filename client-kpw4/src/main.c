@@ -113,9 +113,58 @@ static void send_key_cmd(ink_net_t *net, uint8_t cmd, uint8_t arg) {
     (void)ink_net_send_msg(net, INK_MSG_KEY_CMD, 0u, p, sizeof(p));
 }
 
+static void add_host_candidate(char list[][64], size_t *count, size_t cap, const char *ip) {
+    if (!ip || ip[0] == '\0' || *count >= cap) return;
+    for (size_t i = 0u; i < *count; ++i) {
+        if (strcmp(list[i], ip) == 0) return;
+    }
+    snprintf(list[*count], 64u, "%s", ip);
+    (*count)++;
+}
+
+static void add_csv_candidates(char list[][64], size_t *count, size_t cap, const char *csv) {
+    if (!csv || csv[0] == '\0') return;
+    const char *p = csv;
+    while (*p != '\0' && *count < cap) {
+        while (*p == ',' || *p == ' ' || *p == '\t') p++;
+        if (*p == '\0') break;
+        char item[64];
+        size_t len = 0u;
+        while (*p != '\0' && *p != ',' && *p != ' ' && *p != '\t') {
+            if (len + 1u < sizeof(item)) item[len++] = *p;
+            p++;
+        }
+        item[len] = '\0';
+        if (len > 0u) add_host_candidate(list, count, cap, item);
+    }
+}
+
+static void save_last_good_host(const char *ip) {
+    if (!ip || ip[0] == '\0') return;
+    FILE *fp = fopen("/var/tmp/inkcast-run/last_good_host", "w");
+    if (fp) {
+        fprintf(fp, "%s\n", ip);
+        fclose(fp);
+    }
+}
+
+static void load_last_good_host(char out[64]) {
+    out[0] = '\0';
+    FILE *fp = fopen("/var/tmp/inkcast-run/last_good_host", "r");
+    if (!fp) return;
+    if (fgets(out, 64, fp)) {
+        size_t n = strlen(out);
+        while (n > 0u && (out[n - 1u] == '\n' || out[n - 1u] == '\r' || out[n - 1u] == ' ')) {
+            out[--n] = '\0';
+        }
+    }
+    fclose(fp);
+}
+
 int main(int argc, char **argv) {
     const char *host = "";
     const char *alt_host = "";
+    const char *extra_hosts = "";
     uint16_t port = 8766u;
     const char *token_hex = NULL;
     const char *snap_path = "/var/local/inkcast/last_frame.rle";
@@ -128,6 +177,7 @@ int main(int argc, char **argv) {
     for (int i = 1; i < argc; ++i) {
         if (strcmp(argv[i], "--host") == 0 && i + 1 < argc) host = argv[++i];
         else if (strcmp(argv[i], "--alt-host") == 0 && i + 1 < argc) alt_host = argv[++i];
+        else if (strcmp(argv[i], "--extra-hosts") == 0 && i + 1 < argc) extra_hosts = argv[++i];
         else if (strcmp(argv[i], "--port") == 0 && i + 1 < argc) port = (uint16_t)atoi(argv[++i]);
         else if (strcmp(argv[i], "--token-hex") == 0 && i + 1 < argc) token_hex = argv[++i];
         else if (strcmp(argv[i], "--snapshot") == 0 && i + 1 < argc) snap_path = argv[++i];
@@ -204,16 +254,31 @@ int main(int argc, char **argv) {
         fflush(stderr);
     }
 
+    /* Build prioritized multi-path candidate table (last-good -> primary -> alt -> extra/hotspot/USBNet) */
+    char candidates[12][64];
+    size_t cand_count = 0u;
+    if (sim_turns == 0) {
+        char cached_host[64];
+        load_last_good_host(cached_host);
+        add_host_candidate(candidates, &cand_count, 12u, cached_host);
+    }
+    add_host_candidate(candidates, &cand_count, 12u, host);
+    add_host_candidate(candidates, &cand_count, 12u, alt_host);
+    add_csv_candidates(candidates, &cand_count, 12u, extra_hosts);
+
     char resolved_host[64];
-    snprintf(resolved_host, sizeof(resolved_host), "%s", host);
+    snprintf(resolved_host, sizeof(resolved_host), "%s",
+             (cand_count > 0u) ? candidates[0] : host);
     if (discover || resolved_host[0] == '\0') {
-        if (ink_discover_lan(token, resolved_host, &port, 2000) != 0) {
-            if (resolved_host[0] == '\0') {
-                fprintf(stderr, "inkcast-kpw4: LAN discovery failed and no --host fallback\n");
+        if (ink_discover_lan(token, resolved_host, &port, 1600) != 0) {
+            if (resolved_host[0] == '\0' &&
+                ink_scan_lan_server(token, port, host, resolved_host) != 0) {
+                fprintf(stderr, "inkcast-kpw4: LAN discovery & subnet scan failed and no --host fallback\n");
                 return 5;
             }
         }
     }
+    size_t cand_idx = 0u;
 
     ink_hud_t hud;
     ink_hud_init(&hud);
@@ -240,28 +305,48 @@ int main(int argc, char **argv) {
 
     while (!g_stop) {
         if (net.fd < 0) {
-            if (ink_net_connect_and_auth(&net, resolved_host, port, token) != 0) {
+            int conn_rc = ink_net_connect_and_auth(&net, resolved_host, port, token);
+            if (conn_rc != 0) {
                 if (sim_turns > 0) {
                     fprintf(stderr, "inkcast-kpw4: auth/connect failed in sim mode\n");
                     return 6;
                 }
                 fail_streak++;
-                /* Dual-band / DHCP fallback: alternate between primary host, alt-host, and UDP LAN discovery */
-                if ((fail_streak % 3) == 1 && alt_host[0] != '\0') {
-                    if (strcmp(resolved_host, host) == 0) {
-                        snprintf(resolved_host, sizeof(resolved_host), "%s", alt_host);
-                    } else if (host[0] != '\0') {
-                        snprintf(resolved_host, sizeof(resolved_host), "%s", host);
-                    }
-                } else if ((fail_streak % 3) == 2) {
+                if (!dry_run && (fail_streak <= 4 || (fail_streak & 3) == 0)) {
+                    fprintf(stderr, "inkcast-net: connect %s:%u failed err=%d (attempt=%d)\n",
+                            resolved_host, (unsigned)port, conn_rc, fail_streak);
+                    fflush(stderr);
+                }
+                /* 5-Tier LAN Failsafe Ladder (IDIV-free):
+                 * - Tiers 1-2: Cycle all configured/cached/hotspot/USBNet candidate IPs
+                 * - Tier 3: Dual-burst subnet + global UDP 8767 LAN discovery
+                 * - Tier 4: Zero-broadcast ARP + parallel /24 subnet TCP scan (defeats UDP block, DHCP drift, clock skew) */
+                cand_idx++;
+                if (cand_idx < cand_count) {
+                    snprintf(resolved_host, sizeof(resolved_host), "%s", candidates[cand_idx]);
+                } else if (cand_idx == cand_count) {
                     char disc_host[64] = {0};
                     uint16_t disc_port = port;
-                    if (ink_discover_lan(token, disc_host, &disc_port, 900) == 0 && disc_host[0] != '\0') {
+                    if (ink_discover_lan(token, disc_host, &disc_port, 1000) == 0 && disc_host[0] != '\0') {
                         snprintf(resolved_host, sizeof(resolved_host), "%s", disc_host);
                         port = disc_port;
-                    } else if (host[0] != '\0') {
-                        snprintf(resolved_host, sizeof(resolved_host), "%s", host);
+                        add_host_candidate(candidates, &cand_count, 12u, disc_host);
+                    } else {
+                        /* Proceed straight to Tier 4 subnet scan on next cycle */
+                        if (cand_count > 0u) snprintf(resolved_host, sizeof(resolved_host), "%s", candidates[0]);
                     }
+                } else {
+                    char scan_host[64] = {0};
+                    if (ink_scan_lan_server(token, port, host, scan_host) == 0 && scan_host[0] != '\0') {
+                        fprintf(stderr, "inkcast-net: subnet scan located server at %s:%u\n",
+                                scan_host, (unsigned)port);
+                        fflush(stderr);
+                        snprintf(resolved_host, sizeof(resolved_host), "%s", scan_host);
+                        add_host_candidate(candidates, &cand_count, 12u, scan_host);
+                    } else if (cand_count > 0u) {
+                        snprintf(resolved_host, sizeof(resolved_host), "%s", candidates[0]);
+                    }
+                    cand_idx = 0u;
                 }
                 /* Keep touchscreen HUD responsive while reconnecting so user can always swipe down -> EXIT */
                 if (has_touch) {
@@ -302,8 +387,12 @@ int main(int argc, char **argv) {
             }
             backoff_ms = 200;
             fail_streak = 0;
+            cand_idx = 0u;
             last_rx_ns = ink_now_ns();
             ping_sent_ns = 0ULL;
+            if (!dry_run && sim_turns == 0) {
+                save_last_good_host(resolved_host);
+            }
             if (!dry_run) {
                 fprintf(stderr, "inkcast-net: connected & authenticated to %s:%u\n", resolved_host, (unsigned)port);
                 fflush(stderr);
