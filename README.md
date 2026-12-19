@@ -29,7 +29,7 @@ bash deploy/one-click.sh --fanqie-apk /path/to/fanqie.apk
 
 Windows 离线包中的桌面客户端提供「一键部署环境」。首次点击会以管理员权限启用 WSL2、安装 BinderFS 内核、导入内置 `InkCast-Redroid` 发行版并自动启动 Redroid。重启完成后，程序会继续启动 Android 环境和 InkCast 服务，不需要 Docker Desktop 或访问 Docker Hub。
 
-构建离线包前需要准备已审核的 `deploy/apks/ADBKeyboard.apk`，并由 `tools/build-windows-bundle.sh` 将 Redroid 12、libhoudini、ADB 和 WSL2 启动脚本打入 `runtime/`。
+构建离线包前需要准备已审核的 `deploy/apks/ADBKeyboard.apk` 与番茄小说 APK（默认路径为 `deploy/apks/fanqie.apk`，也可用 `FANQIE_APK=/path/to/fanqie.apk` 指定）。`tools/build-windows-bundle.sh` 会将 Redroid 12、libhoudini、ADB、两个 APK 和 WSL2 启动脚本打入 `runtime/`，确保干净电脑点击一次即可使用。
 
 ## 一键离线验证（WSL2 / Linux）
 

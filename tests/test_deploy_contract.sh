@@ -55,5 +55,8 @@ require_text "$HOST_SETUP" 'net.ipv4.ip_forward=1'
 require_text "$WINDOWS_DEPLOY" 'WSL_DISTRO_NAME: &str = "InkCast-Redroid"'
 require_text "$WINDOWS_DEPLOY" 'inkcast-wsl-rootfs.tar.gz'
 require_text "$WINDOWS_DEPLOY" 'ensure_wsl_redroid_awake(engine)'
+require_text "$WINDOWS_DEPLOY" 'runtime_dir().join("fanqie.apk")'
+require_text "$ROOT/tools/build-windows-bundle.sh" 'FANQIE_APK'
+require_text "$ROOT/tools/build-windows-bundle.sh" 'fanqie.apk'
 
 echo "REDROID_DEPLOY_CONTRACT_OK"

@@ -154,6 +154,8 @@ pub fn has_offline_bundle() -> bool {
     nonempty_file(&rt.join("inkcast-wsl-rootfs.tar.gz"))
         && nonempty_file(&rt.join("bzImage-wsl2-binderfs"))
         && nonempty_file(&rt.join("setup-elevated.ps1"))
+        && nonempty_file(&rt.join("ADBKeyboard.apk"))
+        && nonempty_file(&rt.join("fanqie.apk"))
 }
 
 static WSL_INSTALLED_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
@@ -306,10 +308,10 @@ fn clear_runonce_key() {
         .output();
 }
 
-fn ensure_adb_keyboard(ser: &str) {
+fn ensure_adb_keyboard(ser: &str) -> io::Result<()> {
     let adbkb = runtime_dir().join("ADBKeyboard.apk");
     if !adbkb.is_file() {
-        return;
+        return Ok(());
     }
     let has_kb = adb_command()
         .args(["-s", ser, "shell", "pm path com.android.adbkeyboard"])
@@ -317,10 +319,78 @@ fn ensure_adb_keyboard(ser: &str) {
         .map(|o| String::from_utf8_lossy(&o.stdout).contains("package:"))
         .unwrap_or(false);
     if !has_kb {
-        let _ = adb_command()
+        let out = adb_command()
             .args(["-s", ser, "install", "-r", &adbkb.display().to_string()])
-            .output();
+            .output()?;
+        if !out.status.success() {
+            let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+            return Err(io::Error::new(
+                io::ErrorKind::Other,
+                if err.is_empty() {
+                    "ADBKeyboard 安装失败".to_string()
+                } else {
+                    err
+                },
+            ));
+        }
     }
+    let verified = adb_command()
+        .args(["-s", ser, "shell", "pm path com.android.adbkeyboard"])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("package:"))
+        .unwrap_or(false);
+    if !verified {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "ADBKeyboard 安装后未检测到 com.android.adbkeyboard",
+        ));
+    }
+    Ok(())
+}
+
+fn ensure_bundled_fanqie(engine: &ServerEngine, ser: &str) -> io::Result<()> {
+    let installed = adb_command()
+        .args(["-s", ser, "shell", "pm path com.dragon.read"])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("package:"))
+        .unwrap_or(false);
+    if installed {
+        engine.log("已检测到番茄小说，跳过离线安装");
+        return Ok(());
+    }
+
+    let apk = runtime_dir().join("fanqie.apk");
+    if !apk.is_file() {
+        return Err(io::Error::new(
+            io::ErrorKind::NotFound,
+            "离线包缺少 runtime\\fanqie.apk，请重新构建包含番茄小说 APK 的完整安装包",
+        ));
+    }
+    engine.log("正在安装离线包内的番茄小说 APK...");
+    let out = adb_command()
+        .args(["-s", ser, "install", "-r", &apk.display().to_string()])
+        .output()?;
+    if !out.status.success() {
+        let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            if err.is_empty() { stdout } else { err },
+        ));
+    }
+    let verified = adb_command()
+        .args(["-s", ser, "shell", "pm path com.dragon.read"])
+        .output()
+        .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).contains("package:"))
+        .unwrap_or(false);
+    if !verified {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "离线包中的 APK 安装后未检测到 com.dragon.read",
+        ));
+    }
+    engine.log("✓ 番茄小说已安装到 Redroid");
+    Ok(())
 }
 
 /// Start Redroid inside the isolated `InkCast-Redroid` WSL2 distro (no admin rights needed!)
@@ -341,7 +411,7 @@ pub fn ensure_wsl_redroid_awake(engine: &ServerEngine) -> io::Result<()> {
             .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
             .unwrap_or(false);
         if booted {
-            ensure_adb_keyboard(ser);
+            ensure_adb_keyboard(ser)?;
             return Ok(());
         }
     }
@@ -409,7 +479,7 @@ pub fn ensure_wsl_redroid_awake(engine: &ServerEngine) -> io::Result<()> {
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                     .unwrap_or_default();
                 if st == "1" {
-                    ensure_adb_keyboard(&ser);
+                    ensure_adb_keyboard(&ser)?;
                     return Ok(());
                 }
             }
@@ -472,7 +542,7 @@ fn deploy_inner(engine: &ServerEngine, hwnd: HWND) -> io::Result<bool> {
     if !has_offline_bundle() {
         return Err(io::Error::new(
             io::ErrorKind::NotFound,
-            "未找到 runtime 离线包目录（需要 inkcast-wsl-rootfs.tar.gz 与 bzImage-wsl2-binderfs）",
+            "未找到完整 runtime 离线包（需要 Redroid rootfs、BinderFS 内核、ADBKeyboard.apk 和 fanqie.apk）",
         ));
     }
 
@@ -521,10 +591,11 @@ fn deploy_inner(engine: &ServerEngine, hwnd: HWND) -> io::Result<bool> {
         engine.log("步骤 2/3：检测到 InkCast-Redroid 环境已导入，跳过重复导入");
     }
 
-    // Step 3: Boot Redroid via static runc inside WSL2
+    // Step 3: Boot Redroid via static runc inside WSL2, then install the bundled app.
     invalidate_wsl_cache();
     engine.log("步骤 3/3：正在首次拉起 Redroid 安卓内核与 ADB...");
     ensure_wsl_redroid_awake(engine)?;
+    ensure_bundled_fanqie(engine, "127.0.0.1:5550")?;
     Ok(false)
 }
 
