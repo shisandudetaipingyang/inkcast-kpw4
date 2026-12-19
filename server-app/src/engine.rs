@@ -16,7 +16,7 @@ use inkcast_server::web_input::run_web_input_server_stoppable;
 
 use std::collections::VecDeque;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::net::{Ipv4Addr, SocketAddr, TcpListener, TcpStream};
 use std::path::PathBuf;
 use std::process::{Child, Command, Stdio};
@@ -119,6 +119,33 @@ fn push_log_buf(logs: &Mutex<VecDeque<String>>, msg: impl Into<String>) {
         }
         g.push_back(line);
     }
+}
+
+/// Start the Android agent without placing the long-lived pairing token in argv.
+/// The token is sent once over the adb stdin pipe and the pipe is then closed.
+fn spawn_agent_process(serial: &str, agent_port: u16, token_hex: &str) -> io::Result<Child> {
+    let mut child = adb_cmd()
+        .args([
+            "-s",
+            serial,
+            "shell",
+            &format!(
+                "CLASSPATH=/data/local/tmp/inkcast-agent.jar app_process / InkcastAgent 127.0.0.1 {} --token-stdin",
+                agent_port
+            ),
+        ])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()?;
+    let mut input = child
+        .stdin
+        .take()
+        .ok_or_else(|| io::Error::other("adb agent stdin pipe unavailable"))?;
+    input.write_all(token_hex.as_bytes())?;
+    input.write_all(b"\n")?;
+    drop(input);
+    Ok(child)
 }
 
 impl ServerEngine {
@@ -720,19 +747,7 @@ impl ServerEngine {
             if stop_for_agent.load(Ordering::Acquire) {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "aborted before agent spawn"));
             }
-            adb_cmd()
-                .args([
-                    "-s",
-                    &serial_s,
-                    "shell",
-                    &format!(
-                        "CLASSPATH=/data/local/tmp/inkcast-agent.jar app_process / InkcastAgent 127.0.0.1 {} {}",
-                        agent_port, tok_s
-                    ),
-                ])
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .spawn()
+            spawn_agent_process(&serial_s, agent_port, &tok_s)
         });
 
         let backend = match RedroidAgentBackend::bind_and_wait_stoppable(
@@ -882,20 +897,7 @@ impl ServerEngine {
                     if st_sup.load(Ordering::Acquire) {
                         return;
                     }
-                    let spawned = adb_cmd()
-                        .args([
-                            "-s",
-                            &ser_sup,
-                            "shell",
-                            &format!(
-                                "CLASSPATH=/data/local/tmp/inkcast-agent.jar app_process / InkcastAgent 127.0.0.1 {} {}",
-                                agent_port, tok_sup
-                            ),
-                        ])
-                        .stdout(Stdio::null())
-                        .stderr(Stdio::null())
-                        .spawn()
-                        .ok();
+                    let spawned = spawn_agent_process(&ser_sup, agent_port, &tok_sup).ok();
                     if let Ok(mut cg) = ch_sup.lock() {
                         *cg = spawned;
                     }

@@ -486,11 +486,11 @@ int ink_net_recv_msg(ink_net_t *n, uint8_t *wire_buf, size_t wire_cap,
     if (r <= 0) return r;
 
     uint8_t mt = 0u; uint16_t fl = 0u; uint32_t seq = 0u, plen = 0u;
-    if (!ink_validate_header(wire_buf, INKCAST_HEADER_SIZE, n->rx_last_seq, n->has_rx_seq,
+    /* Authenticate the complete frame before trusting sequence state or message flags. */
+    if (!ink_validate_header(wire_buf, INKCAST_HEADER_SIZE, 0u, 0,
                              &mt, &fl, &seq, &plen)) {
         return -EBADMSG;
     }
-    if (ink_seq_requires_rehandshake(seq)) return -ECONNRESET;
 
     size_t extra = (size_t)plen + (n->authenticated ? INKCAST_SESSION_MAC_SIZE : 0u);
     if (INKCAST_HEADER_SIZE + extra > wire_cap) return -EMSGSIZE;
@@ -504,6 +504,9 @@ int ink_net_recv_msg(ink_net_t *n, uint8_t *wire_buf, size_t wire_cap,
             return -EACCES;
         }
     }
+    if (!ink_validate_message_type_flags(mt, fl)) return -EBADMSG;
+    if (ink_seq_requires_rehandshake(seq)) return -ECONNRESET;
+    if (n->has_rx_seq && !ink_seq_is_strictly_newer(seq, n->rx_last_seq)) return -EBADMSG;
     n->rx_last_seq = seq;
     n->has_rx_seq = 1;
     if (out_type) *out_type = mt;

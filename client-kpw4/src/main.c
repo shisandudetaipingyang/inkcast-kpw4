@@ -161,17 +161,34 @@ static void add_csv_candidates(char list[][64], size_t *count, size_t cap, const
 
 static void save_last_good_host(const char *ip) {
     if (!ip || ip[0] == '\0') return;
-    FILE *fp = fopen("/var/tmp/inkcast-run/last_good_host", "w");
+    struct stat st;
+    if (lstat("/var/tmp/inkcast-run", &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != geteuid()) return;
+    int fd = open("/var/tmp/inkcast-run/last_good_host",
+                  O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC | O_NOFOLLOW, 0600);
+    if (fd < 0) return;
+    FILE *fp = fdopen(fd, "w");
     if (fp) {
-        fprintf(fp, "%s\n", ip);
+        (void)fprintf(fp, "%s\n", ip);
+        (void)fchmod(fd, 0600);
         fclose(fp);
+    } else {
+        close(fd);
     }
 }
 
 static void load_last_good_host(char out[64]) {
     out[0] = '\0';
-    FILE *fp = fopen("/var/tmp/inkcast-run/last_good_host", "r");
-    if (!fp) return;
+    struct stat st;
+    if (lstat("/var/tmp/inkcast-run", &st) != 0 || !S_ISDIR(st.st_mode) ||
+        st.st_uid != geteuid()) return;
+    int fd = open("/var/tmp/inkcast-run/last_good_host", O_RDONLY | O_CLOEXEC | O_NOFOLLOW);
+    if (fd < 0) return;
+    FILE *fp = fdopen(fd, "r");
+    if (!fp) {
+        close(fd);
+        return;
+    }
     if (fgets(out, 64, fp)) {
         size_t n = strlen(out);
         while (n > 0u && (out[n - 1u] == '\n' || out[n - 1u] == '\r' || out[n - 1u] == ' ')) {
@@ -228,7 +245,16 @@ int main(int argc, char **argv) {
     /* Single-instance lock on real Kindle hardware so double-tapping KUAL/scriptlet
      * never launches two clients contending for /dev/fb0 and /dev/input. */
     if (!dry_run && sim_turns == 0) {
-        (void)mkdir("/var/tmp/inkcast-run", 0755);
+        if (mkdir("/var/tmp/inkcast-run", 0700) != 0 && errno != EEXIST) {
+            fprintf(stderr, "inkcast-kpw4: cannot create private runtime directory\n");
+            return 3;
+        }
+        struct stat run_st;
+        if (lstat("/var/tmp/inkcast-run", &run_st) != 0 || !S_ISDIR(run_st.st_mode) ||
+            run_st.st_uid != geteuid() || (run_st.st_mode & 0077u) != 0u) {
+            fprintf(stderr, "inkcast-kpw4: insecure /var/tmp/inkcast-run ownership or mode\n");
+            return 3;
+        }
         int lfd = open("/var/tmp/inkcast-run/inkcast-kpw4.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
         if (lfd >= 0) {
             if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {

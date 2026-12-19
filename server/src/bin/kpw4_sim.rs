@@ -765,11 +765,21 @@ fn handle_http_conn(
     }
 
     // CSRF & session protection on all mutating POST endpoints (prevents cross-site injection/proxy abuse)
+    let cookie_ok = cookie_hdr
+        .split(';')
+        .filter_map(|c| c.trim().strip_prefix("inkcast_sim="))
+        .any(|v| ct_eq(v.as_bytes(), sim_cookie.as_bytes()));
+    if method == "GET" && path.starts_with("/api/") && !cookie_ok {
+        let _ = send_http(
+            &mut stream,
+            "401 Unauthorized",
+            "application/json",
+            "",
+            b"{\"ok\":false,\"error\":\"missing simulator session cookie\"}",
+        );
+        return;
+    }
     if method == "POST" {
-        let cookie_ok = cookie_hdr
-            .split(';')
-            .filter_map(|c| c.trim().strip_prefix("inkcast_sim="))
-            .any(|v| ct_eq(v.as_bytes(), sim_cookie.as_bytes()));
         if !cookie_ok {
             let _ = send_http(&mut stream, "401 Unauthorized", "application/json", "", b"{\"ok\":false,\"error\":\"missing simulator session cookie\"}");
             return;

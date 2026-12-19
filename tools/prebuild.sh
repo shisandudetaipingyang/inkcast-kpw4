@@ -52,11 +52,21 @@ save_cache() {
     printf "%s\n" "$2" > "$CACHE_DIR/$1.sha256"
 }
 
+toolchain_fingerprint() {
+    {
+        rustc -Vv 2>/dev/null || true
+        arm-linux-gnueabihf-gcc --version 2>/dev/null | head -n 1 || true
+        dx --version 2>/dev/null || true
+    } | sha256sum | awk '{print $1}'
+}
+
+TOOLCHAIN_HASH="$(toolchain_fingerprint)"
+
 # --- Stage 1: Embedded Targets in Parallel (InkcastAgent DEX || KPW4 ARMv7 NEON Client) ---
 AGENT_JAR="$ROOT/android-agent/build/inkcast-agent.jar"
 KPW_BIN="$ROOT/client-kpw4/build/arm/inkcast-kpw4-arm"
-H_AGENT="$(hash_tree "$ROOT/android-agent/InkcastAgent.java" "$ROOT/android-agent/build.sh")"
-H_KPW="$(hash_tree "$ROOT/client-kpw4/Makefile" "$ROOT/client-kpw4/src" "$ROOT/client-kpw4/kual" "$ROOT/client-kpw4/tests" "$ROOT/proto")"
+H_AGENT="$(hash_tree "$ROOT/android-agent/InkcastAgent.java" "$ROOT/android-agent/build.sh")-${TOOLCHAIN_HASH}"
+H_KPW="$(hash_tree "$ROOT/client-kpw4/Makefile" "$ROOT/client-kpw4/src" "$ROOT/client-kpw4/kual" "$ROOT/client-kpw4/tests" "$ROOT/proto")-${TOOLCHAIN_HASH}"
 
 echo "=== [1/4] Precompiling Embedded Device Targets (Agent DEX || KPW4 ARMv7 NEON) ==="
 S1_PIDS=()
@@ -100,8 +110,8 @@ fi
 APP_BIN="$ROOT/server-app/target/release/inkcast-server-app"
 SRV_BIN="$ROOT/server/target/release/inkcast_server"
 
-H_APP="$(hash_tree "$ROOT/server-app/Cargo.toml" "$ROOT/server-app/build.rs" "$ROOT/server-app/src" "$ROOT/server/Cargo.toml" "$ROOT/server/src" "$ROOT/android-agent/InkcastAgent.java" "$ROOT/deploy/debloat-redroid.sh" "$ROOT/client-kpw4/src" "$ROOT/client-kpw4/kual" "$ROOT/proto")"
-H_SRV="$(hash_tree "$ROOT/server/Cargo.toml" "$ROOT/server/src")"
+H_APP="$(hash_tree "$ROOT/server-app/Cargo.toml" "$ROOT/server-app/Cargo.lock" "$ROOT/server-app/build.rs" "$ROOT/server-app/src" "$ROOT/server/Cargo.toml" "$ROOT/server/Cargo.lock" "$ROOT/server/src" "$ROOT/android-agent/InkcastAgent.java" "$ROOT/deploy/debloat-redroid.sh" "$ROOT/client-kpw4/src" "$ROOT/client-kpw4/kual" "$ROOT/proto")-${TOOLCHAIN_HASH}"
+H_SRV="$(hash_tree "$ROOT/server/Cargo.toml" "$ROOT/server/Cargo.lock" "$ROOT/server/src")-${TOOLCHAIN_HASH}"
 
 echo "=== [2/4] Parallel Precompilation (All-in-One App || Core Server) ==="
 PIDS=()

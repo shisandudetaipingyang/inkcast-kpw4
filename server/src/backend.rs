@@ -3,7 +3,7 @@ use crate::lz4_block::decompress_block_exact;
 use crate::pipeline::{lut_bytes, TonePreset, BAND_HEIGHT, FRAME_PIXELS};
 use crate::proto::{GRID_H, GRID_TILES_Y, GRID_W};
 use std::io::{self, BufReader, Read, Write};
-use std::net::{Shutdown, TcpListener, TcpStream};
+use std::net::{IpAddr, Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::process::Command;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
@@ -94,6 +94,20 @@ pub fn adb_command() -> Command {
     {
         Command::new(find_adb_path())
     }
+}
+
+fn require_loopback_listener(addr: &str, purpose: &str) -> io::Result<()> {
+    let parsed: SocketAddr = addr.parse().map_err(|_| {
+        io::Error::new(io::ErrorKind::InvalidInput, format!("invalid {} address", purpose))
+    })?;
+    if !matches!(parsed.ip(), IpAddr::V4(v4) if v4.is_loopback()) &&
+       !matches!(parsed.ip(), IpAddr::V6(v6) if v6.is_loopback()) {
+        return Err(io::Error::new(
+            io::ErrorKind::PermissionDenied,
+            format!("{} must bind to loopback for token-only agent transport", purpose),
+        ));
+    }
+    Ok(())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -743,6 +757,7 @@ impl RedroidAgentBackend {
         accept_timeout: Duration,
         stop: Arc<AtomicBool>,
     ) -> io::Result<Arc<Self>> {
+        require_loopback_listener(listen_addr, "agent listener")?;
         let listener = TcpListener::bind(listen_addr)?;
         listener.set_nonblocking(true)?;
         let deadline = Instant::now() + accept_timeout;

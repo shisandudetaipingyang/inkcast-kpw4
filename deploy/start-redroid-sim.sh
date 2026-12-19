@@ -83,6 +83,10 @@ if [ ! -f "$AGENT_JAR" ] || [ "$ROOT/android-agent/InkcastAgent.java" -nt "$AGEN
 fi
 
 echo "[3/7] Starting Redroid Android 12 container (1072x1448 @ 300DPI)..."
+if [ ! -f "$ROOT/deploy/houdini-build/Dockerfile" ]; then
+    echo "  Houdini build context missing, staging pinned Android compatibility files first..."
+    bash "$ROOT/deploy/stage-houdini.sh"
+fi
 ADB_HOST="${ADB_SERIAL%:*}"
 ADB_PORT="${ADB_SERIAL##*:}"
 if (exec 3<>"/dev/tcp/${ADB_HOST}/${ADB_PORT}") 2>/dev/null; then
@@ -204,8 +208,8 @@ echo "[7/7] Launching production inkcast_server + InkcastAgent + KPW4 Simulator.
 SRV_PID=$!
 sleep 0.4
 
-adb -s "$ADB_SERIAL" shell \
-    "CLASSPATH=/data/local/tmp/inkcast-agent.jar app_process / InkcastAgent 127.0.0.1 ${AGENT_PORT} ${TOKEN_HEX}" &
+printf '%s\n' "$TOKEN_HEX" | adb -s "$ADB_SERIAL" shell \
+    "CLASSPATH=/data/local/tmp/inkcast-agent.jar app_process / InkcastAgent 127.0.0.1 ${AGENT_PORT} --token-stdin" &
 AGENT_PID=$!
 sleep 1.0
 

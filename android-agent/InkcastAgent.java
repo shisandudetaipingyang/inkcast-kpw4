@@ -1,5 +1,5 @@
 // InkCast v1 Android reading-optimized capture & input injection agent.
-// Runs via: adb shell CLASSPATH=/data/local/tmp/inkcast-agent.jar app_process / InkcastAgent <host> <port> <token_hex>
+// Runs via: adb shell CLASSPATH=/data/local/tmp/inkcast-agent.jar app_process / InkcastAgent <host> <port> --token-stdin
 // Optimizations:
 //   - L2-cache-friendly 32-row strip RGBA->luma->256B LUT->4-bit packed Y4 (2 pixels/byte = 17.1KB/band)
 //   - Clean deterministic rounding on text bands + ordered dither ONLY on dense midtone cover/image bands
@@ -28,6 +28,7 @@ import android.view.Surface;
 
 import java.io.BufferedInputStream;
 import java.io.BufferedOutputStream;
+import java.io.ByteArrayOutputStream;
 import java.io.DataInputStream;
 import java.io.DataOutputStream;
 import java.io.IOException;
@@ -35,6 +36,7 @@ import java.io.InputStream;
 import java.lang.reflect.Method;
 import java.net.InetSocketAddress;
 import java.net.Socket;
+import java.net.SocketTimeoutException;
 import java.nio.ByteBuffer;
 import java.util.concurrent.atomic.AtomicInteger;
 
@@ -89,6 +91,7 @@ public final class InkcastAgent {
     private static Handler scrollHandler;
     private static final Object inputLock = new Object();
     private static final AtomicInteger pendingScrolls = new AtomicInteger(0);
+    private static final AtomicInteger pendingTextCommands = new AtomicInteger(0);
 
     private static volatile Socket activeSock;
     private static volatile DataOutputStream out;
@@ -208,6 +211,15 @@ public final class InkcastAgent {
         String host = args.length > 0 ? args[0] : "127.0.0.1";
         int port = args.length > 1 ? Integer.parseInt(args[1]) : 9766;
         String authHex = args.length > 2 ? args[2] : "";
+        if ("--token-stdin".equals(authHex)) {
+            try {
+                authHex = readTokenFromStdin();
+            } catch (IOException ioe) {
+                System.err.println("AGENT_ERR_TOKEN_READ: " + ioe.getMessage());
+                System.exit(9);
+                return;
+            }
+        }
 
         initDefaultReadingLut();
 
@@ -251,6 +263,7 @@ public final class InkcastAgent {
                     sock.connect(new InetSocketAddress(host, port), 5000);
                     sock.setTcpNoDelay(true);
                     sock.setKeepAlive(true);
+                    sock.setSoTimeout(5000);
                     DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream(), 1 << 18));
                     DataInputStream dis = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
 
@@ -280,7 +293,12 @@ public final class InkcastAgent {
                     });
 
                     while (true) {
-                        int cmd = dis.readUnsignedByte();
+                        int cmd;
+                        try {
+                            cmd = dis.readUnsignedByte();
+                        } catch (SocketTimeoutException timeout) {
+                            continue;
+                        }
                         if (cmd == CMD_TOUCH) {
                             int action = dis.readUnsignedByte();
                             int x = dis.readUnsignedShort();
@@ -403,12 +421,21 @@ public final class InkcastAgent {
                                 dis.readFully(b64Bytes);
                                 lastInputMs = SystemClock.uptimeMillis();
                                 final String b64 = new String(b64Bytes, "UTF-8");
-                                scrollHandler.post(new Runnable() {
-                                    @Override
-                                    public void run() {
-                                        injectBase64Text(b64);
-                                    }
-                                });
+                                if (pendingTextCommands.incrementAndGet() <= 4) {
+                                    scrollHandler.post(new Runnable() {
+                                        @Override
+                                        public void run() {
+                                            try {
+                                                injectBase64Text(b64);
+                                            } finally {
+                                                pendingTextCommands.decrementAndGet();
+                                            }
+                                        }
+                                    });
+                                } else {
+                                    pendingTextCommands.decrementAndGet();
+                                    System.err.println("CMD_TEXT: rejected while text queue is busy");
+                                }
                             }
                         } else if (cmd == CMD_LUT) {
                             final byte[] newLut = new byte[256];
@@ -447,6 +474,18 @@ public final class InkcastAgent {
         } finally {
             releaseDisplayMirror();
         }
+    }
+
+    private static String readTokenFromStdin() throws IOException {
+        ByteArrayOutputStream buf = new ByteArrayOutputStream(80);
+        int b;
+        while ((b = System.in.read()) >= 0 && b != '\n' && buf.size() <= 128) {
+            if (b != '\r') buf.write(b);
+        }
+        if (buf.size() != 64) {
+            throw new IOException("expected 64-byte token on stdin");
+        }
+        return new String(buf.toByteArray(), "UTF-8").trim();
     }
 
     private static void triggerPendingFlushAsync() {

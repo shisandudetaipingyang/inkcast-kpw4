@@ -3,7 +3,7 @@ use crate::backend::AndroidBackend;
 use crate::panel::{build_status_json, execute_action, json_escape, PanelContext};
 use std::collections::HashMap;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{IpAddr, SocketAddr, TcpListener, TcpStream};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -12,6 +12,20 @@ const MAX_TEXT_BYTES: usize = 4096;
 const MAX_HTTP_CONNS: usize = 32;
 const MAX_WEB_SESSIONS: usize = 64;
 const SESSION_TTL: Duration = Duration::from_secs(12 * 3600);
+
+fn require_loopback_listener(bind_addr: &str) -> std::io::Result<()> {
+    let parsed: SocketAddr = bind_addr.parse().map_err(|_| {
+        std::io::Error::new(std::io::ErrorKind::InvalidInput, "invalid web bind address")
+    })?;
+    if !matches!(parsed.ip(), IpAddr::V4(v4) if v4.is_loopback()) &&
+       !matches!(parsed.ip(), IpAddr::V6(v6) if v6.is_loopback()) {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "web input server must bind to loopback; use a TLS reverse proxy for LAN access",
+        ));
+    }
+    Ok(())
+}
 
 fn hex_encode_32(bytes: &[u8; 32]) -> String {
     bytes.iter().map(|b| format!("{:02x}", b)).collect()
@@ -107,6 +121,7 @@ pub fn run_web_input_server_stoppable(
     panel: Option<Arc<PanelContext>>,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
+    require_loopback_listener(bind_addr)?;
     let listener = TcpListener::bind(bind_addr)?;
     listener.set_nonblocking(true)?;
     let secrets = Arc::new(WebSecrets::new(&token));

@@ -27,6 +27,12 @@ done
 
 mkdir -p "$CACHE" "$RT"
 
+if [ ! -f "$ROOT/deploy/apks/ADBKeyboard.apk" ]; then
+    echo "ERR: missing deploy/apks/ADBKeyboard.apk" >&2
+    echo "     Provide the verified APK and record its SHA-256 before building the bundle." >&2
+    exit 1
+fi
+
 echo "=== [1/5] Ensuring Fresh Linux + Windows Binaries ==="
 bash "$ROOT/tools/prebuild.sh" --skip-android
 cp -f "$ROOT/dist/inkcast-server-windows.exe" "$OUT/InkCast-Windows.exe"

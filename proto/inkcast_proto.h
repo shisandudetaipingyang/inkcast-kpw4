@@ -109,6 +109,17 @@ static inline int ink_validate_header(const uint8_t *buf, size_t len, uint32_t p
     return 1;
 }
 
+static inline int ink_validate_message_type_flags(uint8_t msg_type, uint16_t flags) {
+    if (msg_type != INK_MSG_HELLO && msg_type != INK_MSG_CHALLENGE &&
+        msg_type != INK_MSG_AUTH && msg_type != INK_MSG_WELCOME &&
+        msg_type != INK_MSG_FRAME_DELTA && msg_type != INK_MSG_FRAME_ACK &&
+        msg_type != INK_MSG_KEYFRAME_REQ && msg_type != INK_MSG_TOUCH_EVENT &&
+        msg_type != INK_MSG_KEY_CMD && msg_type != INK_MSG_PING &&
+        msg_type != INK_MSG_PONG) return 0;
+    if ((flags & INKCAST_FLAG_SCROLL_NAV) != 0u && msg_type != INK_MSG_FRAME_DELTA) return 0;
+    return 1;
+}
+
 static inline size_t ink_tile_pixel_bytes(uint8_t pixel_fmt) {
     if (pixel_fmt == INK_PIXEL_Y1) return 128u;
     if (pixel_fmt == INK_PIXEL_Y4) return 512u;
