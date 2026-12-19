@@ -71,17 +71,20 @@ static int send_all(int fd, const uint8_t *buf, size_t len) {
 
 static int recv_exact_timeout(int fd, uint8_t *buf, size_t len, int timeout_ms) {
     size_t got = 0u;
+    uint64_t deadline_us = ink_now_us() + (uint64_t)(timeout_ms > 0 ? timeout_ms : 1) * 1000ULL;
     while (got < len) {
+        uint64_t now_us = ink_now_us();
+        if (now_us >= deadline_us) return (got == 0u) ? 0 : -ETIMEDOUT;
+        uint64_t rem_us = deadline_us - now_us;
+        int wait_ms = (int)((rem_us * 4294967ULL) >> 32);
+        if (wait_ms < 1) wait_ms = 1;
         struct pollfd pfd = { .fd = fd, .events = POLLIN, .revents = 0 };
-        int pr = poll(&pfd, 1, timeout_ms);
+        int pr = poll(&pfd, 1, wait_ms);
         if (pr == 0) return (got == 0u) ? 0 : -ETIMEDOUT;
-        if (pr < 0) {
-            if (errno == EINTR) continue;
-            return -errno;
-        }
-        ssize_t n = recv(fd, buf + got, len - got, 0);
+        if (pr < 0) return -errno;
+        ssize_t n = recv(fd, buf + got, len - got, MSG_DONTWAIT);
         if (n < 0) {
-            if (errno == EINTR) continue;
+            if (errno == EAGAIN || errno == EWOULDBLOCK) continue;
             return -errno;
         }
         if (n == 0) return -ECONNRESET;
@@ -191,10 +194,10 @@ int ink_discover_lan(const uint8_t token[32], char out_ip[64], uint16_t *out_por
             close(fd);
             return err;
         }
-        uint8_t resp[INKCAST_DISCOVERY_RESPONSE_SIZE];
-        ssize_t n = recvfrom(fd, resp, sizeof(resp), 0, NULL, NULL);
-        if (n != (ssize_t)sizeof(resp)) continue;
-        if (!ink_validate_discovery_response_prefix(resp, sizeof(resp))) continue;
+        uint8_t resp[INKCAST_DISCOVERY_RESPONSE_SIZE + 1u];
+        ssize_t n = recvfrom(fd, resp, sizeof(resp), MSG_DONTWAIT, NULL, NULL);
+        if (n != (ssize_t)INKCAST_DISCOVERY_RESPONSE_SIZE) continue;
+        if (!ink_validate_discovery_response_prefix(resp, INKCAST_DISCOVERY_RESPONSE_SIZE)) continue;
         if (!ink_ct_eq(resp + 16u, req + 8u, 16u)) continue;
         if (!ink_verify_discovery_resp_hmac(token, resp)) continue;
         uint16_t rport = ink_rd_u16(resp + 6u);
@@ -392,13 +395,21 @@ int ink_scan_lan_server(const uint8_t token[32], uint16_t port, const char *hint
         uint32_t c = net24 | oct;
         if (c == self_ip || ip_in_list(fast_list, fast_n, c)) continue;
         batch[bn++] = c;
-        if (bn == 32u || oct == 254u) {
+        if (bn == 32u) {
             uint32_t open_ips[16];
             size_t n_open = probe_tcp_batch(batch, bn, port, 220, open_ips, 16u);
             if (n_open > 0u && verify_scanned_candidates(open_ips, n_open, port, token, out_ip) == 0) {
                 return 0;
             }
             bn = 0u;
+        }
+    }
+    /* Always flush trailing partial batch (fixes M-08 when .254 is self_ip or in fast_list!) */
+    if (bn > 0u) {
+        uint32_t open_ips[16];
+        size_t n_open = probe_tcp_batch(batch, bn, port, 220, open_ips, 16u);
+        if (n_open > 0u && verify_scanned_candidates(open_ips, n_open, port, token, out_ip) == 0) {
+            return 0;
         }
     }
     return -ENOENT;
@@ -444,9 +455,19 @@ int ink_net_send_msg(ink_net_t *n, uint8_t msg_type, uint16_t flags,
     ink_sha256_update(&outer, in_dig, 32u);
     ink_sha256_final(&outer, full);
 
-    int rc = send_all(n->fd, hdr, sizeof(hdr));
-    if (rc == 0 && payload_len > 0u) rc = send_all(n->fd, payload, payload_len);
-    if (rc == 0) rc = send_all(n->fd, full, INKCAST_SESSION_MAC_SIZE);
+    int rc;
+    if (payload_len <= 64u) {
+        uint8_t pkt[INKCAST_HEADER_SIZE + 64u + INKCAST_SESSION_MAC_SIZE];
+        memcpy(pkt, hdr, INKCAST_HEADER_SIZE);
+        if (payload_len > 0u) memcpy(pkt + INKCAST_HEADER_SIZE, payload, payload_len);
+        memcpy(pkt + INKCAST_HEADER_SIZE + payload_len, full, INKCAST_SESSION_MAC_SIZE);
+        rc = send_all(n->fd, pkt, INKCAST_HEADER_SIZE + (size_t)payload_len + INKCAST_SESSION_MAC_SIZE);
+        ink_secure_zero(pkt, sizeof(pkt));
+    } else {
+        rc = send_all(n->fd, hdr, sizeof(hdr));
+        if (rc == 0 && payload_len > 0u) rc = send_all(n->fd, payload, payload_len);
+        if (rc == 0) rc = send_all(n->fd, full, INKCAST_SESSION_MAC_SIZE);
+    }
     ink_secure_zero(k_pad, sizeof(k_pad));
     ink_secure_zero(ipad, sizeof(ipad));
     ink_secure_zero(opad, sizeof(opad));
@@ -460,6 +481,7 @@ int ink_net_recv_msg(ink_net_t *n, uint8_t *wire_buf, size_t wire_cap,
                      const uint8_t **out_payload, uint32_t *out_payload_len,
                      int timeout_ms) {
     if (!n || n->fd < 0) return -ENOTCONN;
+    if (!wire_buf || wire_cap < INKCAST_HEADER_SIZE) return -EINVAL;
     int r = recv_exact_timeout(n->fd, wire_buf, INKCAST_HEADER_SIZE, timeout_ms);
     if (r <= 0) return r;
 

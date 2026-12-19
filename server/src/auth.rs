@@ -27,16 +27,24 @@ impl fmt::Display for Token {
     }
 }
 
-/// Constant-time byte slice equality.
+/// Constant-time byte slice equality (uses `black_box` to prevent LLVM short-circuiting).
 pub fn ct_eq(a: &[u8], b: &[u8]) -> bool {
     if a.len() != b.len() {
         return false;
     }
     let mut diff = 0u8;
     for (&x, &y) in a.iter().zip(b.iter()) {
-        diff |= x ^ y;
+        diff |= core::hint::black_box(x ^ y);
     }
-    diff == 0
+    core::hint::black_box(diff) == 0
+}
+
+#[inline(never)]
+pub fn zeroize_bytes(buf: &mut [u8]) {
+    for b in buf.iter_mut() {
+        unsafe { core::ptr::write_volatile(b, 0u8) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// Standard FIPS 180-4 SHA-256.
@@ -189,11 +197,25 @@ pub fn sha256(data: &[u8]) -> [u8; 32] {
     h.finalize()
 }
 
-/// Precomputed HMAC-SHA256 midstate (eliminates ipad/opad block compressions per frame).
-#[derive(Clone, Copy)]
+/// Precomputed HMAC-SHA256 midstate (eliminates ipad/opad block compressions per frame; zeroized on Drop).
+#[derive(Clone)]
 pub struct HmacSha256Key {
     inner: Sha256,
     outer: Sha256,
+}
+
+impl Drop for HmacSha256Key {
+    fn drop(&mut self) {
+        zeroize_bytes(&mut self.inner.buf);
+        zeroize_bytes(&mut self.outer.buf);
+        for w in &mut self.inner.h {
+            unsafe { core::ptr::write_volatile(w, 0u32) };
+        }
+        for w in &mut self.outer.h {
+            unsafe { core::ptr::write_volatile(w, 0u32) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+    }
 }
 
 impl HmacSha256Key {
@@ -214,6 +236,9 @@ impl HmacSha256Key {
         inner.update(&ipad);
         let mut outer = Sha256::new();
         outer.update(&opad);
+        zeroize_bytes(&mut k_pad);
+        zeroize_bytes(&mut ipad);
+        zeroize_bytes(&mut opad);
         Self { inner, outer }
     }
 
@@ -351,8 +376,16 @@ impl AuthRateLimiter {
             self.entries.retain(|_, &mut (ws, _, locked)| {
                 now_sec < locked || now_sec.saturating_sub(ws) < 60
             });
+            // Never `.clear()` active lockouts! Evict only one oldest unlocked (or oldest) entry.
             if self.entries.len() >= 512 {
-                self.entries.clear();
+                let victim = self
+                    .entries
+                    .iter()
+                    .min_by_key(|(_, &(ws, _, locked))| (now_sec < locked, ws))
+                    .map(|(k, _)| k.clone());
+                if let Some(k) = victim {
+                    self.entries.remove(&k);
+                }
             }
         }
         let entry = self.entries.entry(ip.to_string()).or_insert((now_sec, 0, 0));
@@ -447,20 +480,41 @@ pub fn default_token_path() -> std::path::PathBuf {
             }
         }
     }
-    std::env::temp_dir().join("inkcast_token.hex")
+    std::env::temp_dir().join("inkcast-private").join("token.hex")
+}
+
+/// Safely read an existing token file: rejects symlinks and world/group-readable permissions on Unix.
+fn read_verified_token_file(path: &std::path::Path) -> std::io::Result<Token> {
+    let meta = std::fs::symlink_metadata(path)?;
+    if meta.file_type().is_symlink() || !meta.file_type().is_file() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::PermissionDenied,
+            "refusing non-regular or symlink token file",
+        ));
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        if (meta.permissions().mode() & 0o077) != 0 {
+            let _ = std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600));
+        }
+    }
+    let content = std::fs::read_to_string(path)?;
+    parse_token_hex(&content).ok_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid 64-hex token file")
+    })
 }
 
 /// Load an existing 64-hex token file or atomically create one with `0600` permissions (no TOCTOU window).
 pub fn load_or_create_token_file(path: &std::path::Path) -> std::io::Result<Token> {
     use std::io::Write;
-    match std::fs::read_to_string(path) {
-        Ok(content) => parse_token_hex(&content).ok_or_else(|| {
-            std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid 64-hex token file")
-        }),
+    match read_verified_token_file(path) {
+        Ok(tok) => Ok(tok),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
             if let Some(parent) = path.parent() {
-                if !parent.as_os_str().is_empty() {
+                if !parent.as_os_str().is_empty() && !parent.exists() {
                     std::fs::create_dir_all(parent)?;
+                    // Only chmod 0700 a newly created app-private directory — NEVER pre-existing /tmp or /etc!
                     #[cfg(unix)]
                     {
                         use std::os::unix::fs::PermissionsExt;
@@ -486,10 +540,7 @@ pub fn load_or_create_token_file(path: &std::path::Path) -> std::io::Result<Toke
                     Ok(Token(raw))
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    let content = std::fs::read_to_string(path)?;
-                    parse_token_hex(&content).ok_or_else(|| {
-                        std::io::Error::new(std::io::ErrorKind::InvalidData, "invalid 64-hex token file")
-                    })
+                    read_verified_token_file(path)
                 }
                 Err(e) => Err(e),
             }

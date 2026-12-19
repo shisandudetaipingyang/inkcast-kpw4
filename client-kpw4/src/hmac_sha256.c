@@ -60,6 +60,7 @@ static void sha256_compress(ink_sha256_ctx *ctx, const uint8_t block[64]) {
     }
     ctx->h[0] += a; ctx->h[1] += b; ctx->h[2] += c; ctx->h[3] += d;
     ctx->h[4] += e; ctx->h[5] += f; ctx->h[6] += g; ctx->h[7] += h;
+    ink_secure_zero(w, sizeof(w));
 }
 
 void ink_sha256_init(ink_sha256_ctx *ctx) {
@@ -102,6 +103,7 @@ void ink_sha256_final(ink_sha256_ctx *ctx, uint8_t out[32]) {
     for (int i = 0; i < 8; ++i) {
         wr_be32(out + (size_t)i * 4u, ctx->h[i]);
     }
+    ink_secure_zero(ctx, sizeof(*ctx));
 }
 
 void ink_sha256(const uint8_t *data, size_t len, uint8_t out[32]) {

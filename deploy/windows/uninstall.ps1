@@ -2,9 +2,13 @@
 
 Write-Host "=== InkCast Windows 环境卸载与还原 ===" -ForegroundColor Cyan
 
-# 0. Stop any running InkCast Windows GUI / bundled adb.exe before removing data directories
-Write-Host "[0/4] 正在关闭运行中的 InkCast 与 ADB 进程..."
-Stop-Process -Name "InkCast-Windows","inkcast-server-windows","adb" -Force -ErrorAction SilentlyContinue
+# 0. Stop only InkCast GUI & bundled InkCast adb.exe (never kill unrelated developer adb.exe)
+Write-Host "[0/4] 正在关闭运行中的 InkCast 与自带 ADB 进程..."
+Stop-Process -Name "InkCast-Windows","inkcast-server-windows" -Force -ErrorAction SilentlyContinue
+$scriptRoot = Split-Path -Parent $PSScriptRoot
+Get-Process -Name "adb" -ErrorAction SilentlyContinue | Where-Object {
+    $_.Path -and $scriptRoot -and $_.Path.StartsWith($scriptRoot, [System.StringComparison]::OrdinalIgnoreCase)
+} | Stop-Process -Force -ErrorAction SilentlyContinue
 Start-Sleep -Milliseconds 500
 
 # 1. Stop & unregister isolated InkCast-Redroid WSL2 distro (never touches user's other WSL distros)

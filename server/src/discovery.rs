@@ -98,15 +98,43 @@ where
             {
                 continue;
             }
-            Err(_) => continue,
+            Err(_) => {
+                std::thread::sleep(Duration::from_millis(10));
+                continue;
+            }
         };
         if n != DISCOVERY_REQ_SIZE {
             continue;
         }
-        // Per-IP rate limit: max 2 req/s (500ms spacing), bounded map size
+        // Pre-validate magic, version, reserved bytes, and ±10s window BEFORE updating rate table
+        // or opening a routing probe socket (prevents spoofed junk packets from evicting/throttling real Kindles).
+        let now_s = now_unix_s();
+        let magic = u32::from_le_bytes([buf[0], buf[1], buf[2], buf[3]]);
+        let ts = u64::from_le_bytes([
+            buf[24], buf[25], buf[26], buf[27], buf[28], buf[29], buf[30], buf[31],
+        ]);
+        if magic != DISCOVERY_MAGIC_REQ
+            || buf[4] != 1
+            || buf[5] != 0
+            || buf[6] != 0
+            || buf[7] != 0
+            || ts.abs_diff(now_s) > 10
+        {
+            continue;
+        }
+        // Per-IP rate limit: max 2 req/s (500ms spacing), evicting expired/oldest entries (never `.clear()`)
         let now_inst = Instant::now();
-        if last_seen.len() > 256 {
-            last_seen.clear();
+        if last_seen.len() >= 256 && !last_seen.contains_key(&src.ip()) {
+            last_seen.retain(|_, &mut prev| now_inst.duration_since(prev) < Duration::from_secs(5));
+            if last_seen.len() >= 256 {
+                if let Some(oldest_ip) = last_seen
+                    .iter()
+                    .min_by_key(|(_, &t)| t)
+                    .map(|(&ip, _)| ip)
+                {
+                    last_seen.remove(&oldest_ip);
+                }
+            }
         }
         if let Some(&prev) = last_seen.get(&src.ip()) {
             if now_inst.duration_since(prev).as_millis() < 500 {
@@ -121,7 +149,7 @@ where
         }
         if let Some(resp) = build_discovery_response(
             &buf[..n],
-            now_unix_s(),
+            now_s,
             adv_ip,
             tcp_port,
             web_port,

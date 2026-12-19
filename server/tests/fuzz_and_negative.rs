@@ -123,10 +123,18 @@ fn seq_rekey_boundary_and_mac_bitflip_rejected() {
     }
     .encode()
     .unwrap();
-    let mut wire = hdr.to_vec();
-    wire.extend_from_slice(&[0u8; 8]);
-    wire.extend_from_slice(&[0u8; 16]);
-    assert_eq!(srv.decode_frame(&wire), Err(ProtoError::RekeyRequired));
+    // Forged (zero-MAC) packet at SEQ_REKEY_THRESHOLD must fail Authenticate-then-Parse with BadMac
+    let mut forged = hdr.to_vec();
+    forged.extend_from_slice(&[0u8; 8]);
+    forged.extend_from_slice(&[0u8; 16]);
+    assert_eq!(srv.decode_frame(&forged), Err(ProtoError::BadMac));
+
+    // Properly MAC-signed packet at SEQ_REKEY_THRESHOLD must require rekey
+    let mut signed = hdr.to_vec();
+    signed.extend_from_slice(&[0u8; 8]);
+    let mac = inkcast_server::auth::HmacSha256Key::new(&keys.c2s).sign_mac16(&signed);
+    signed.extend_from_slice(&mac);
+    assert_eq!(srv.decode_frame(&signed), Err(ProtoError::RekeyRequired));
 }
 
 #[test]
@@ -255,7 +263,10 @@ fn bench_packed_y4_zero_copy_and_full_duplex_session() {
         "BENCH_PACKED_Y4_WARM: full_du4_bytes={} full_avg_us={} part_y1_bytes={} part_us={}",
         full_bytes, full_avg_us, part_bytes, part_us
     );
+    #[cfg(not(debug_assertions))]
     assert!(full_avg_us < 8_000, "warm PackedY4 full encode too slow: {}us", full_avg_us);
+    #[cfg(debug_assertions)]
+    assert!(full_avg_us < 80_000, "debug PackedY4 full encode too slow: {}us", full_avg_us);
 
     // 2. Full-duplex session TCP roundtrip test (Handshake + FrameDelta + TouchEvent + Ping->Pong + clean stop)
     let token = Token([0x42; 32]);

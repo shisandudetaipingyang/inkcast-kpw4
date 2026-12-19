@@ -130,7 +130,8 @@ int ink_snapshot_save_atomic(const char *path, const uint8_t *y8, size_t len) {
         return -ENAMETOOLONG;
     }
 
-    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_TRUNC | O_CLOEXEC, 0600);
+    (void)unlink(tmp_path);
+    int fd = open(tmp_path, O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600);
     if (fd < 0) {
         int err = -errno;
         free(rle);
@@ -170,8 +171,13 @@ int ink_snapshot_save_atomic(const char *path, const uint8_t *y8, size_t len) {
 
 int ink_snapshot_load_verified(const char *path, uint8_t *y8, size_t expected_len) {
     if (!path || !y8 || expected_len == 0u) return -EINVAL;
-    int fd = open(path, O_RDONLY | O_CLOEXEC);
+    int fd = open(path, O_RDONLY | O_NOFOLLOW | O_CLOEXEC);
     if (fd < 0) return -errno;
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        close(fd);
+        return -EINVAL;
+    }
 
     uint8_t hdr[SNAP_HDR];
     ssize_t r = read(fd, hdr, sizeof(hdr));

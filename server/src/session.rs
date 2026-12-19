@@ -180,12 +180,38 @@ fn finish_session(
     }
 }
 
+fn read_exact_deadline_plain(
+    stream: &mut TcpStream,
+    mut dst: &mut [u8],
+    deadline: Instant,
+) -> io::Result<()> {
+    while !dst.is_empty() {
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "handshake deadline"));
+        }
+        match stream.read(dst) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
+            Ok(n) => dst = &mut dst[n..],
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn read_wire_frame(
     stream: &mut TcpStream,
     authenticated: bool,
+    max_payload: usize,
+    deadline: Instant,
 ) -> Result<Vec<u8>, (io::Error, Option<ProtoError>)> {
     let mut hdr_buf = [0u8; HEADER_SIZE];
-    if let Err(e) = stream.read_exact(&mut hdr_buf) {
+    if let Err(e) = read_exact_deadline_plain(stream, &mut hdr_buf, deadline) {
         return Err((e, None));
     }
     let hdr = match Header::decode(&hdr_buf) {
@@ -197,8 +223,14 @@ fn read_wire_frame(
             ));
         }
     };
+    if (hdr.payload_len as usize) > max_payload {
+        return Err((
+            io::Error::new(io::ErrorKind::InvalidData, "handshake payload exceeds cap"),
+            Some(ProtoError::PayloadTooLarge),
+        ));
+    }
     let extra = (hdr.payload_len as usize) + if authenticated { SESSION_MAC_SIZE } else { 0 };
-    if extra > MAX_PAYLOAD_LEN + SESSION_MAC_SIZE {
+    if extra > max_payload + SESSION_MAC_SIZE {
         return Err((
             io::Error::new(io::ErrorKind::InvalidData, "oversized frame"),
             Some(ProtoError::PayloadTooLarge),
@@ -207,7 +239,7 @@ fn read_wire_frame(
     let mut wire = Vec::with_capacity(HEADER_SIZE + extra);
     wire.extend_from_slice(&hdr_buf);
     wire.resize(HEADER_SIZE + extra, 0);
-    if let Err(e) = stream.read_exact(&mut wire[HEADER_SIZE..]) {
+    if let Err(e) = read_exact_deadline_plain(stream, &mut wire[HEADER_SIZE..], deadline) {
         return Err((e, None));
     }
     Ok(wire)
@@ -245,11 +277,14 @@ fn read_wire_frame_buf_stoppable(
                 if got == 0 {
                     continue;
                 }
-                // Partial header timed out after 500ms -> allow up to 3s total via retry
+                // Partial header timed out after 500ms -> allow up to 3s total via strict deadline
                 let deadline = Instant::now() + Duration::from_secs(3);
                 while got < HEADER_SIZE {
                     if is_stopped() {
                         return Ok(false);
+                    }
+                    if Instant::now() >= deadline {
+                        return Err(io::Error::new(io::ErrorKind::TimedOut, "partial header timeout"));
                     }
                     match reader.read(&mut wire_buf[got..HEADER_SIZE]) {
                         Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
@@ -259,9 +294,7 @@ fn read_wire_frame_buf_stoppable(
                             if e2.kind() == io::ErrorKind::WouldBlock
                                 || e2.kind() == io::ErrorKind::TimedOut =>
                         {
-                            if Instant::now() >= deadline {
-                                return Err(io::Error::new(io::ErrorKind::TimedOut, "partial header timeout"));
-                            }
+                            continue;
                         }
                         Err(e2) => return Err(e2),
                     }
@@ -273,6 +306,12 @@ fn read_wire_frame_buf_stoppable(
 
     let hdr = Header::decode(&wire_buf[..HEADER_SIZE])
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)))?;
+    // C2S control frames (TouchEvent=12B, FrameAck=16B, KeyCmd=4B, KeyframeReq=4B, Ping/Pong=8B)
+    // never exceed 256B; reject oversized C2S payloads before allocating!
+    const MAX_C2S_PAYLOAD: usize = 256;
+    if (hdr.payload_len as usize) > MAX_C2S_PAYLOAD {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized c2s frame"));
+    }
     let extra = (hdr.payload_len as usize) + SESSION_MAC_SIZE;
     if extra > MAX_PAYLOAD_LEN + SESSION_MAC_SIZE {
         return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized frame"));
@@ -285,6 +324,9 @@ fn read_wire_frame_buf_stoppable(
         if is_stopped() {
             return Ok(false);
         }
+        if Instant::now() >= body_deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "partial body timeout"));
+        }
         match reader.read(&mut wire_buf[pos..total]) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
             Ok(n) => pos += n,
@@ -292,9 +334,7 @@ fn read_wire_frame_buf_stoppable(
             Err(ref e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
-                if Instant::now() >= body_deadline {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "partial body timeout"));
-                }
+                continue;
             }
             Err(e) => return Err(e),
         }
@@ -397,8 +437,9 @@ pub fn handle_client_session_managed(
     stop: Option<Arc<AtomicBool>>,
 ) -> io::Result<()> {
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(Duration::from_millis(500)))?;
     stream.set_write_timeout(Some(Duration::from_secs(4)))?;
+    let hs_deadline = Instant::now() + Duration::from_secs(5);
 
     let now_s = now_unix_sec();
     {
@@ -420,8 +461,8 @@ pub fn handle_client_session_managed(
 
     let mut codec = SessionCodec::new_unauthenticated();
 
-    // 1. Expect MSG_HELLO
-    let hello_wire = match read_wire_frame(&mut stream, false) {
+    // 1. Expect MSG_HELLO (strict 24B max payload + 5s total handshake deadline -> anti-Slowloris)
+    let hello_wire = match read_wire_frame(&mut stream, false, 24, hs_deadline) {
         Ok(w) => w,
         Err((e, Some(ProtoError::BadVersion))) => {
             let w = WelcomePayload {
@@ -466,8 +507,8 @@ pub fn handle_client_session_managed(
     stream.write_all(&chal_wire)?;
     stream.flush()?;
 
-    // 3. Expect MSG_AUTH & verify client_hmac in constant time
-    let auth_wire = read_wire_frame(&mut stream, false).map_err(|(e, _)| e)?;
+    // 3. Expect MSG_AUTH & verify client_hmac in constant time (strict 32B max payload + 5s total deadline)
+    let auth_wire = read_wire_frame(&mut stream, false, 32, hs_deadline).map_err(|(e, _)| e)?;
     let (a_hdr, a_pay) = codec
         .decode_frame(&auth_wire)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)))?;
@@ -827,14 +868,18 @@ pub fn handle_client_session_managed(
             CreditState::Busy => continue,
             CreditState::SendPing => {
                 let ts_bytes = now_unix_us().to_le_bytes();
-                if tx_codec
-                    .encode_frame_into(&mut wire_buf, MsgType::Ping, 0, &ts_bytes)
-                    .is_ok()
-                {
-                    if let Err(e) = write_all_checked(&mut stream, &wire_buf) {
-                        finish_session(&backend, &active_clients, &telemetry_out, &tele);
-                        return Err(e);
+                match tx_codec.encode_frame_into(&mut wire_buf, MsgType::Ping, 0, &ts_bytes) {
+                    Ok(()) => {
+                        if let Err(e) = write_all_checked(&mut stream, &wire_buf) {
+                            finish_session(&backend, &active_clients, &telemetry_out, &tele);
+                            return Err(e);
+                        }
                     }
+                    Err(ProtoError::RekeyRequired) => {
+                        finish_session(&backend, &active_clients, &telemetry_out, &tele);
+                        return Ok(());
+                    }
+                    Err(_) => {}
                 }
                 continue;
             }
@@ -861,14 +906,18 @@ pub fn handle_client_session_managed(
             {
                 last_idle_ping_at = now;
                 let ts_bytes = now_unix_us().to_le_bytes();
-                if tx_codec
-                    .encode_frame_into(&mut wire_buf, MsgType::Ping, 0, &ts_bytes)
-                    .is_ok()
-                {
-                    if let Err(e) = write_all_checked(&mut stream, &wire_buf) {
-                        finish_session(&backend, &active_clients, &telemetry_out, &tele);
-                        return Err(e);
+                match tx_codec.encode_frame_into(&mut wire_buf, MsgType::Ping, 0, &ts_bytes) {
+                    Ok(()) => {
+                        if let Err(e) = write_all_checked(&mut stream, &wire_buf) {
+                            finish_session(&backend, &active_clients, &telemetry_out, &tele);
+                            return Err(e);
+                        }
                     }
+                    Err(ProtoError::RekeyRequired) => {
+                        finish_session(&backend, &active_clients, &telemetry_out, &tele);
+                        return Ok(());
+                    }
+                    Err(_) => {}
                 }
             }
         }
@@ -1080,16 +1129,8 @@ pub fn handle_client_session_managed(
                                     ));
                                 }
                                 let enc_us = t_enc.elapsed().as_micros() as u32;
-                                if let Err(e) = write_all_checked(&mut stream, &wire_buf) {
-                                    finish_session(
-                                        &backend,
-                                        &active_clients,
-                                        &telemetry_out,
-                                        &tele,
-                                    );
-                                    return Err(e);
-                                }
-                                pipeline.commit_prepared();
+                                // Mark in-flight BEFORE writing to socket so a fast full-duplex RX FrameAck
+                                // can NEVER race ahead of mark_sent() and cause a 3.2s credit stall!
                                 {
                                     let (lock, _) = &*shared;
                                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
@@ -1103,6 +1144,16 @@ pub fn handle_client_session_managed(
                                     tele.throttled_frames = st.sched.throttled_frames;
                                     tele.tap_coalesced_frames = st.sched.tap_coalesced_frames;
                                 }
+                                if let Err(e) = write_all_checked(&mut stream, &wire_buf) {
+                                    finish_session(
+                                        &backend,
+                                        &active_clients,
+                                        &telemetry_out,
+                                        &tele,
+                                    );
+                                    return Err(e);
+                                }
+                                pipeline.commit_prepared();
                                 tele.frames_sent += 1;
                                 tele.bytes_sent += wire_buf.len() as u64;
                                 tele.enc_us_samples.push(enc_us);
@@ -1368,16 +1419,27 @@ fn spawn_rx_thread(
                     }
                 }
                 MsgType::Pong => {
-                    let (lock, cv) = &*shared;
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    st.last_rx_at = now;
-                    st.sched.on_pong();
-                    cv.notify_all();
+                    if payload.len() == 8 {
+                        let (lock, cv) = &*shared;
+                        let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
+                        st.last_rx_at = now;
+                        st.sched.on_pong();
+                        cv.notify_all();
+                    } else {
+                        close_with(Some(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "invalid pong length",
+                        )));
+                        return;
+                    }
                 }
                 _ => {
-                    let (lock, _) = &*shared;
-                    let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
-                    st.last_rx_at = now;
+                    // Reject unexpected post-handshake C2S message types cleanly
+                    close_with(Some(io::Error::new(
+                        io::ErrorKind::InvalidData,
+                        "unexpected client message type",
+                    )));
+                    return;
                 }
             }
         }

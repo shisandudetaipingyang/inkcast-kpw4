@@ -208,11 +208,26 @@ int ink_touch_read(ink_touch_t *t, ink_touch_ev_t *out) {
                     if (t->active[0]) got_up = 1;
                     t->active[0] = 0;
                 }
+            } else if (e.type == EV_SYN && e.code == SYN_DROPPED) {
+                t->active[0] = 0;
+                t->active[1] = 0;
+                t->drag_started = 0;
+                t->hud_consumed = 0;
+                got_down = 0;
+                got_up = 0;
+                got_two_finger = 0;
+                prev0 = 0;
             } else if (e.type == EV_SYN && e.code == SYN_REPORT) {
                 uint64_t now_ns = ink_now_ns();
                 uint32_t ts_ms = ink_now_ms32();
+                int ev_down = got_down;
+                int ev_up = got_up;
+                int ev_two = got_two_finger;
+                got_down = 0;
+                got_up = 0;
+                got_two_finger = 0;
 
-                if (got_two_finger) {
+                if (ev_two) {
                     if (!t->hud_consumed) {
                         t->hud_consumed = 1;
                         out->valid = 1u;
@@ -225,7 +240,7 @@ int ink_touch_read(ink_touch_t *t, ink_touch_ev_t *out) {
                     prev0 = t->active[0];
                     continue;
                 }
-                if (got_down || (!prev0 && t->active[0])) {
+                if (ev_down || (!prev0 && t->active[0])) {
                     t->sx = t->x[0];
                     t->sy = t->y[0];
                     t->down_ms = ts_ms;
@@ -240,7 +255,7 @@ int ink_touch_read(ink_touch_t *t, ink_touch_ev_t *out) {
                     out->ts_ms = ts_ms;
                     return 1;
                 }
-                if (got_up || (prev0 && !t->active[0])) {
+                if (ev_up || (prev0 && !t->active[0])) {
                     /* If HUD already opened during this swipe (or two-finger tap), swallow trailing UP
                      * so lifting the finger below the HUD bar NEVER immediately closes the HUD! */
                     if (t->hud_consumed) {

@@ -252,6 +252,9 @@ impl Header {
         if (flags & FLAG_RESERVED_MASK) != 0 {
             return Err(ProtoError::ReservedNonZero);
         }
+        if (flags & FLAG_SCROLL_NAV) != 0 && msg_type != MsgType::FrameDelta {
+            return Err(ProtoError::ReservedNonZero);
+        }
         let seq = u32::from_le_bytes(buf[8..12].try_into().unwrap());
         let payload_len = u32::from_le_bytes(buf[12..16].try_into().unwrap());
         if (payload_len as usize) > MAX_PAYLOAD_LEN {
@@ -746,14 +749,6 @@ impl SessionRx {
         wire: &'a [u8],
     ) -> Result<(Header, &'a [u8]), ProtoError> {
         let hdr = Header::decode(wire)?;
-        if hdr.seq >= SEQ_REKEY_THRESHOLD {
-            return Err(ProtoError::RekeyRequired);
-        }
-        if let Some(prev) = self.rx_last_seq {
-            if hdr.seq <= prev {
-                return Err(ProtoError::SeqReplay);
-            }
-        }
         let body_end = HEADER_SIZE
             .checked_add(hdr.payload_len as usize)
             .ok_or(ProtoError::Overflow)?;
@@ -763,9 +758,19 @@ impl SessionRx {
         if wire.len() != expected_len {
             return Err(ProtoError::LengthMismatch);
         }
+        // Strict Authenticate-then-Parse: verify 16B session MAC BEFORE checking seq/rekey
+        // so forged packets with seq >= 0xFFFF0000 always trigger BadMac & rate-limiter accounting!
         if let Some(ref hmac) = self.rx_hmac {
             if !hmac.verify_mac16(&wire[..body_end], &wire[body_end..]) {
                 return Err(ProtoError::BadMac);
+            }
+        }
+        if hdr.seq >= SEQ_REKEY_THRESHOLD {
+            return Err(ProtoError::RekeyRequired);
+        }
+        if let Some(prev) = self.rx_last_seq {
+            if hdr.seq <= prev {
+                return Err(ProtoError::SeqReplay);
             }
         }
         self.rx_last_seq = Some(hdr.seq);

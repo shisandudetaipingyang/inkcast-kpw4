@@ -6,6 +6,7 @@
  *   - Atomic RLE-Y8 + dual CRC32 instant-resume snapshot in /var/local/inkcast/ (0 handles on /mnt/us) */
 #define _GNU_SOURCE
 #include "epdc.h"
+#include "hmac_sha256.h"
 #include "hud.h"
 #include "net.h"
 #include "snapshot.h"
@@ -89,9 +90,9 @@ static void queue_hud_refresh(ink_epdc_t *epdc, const uint8_t *shadow_y8,
     }
 }
 
-static void send_ack(ink_net_t *net, uint32_t frame_id, uint8_t status,
-                     uint8_t wfm, uint16_t pending_tiles,
-                     uint32_t decode_us, uint32_t epdc_us) {
+static int send_ack(ink_net_t *net, uint32_t frame_id, uint8_t status,
+                    uint8_t wfm, uint16_t pending_tiles,
+                    uint32_t decode_us, uint32_t epdc_us) {
     uint8_t p[INKCAST_FRAME_ACK_SIZE];
     ink_wr_u32(p + 0u, frame_id);
     p[4] = status;
@@ -99,16 +100,20 @@ static void send_ack(ink_net_t *net, uint32_t frame_id, uint8_t status,
     ink_wr_u16(p + 6u, pending_tiles);
     ink_wr_u32(p + 8u, decode_us);
     ink_wr_u32(p + 12u, epdc_us);
-    (void)ink_net_send_msg(net, INK_MSG_FRAME_ACK, 0u, p, sizeof(p));
+    int rc = ink_net_send_msg(net, INK_MSG_FRAME_ACK, 0u, p, sizeof(p));
+    if (rc < 0) ink_net_close(net);
+    return rc;
 }
 
-static void send_keyframe_req(ink_net_t *net, uint8_t reason) {
+static int send_keyframe_req(ink_net_t *net, uint8_t reason) {
     uint8_t p[INKCAST_KEYFRAME_REQ_SIZE] = { reason, 0u, 0u, 0u };
-    (void)ink_net_send_msg(net, INK_MSG_KEYFRAME_REQ, 0u, p, sizeof(p));
+    int rc = ink_net_send_msg(net, INK_MSG_KEYFRAME_REQ, 0u, p, sizeof(p));
+    if (rc < 0) ink_net_close(net);
+    return rc;
 }
 
-static void send_touch(ink_net_t *net, uint8_t slot, uint8_t action,
-                       uint16_t x, uint16_t y, uint32_t ts_ms) {
+static int send_touch(ink_net_t *net, uint8_t slot, uint8_t action,
+                      uint16_t x, uint16_t y, uint32_t ts_ms) {
     uint8_t p[INKCAST_TOUCH_EVENT_SIZE];
     p[0] = slot;
     p[1] = action;
@@ -116,12 +121,16 @@ static void send_touch(ink_net_t *net, uint8_t slot, uint8_t action,
     ink_wr_u16(p + 4u, y);
     ink_wr_u16(p + 6u, 50u);
     ink_wr_u32(p + 8u, ts_ms);
-    (void)ink_net_send_msg(net, INK_MSG_TOUCH_EVENT, 0u, p, sizeof(p));
+    int rc = ink_net_send_msg(net, INK_MSG_TOUCH_EVENT, 0u, p, sizeof(p));
+    if (rc < 0) ink_net_close(net);
+    return rc;
 }
 
-static void send_key_cmd(ink_net_t *net, uint8_t cmd, uint8_t arg) {
+static int send_key_cmd(ink_net_t *net, uint8_t cmd, uint8_t arg) {
     uint8_t p[INKCAST_KEY_CMD_SIZE] = { cmd, arg, 0u, 0u };
-    (void)ink_net_send_msg(net, INK_MSG_KEY_CMD, 0u, p, sizeof(p));
+    int rc = ink_net_send_msg(net, INK_MSG_KEY_CMD, 0u, p, sizeof(p));
+    if (rc < 0) ink_net_close(net);
+    return rc;
 }
 
 static void add_host_candidate(char list[][64], size_t *count, size_t cap, const char *ip) {
@@ -205,9 +214,14 @@ int main(int argc, char **argv) {
         return 2;
     }
 
-    signal(SIGINT, on_signal);
-    signal(SIGTERM, on_signal);
-    signal(SIGHUP, on_signal);
+    struct sigaction sa;
+    memset(&sa, 0, sizeof(sa));
+    sa.sa_handler = on_signal;
+    sa.sa_flags = 0; /* NO SA_RESTART so SIGTERM interrupts poll/recv promptly for clean emergency_cleanup */
+    sigemptyset(&sa.sa_mask);
+    (void)sigaction(SIGINT, &sa, NULL);
+    (void)sigaction(SIGTERM, &sa, NULL);
+    (void)sigaction(SIGHUP, &sa, NULL);
     signal(SIGPIPE, SIG_IGN);
     atexit(emergency_cleanup);
 
@@ -426,8 +440,10 @@ int main(int argc, char **argv) {
         } else {
             int trc = ink_epdc_check_timeout(&epdc, &done);
             if (trc > 0) {
-                send_ack(&net, done.frame_id, INK_ACK_EPDC_ERR, done.wfm_used,
-                         pending_dirty.count, last_decode_us, done.epdc_us);
+                if (done.frame_id > 0u) {
+                    (void)send_ack(&net, done.frame_id, INK_ACK_EPDC_ERR, done.wfm_used,
+                                   pending_dirty.count, last_decode_us, done.epdc_us);
+                }
                 if (trc >= 2 && !dry_run) {
                     /* Two consecutive 3000ms EPDC timeouts -> safe reopen /dev/fb0 (or exit if driver wedged) */
                     ink_epdc_close(&epdc);
@@ -510,9 +526,10 @@ int main(int argc, char **argv) {
         }
 
         /* Handle touchscreen events */
-        if (has_touch && (pfds[2].revents & POLLIN)) {
+        if (has_touch && (pfds[2].revents & (POLLIN | POLLERR | POLLHUP))) {
             ink_touch_ev_t ev;
-            while (ink_touch_read(&touch, &ev) > 0) {
+            int tr;
+            while ((tr = ink_touch_read(&touch, &ev)) > 0) {
                 if (ev.hud_gesture) {
                     nav_pressed = 0;
                     if (hud.visible) ink_hud_close(&hud, shadow_y8);
@@ -575,8 +592,14 @@ int main(int argc, char **argv) {
                         nav_pressed = 0;
                     }
                 } else {
-                    send_touch(&net, ev.slot, ev.action, ev.x, ev.y, ev.ts_ms);
+                    (void)send_touch(&net, ev.slot, ev.action, ev.x, ev.y, ev.ts_ms);
                 }
+            }
+            if (tr < 0) {
+                /* Touchscreen device error/disconnect: stop polling it instead of spinning 100% CPU */
+                ink_touch_close(&touch);
+                g_touch_ptr = NULL;
+                has_touch = 0;
             }
         }
 
@@ -649,7 +672,13 @@ int main(int argc, char **argv) {
                     send_keyframe_req(&net, INK_KEYFRAME_DECODE_ERR);
                 }
             } else if (rr == 1 && mt == INK_MSG_PING && plen == 8u) {
-                (void)ink_net_send_msg(&net, INK_MSG_PONG, 0u, pay, 8u);
+                if (ink_net_send_msg(&net, INK_MSG_PONG, 0u, pay, 8u) < 0) {
+                    ink_net_close(&net);
+                    continue;
+                }
+            } else if (rr == 1 && !ink_validate_fixed_payload(mt, pay, plen)) {
+                ink_net_close(&net);
+                continue;
             }
         }
     }
@@ -675,6 +704,7 @@ int main(int argc, char **argv) {
     }
 
     ink_net_close(&net);
+    ink_secure_zero(token, sizeof(token));
     emergency_cleanup();
     free(shadow_y8);
     free(scratch);

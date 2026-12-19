@@ -27,6 +27,8 @@ typedef struct {
     uint32_t epdc_us;
 } ink_epdc_done_t;
 
+typedef struct ink_epdc_worker ink_epdc_worker_t;
+
 typedef struct {
     int             fb_fd;
     uint8_t        *fb_wc;            /* WRITE-ONLY WC /dev/fb0 mapping (or RAM in dry_run) */
@@ -54,22 +56,14 @@ typedef struct {
     uint64_t         active_submit_ns;
     uint32_t         consecutive_timeouts;
 
-    /* Async completion waiter notifying main epoll loop via pipe */
-    int              done_pipe[2];
-    pthread_t        wait_tid;
-    pthread_mutex_t  mu;
-    pthread_cond_t   cv;
-    int              wait_started;
-    int              wait_shutdown;
-    int              wait_has_job;
-    _Atomic uint32_t wait_exited;
-    int              wait_wedged;
-    uint32_t         job_marker;
-    uint32_t         job_frame_id;
-    uint8_t          job_wfm;
-    uint64_t         job_t0_ns;
-
-    ink_epdc_done_t  last_done;
+    /* Async completion waiter notifying main poll loop via pipe (ref-counted heap context) */
+    int                 done_pipe[2];
+    pthread_t           wait_tid;
+    int                 wait_started;
+    _Atomic uint32_t    wait_exited;
+    int                 wait_wedged;
+    ink_epdc_worker_t  *wctx;
+    ink_epdc_done_t     last_done;
 } ink_epdc_t;
 
 int  ink_epdc_open(ink_epdc_t *e, const char *fb_path, int dry_run);

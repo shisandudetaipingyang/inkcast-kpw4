@@ -5,6 +5,7 @@
 #include <errno.h>
 #include <fcntl.h>
 #include <linux/fb.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
@@ -145,56 +146,101 @@ static void notify_pipe(int fd) {
     }
 }
 
+/* Ref-counted heap context shared safely between main thread & EPDC waiter thread.
+ * Prevents data races and stack Use-After-Return even if a wedged kernel ioctl forces detach! */
+struct ink_epdc_worker {
+    pthread_mutex_t  mu;
+    pthread_cond_t   cv;
+    int              refs;
+    int              dry_run;
+    int              wait_fb_fd;   /* duplicated fb_fd owned exclusively by worker */
+    int              notify_fd;    /* duplicated done_pipe[1] owned exclusively by worker */
+    int              shutdown;
+    int              has_job;
+    int              done_ready;
+    uint32_t         job_marker;
+    uint32_t         job_frame_id;
+    uint8_t          job_wfm;
+    uint64_t         job_t0_ns;
+    uint32_t         active_marker;
+    uint32_t         active_frame_id;
+    uint8_t          active_wfm;
+    uint64_t         active_submit_ns;
+    uint32_t         consecutive_timeouts;
+    _Atomic uint32_t in_flight;
+    _Atomic uint32_t exited;
+    ink_epdc_done_t  last_done;
+};
+
+static void worker_release(ink_epdc_worker_t *w) {
+    if (!w) return;
+    pthread_mutex_lock(&w->mu);
+    int rem = --w->refs;
+    pthread_mutex_unlock(&w->mu);
+    if (rem == 0) {
+        if (w->wait_fb_fd >= 0) close(w->wait_fb_fd);
+        if (w->notify_fd >= 0) close(w->notify_fd);
+        pthread_cond_destroy(&w->cv);
+        pthread_mutex_destroy(&w->mu);
+        free(w);
+    }
+}
+
 static void *wait_thread_fn(void *arg) {
-    ink_epdc_t *e = (ink_epdc_t *)arg;
+    ink_epdc_worker_t *w = (ink_epdc_worker_t *)arg;
     for (;;) {
-        pthread_mutex_lock(&e->mu);
-        while (!e->wait_has_job && !e->wait_shutdown) {
-            pthread_cond_wait(&e->cv, &e->mu);
+        pthread_mutex_lock(&w->mu);
+        while (!w->has_job && !w->shutdown) {
+            pthread_cond_wait(&w->cv, &w->mu);
         }
-        if (e->wait_shutdown) {
-            pthread_mutex_unlock(&e->mu);
+        if (w->shutdown) {
+            pthread_mutex_unlock(&w->mu);
             break;
         }
-        uint32_t marker   = e->job_marker;
-        uint32_t frame_id = e->job_frame_id;
-        uint8_t  wfm      = e->job_wfm;
-        uint64_t t0       = e->job_t0_ns;
-        e->wait_has_job = 0;
-        pthread_mutex_unlock(&e->mu);
+        uint32_t marker   = w->job_marker;
+        uint32_t frame_id = w->job_frame_id;
+        uint8_t  wfm      = w->job_wfm;
+        uint64_t t0       = w->job_t0_ns;
+        int      dry_run  = w->dry_run;
+        int      fb_fd    = w->wait_fb_fd;
+        w->has_job = 0;
+        pthread_mutex_unlock(&w->mu);
 
         int rc = 0;
-        if (!e->dry_run && e->fb_fd >= 0) {
+        if (!dry_run && fb_fd >= 0) {
             struct ink_mxcfb_marker_data md;
             md.update_marker = marker;
             md.collision_test = 0u;
-            rc = ioctl(e->fb_fd, INK_MXCFB_WAIT_FOR_UPDATE_COMPLETE, &md);
+            rc = ioctl(fb_fd, INK_MXCFB_WAIT_FOR_UPDATE_COMPLETE, &md);
             if (rc < 0 && (errno == ENOTTY || errno == EINVAL)) {
                 uint32_t m_legacy = marker;
-                rc = ioctl(e->fb_fd, INK_MXCFB_WAIT_COMPLETE_PEARL, &m_legacy);
+                rc = ioctl(fb_fd, INK_MXCFB_WAIT_COMPLETE_PEARL, &m_legacy);
             }
         }
         uint64_t t1 = ink_now_ns();
         uint32_t dur_us = (t1 > t0) ? ns_to_us_nodiv(t1 - t0) : 0u;
 
-        /* Ownership check: ignore stale completion if watchdog already timed out this marker */
-        pthread_mutex_lock(&e->mu);
-        if (atomic_load_explicit(&e->in_flight, memory_order_acquire) == 1u &&
-            e->active_marker == marker) {
-            /* PW4 MXCFB_WAIT_FOR_UPDATE_COMPLETE returns >=0 on completion (0=clean, >0=collision bitmask) */
-            e->last_done.frame_id = frame_id;
-            e->last_done.wfm_used = wfm;
-            e->last_done.status   = (rc >= 0) ? (uint8_t)INK_ACK_OK : (uint8_t)INK_ACK_EPDC_ERR;
-            e->last_done.epdc_us  = dur_us;
+        /* Ownership check: notify pipe BEFORE releasing in_flight so main thread NEVER observes
+         * in_flight==0 with an empty pipe or stale leftover notification byte (fixes C-01)! */
+        pthread_mutex_lock(&w->mu);
+        if (!w->shutdown &&
+            atomic_load_explicit(&w->in_flight, memory_order_acquire) == 1u &&
+            w->active_marker == marker) {
+            w->last_done.frame_id = frame_id;
+            w->last_done.wfm_used = wfm;
+            w->last_done.status   = (rc >= 0) ? (uint8_t)INK_ACK_OK : (uint8_t)INK_ACK_EPDC_ERR;
+            w->last_done.epdc_us  = dur_us;
+            w->done_ready = 1;
             if (rc >= 0) {
-                e->consecutive_timeouts = 0u;
+                w->consecutive_timeouts = 0u;
             }
-            atomic_store_explicit(&e->in_flight, 0u, memory_order_release);
-            notify_pipe(e->done_pipe[1]);
+            notify_pipe(w->notify_fd);
+            atomic_store_explicit(&w->in_flight, 0u, memory_order_release);
         }
-        pthread_mutex_unlock(&e->mu);
+        pthread_mutex_unlock(&w->mu);
     }
-    atomic_store_explicit(&e->wait_exited, 1u, memory_order_release);
+    atomic_store_explicit(&w->exited, 1u, memory_order_release);
+    worker_release(w);
     return NULL;
 }
 
@@ -326,7 +372,7 @@ int ink_epdc_open(ink_epdc_t *e, const char *fb_path, int dry_run) {
         e->fb_inverted = (vinfo.bits_per_pixel == 8u && vinfo.grayscale == INK_GRAYSCALE_8BIT_INV) ? 1 : 0;
         if (e->fb_bpp != 8u || e->fb_stride < INKCAST_GRID_W ||
             e->fb_xres < INKCAST_GRID_W || e->fb_yres < INKCAST_GRID_H ||
-            (uint64_t)e->fb_stride * (uint64_t)(e->fb_yoffset + INKCAST_GRID_H) > (uint64_t)finfo.smem_len) {
+            (uint64_t)e->fb_stride * ((uint64_t)e->fb_yoffset + (uint64_t)INKCAST_GRID_H) > (uint64_t)finfo.smem_len) {
             close(e->fb_fd); e->fb_fd = -1;
             close(e->done_pipe[0]); close(e->done_pipe[1]);
             return -ENOTSUP;
@@ -359,13 +405,33 @@ int ink_epdc_open(ink_epdc_t *e, const char *fb_path, int dry_run) {
         fflush(stderr);
     }
 
-    pthread_mutex_init(&e->mu, NULL);
-    pthread_cond_init(&e->cv, NULL);
+    ink_epdc_worker_t *w = (ink_epdc_worker_t *)calloc(1u, sizeof(*w));
+    if (!w) {
+        ink_epdc_close(e);
+        return -ENOMEM;
+    }
+    pthread_mutex_init(&w->mu, NULL);
+    pthread_cond_init(&w->cv, NULL);
+    w->refs = 2;
+    w->dry_run = e->dry_run;
+    w->wait_fb_fd = (!e->dry_run && e->fb_fd >= 0) ? fcntl(e->fb_fd, F_DUPFD_CLOEXEC, 0) : -1;
+    w->notify_fd = fcntl(e->done_pipe[1], F_DUPFD_CLOEXEC, 0);
+    if (w->notify_fd < 0 || (!e->dry_run && e->fb_fd >= 0 && w->wait_fb_fd < 0)) {
+        w->refs = 1;
+        worker_release(w);
+        ink_epdc_close(e);
+        return -errno;
+    }
+    atomic_store_explicit(&w->in_flight, 0u, memory_order_relaxed);
+    atomic_store_explicit(&w->exited, 0u, memory_order_relaxed);
+    e->wctx = w;
     atomic_store_explicit(&e->wait_exited, 0u, memory_order_relaxed);
-    int rc = pthread_create(&e->wait_tid, NULL, wait_thread_fn, e);
+
+    int rc = pthread_create(&e->wait_tid, NULL, wait_thread_fn, w);
     if (rc != 0) {
-        pthread_cond_destroy(&e->cv);
-        pthread_mutex_destroy(&e->mu);
+        w->refs = 1;
+        worker_release(w);
+        e->wctx = NULL;
         ink_epdc_close(e);
         return -rc;
     }
@@ -375,39 +441,30 @@ int ink_epdc_open(ink_epdc_t *e, const char *fb_path, int dry_run) {
 
 void ink_epdc_close(ink_epdc_t *e) {
     if (!e) return;
-    if (e->wait_started) {
-        pthread_mutex_lock(&e->mu);
-        e->wait_shutdown = 1;
-        pthread_cond_signal(&e->cv);
-        pthread_mutex_unlock(&e->mu);
+    if (e->wait_started && e->wctx) {
+        ink_epdc_worker_t *w = e->wctx;
+        pthread_mutex_lock(&w->mu);
+        w->shutdown = 1;
+        pthread_cond_signal(&w->cv);
+        pthread_mutex_unlock(&w->mu);
 
         if (e->wait_wedged) {
-            /* Driver ioctl wedged: close fb_fd first and wait briefly instead of hanging forever in pthread_join */
-            if (!e->dry_run && e->fb_fd >= 0) {
-                if (e->fb_wc && e->fb_map_len > 0u) {
-                    munmap(e->fb_wc, e->fb_map_len);
-                    e->fb_wc = NULL;
-                }
-                close(e->fb_fd);
-                e->fb_fd = -1;
-                e->pwrdown_saved = 0;
-            }
             for (int i = 0; i < 20; ++i) {
-                if (atomic_load_explicit(&e->wait_exited, memory_order_acquire) != 0u) break;
+                if (atomic_load_explicit(&w->exited, memory_order_acquire) != 0u) break;
                 usleep(10000);
             }
-            if (atomic_load_explicit(&e->wait_exited, memory_order_acquire) != 0u) {
+            if (atomic_load_explicit(&w->exited, memory_order_acquire) != 0u) {
                 pthread_join(e->wait_tid, NULL);
-                pthread_cond_destroy(&e->cv);
-                pthread_mutex_destroy(&e->mu);
+                atomic_store_explicit(&e->wait_exited, 1u, memory_order_release);
             } else {
                 pthread_detach(e->wait_tid);
             }
         } else {
             pthread_join(e->wait_tid, NULL);
-            pthread_cond_destroy(&e->cv);
-            pthread_mutex_destroy(&e->mu);
+            atomic_store_explicit(&e->wait_exited, 1u, memory_order_release);
         }
+        worker_release(w);
+        e->wctx = NULL;
         e->wait_started = 0;
     }
     if (e->dry_run) {
@@ -432,7 +489,8 @@ void ink_epdc_close(ink_epdc_t *e) {
 }
 
 int ink_epdc_is_busy(const ink_epdc_t *e) {
-    return atomic_load_explicit(&e->in_flight, memory_order_acquire) != 0u;
+    if (!e || !e->wctx) return 0;
+    return atomic_load_explicit(&e->wctx->in_flight, memory_order_acquire) != 0u;
 }
 
 static void blit_rect_wc_nosync(ink_epdc_t *e, const uint8_t *shadow_y8,
@@ -570,60 +628,72 @@ int ink_epdc_submit_tiles(ink_epdc_t *e, const uint8_t *shadow_y8,
         }
     }
 
-    pthread_mutex_lock(&e->mu);
-    e->active_marker    = marker;
-    e->active_frame_id  = frame_id;
-    e->active_wfm       = wfm;
-    e->active_submit_ns = t0;
-    e->job_marker       = marker;
-    e->job_frame_id     = frame_id;
-    e->job_wfm          = wfm;
-    e->job_t0_ns        = t0;
-    e->wait_has_job     = 1;
-    atomic_store_explicit(&e->in_flight, 1u, memory_order_release);
-    pthread_cond_signal(&e->cv);
-    pthread_mutex_unlock(&e->mu);
+    ink_epdc_worker_t *wctx = e->wctx;
+    if (!wctx) return -EINVAL;
+    pthread_mutex_lock(&wctx->mu);
+    wctx->active_marker    = marker;
+    wctx->active_frame_id  = frame_id;
+    wctx->active_wfm       = wfm;
+    wctx->active_submit_ns = t0;
+    wctx->job_marker       = marker;
+    wctx->job_frame_id     = frame_id;
+    wctx->job_wfm          = wfm;
+    wctx->job_t0_ns        = t0;
+    wctx->done_ready       = 0;
+    wctx->has_job          = 1;
+    atomic_store_explicit(&wctx->in_flight, 1u, memory_order_release);
+    pthread_cond_signal(&wctx->cv);
+    pthread_mutex_unlock(&wctx->mu);
     return 0;
 }
 
 int ink_epdc_poll_done(ink_epdc_t *e, ink_epdc_done_t *out) {
+    if (!e || !e->wctx) return 0;
     uint8_t drain[16];
     ssize_t n = read(e->done_pipe[0], drain, sizeof(drain));
-    if (n <= 0) return 0;
-    pthread_mutex_lock(&e->mu);
-    if (out) *out = e->last_done;
-    pthread_mutex_unlock(&e->mu);
+    (void)n;
+    ink_epdc_worker_t *w = e->wctx;
+    pthread_mutex_lock(&w->mu);
+    if (!w->done_ready) {
+        pthread_mutex_unlock(&w->mu);
+        return 0;
+    }
+    w->done_ready = 0;
+    e->last_done = w->last_done;
+    if (out) *out = w->last_done;
+    pthread_mutex_unlock(&w->mu);
     return 1;
 }
 
 int ink_epdc_check_timeout(ink_epdc_t *e, ink_epdc_done_t *out_err) {
-    if (!ink_epdc_is_busy(e)) return 0;
+    if (!e || !e->wctx || !ink_epdc_is_busy(e)) return 0;
     uint64_t now = ink_now_ns();
-    pthread_mutex_lock(&e->mu);
-    if (atomic_load_explicit(&e->in_flight, memory_order_acquire) == 0u) {
-        pthread_mutex_unlock(&e->mu);
+    ink_epdc_worker_t *w = e->wctx;
+    pthread_mutex_lock(&w->mu);
+    if (atomic_load_explicit(&w->in_flight, memory_order_acquire) == 0u) {
+        pthread_mutex_unlock(&w->mu);
         return 0;
     }
-    uint64_t elapsed_ns = (now > e->active_submit_ns) ? (now - e->active_submit_ns) : 0ULL;
+    uint64_t elapsed_ns = (now > w->active_submit_ns) ? (now - w->active_submit_ns) : 0ULL;
     if (elapsed_ns < (uint64_t)INK_EPDC_TIMEOUT_MS * 1000000ULL) {
-        pthread_mutex_unlock(&e->mu);
+        pthread_mutex_unlock(&w->mu);
         return 0;
     }
     /* Invalidate active_marker so any late WAIT_COMPLETE from worker is discarded */
-    e->active_marker = 0u;
-    e->consecutive_timeouts++;
+    w->active_marker = 0u;
+    w->consecutive_timeouts++;
     if (out_err) {
-        out_err->frame_id = e->active_frame_id;
+        out_err->frame_id = w->active_frame_id;
         out_err->status   = (uint8_t)INK_ACK_EPDC_ERR;
-        out_err->wfm_used = e->active_wfm;
+        out_err->wfm_used = w->active_wfm;
         out_err->epdc_us  = ns_to_us_nodiv(elapsed_ns);
     }
-    uint32_t streak = e->consecutive_timeouts;
+    uint32_t streak = w->consecutive_timeouts;
     if (streak >= 2u) {
         e->wait_wedged = 1;
     }
-    atomic_store_explicit(&e->in_flight, 0u, memory_order_release);
-    pthread_mutex_unlock(&e->mu);
+    atomic_store_explicit(&w->in_flight, 0u, memory_order_release);
+    pthread_mutex_unlock(&w->mu);
     return (streak >= 2u) ? 2 : 1;
 }
 
@@ -633,23 +703,22 @@ int ink_epdc_probe_single_refresh(ink_epdc_t *e, const uint8_t *shadow_y8,
     int rc = ink_epdc_submit(e, shadow_y8, x0, y0, w, h, wfm, 0u, full_flash);
     if (rc < 0) return rc;
     uint64_t deadline = ink_now_ns() + (uint64_t)INK_EPDC_TIMEOUT_MS * 1000000ULL;
-    while (ink_epdc_is_busy(e)) {
+    for (;;) {
         ink_epdc_done_t done;
         if (ink_epdc_poll_done(e, &done)) {
             if (out_us) *out_us = done.epdc_us;
             return (done.status == INK_ACK_OK) ? 0 : -EIO;
         }
-        if (ink_now_ns() >= deadline) {
+        uint64_t now = ink_now_ns();
+        if (now >= deadline) {
             ink_epdc_check_timeout(e, &done);
             return -ETIMEDOUT;
         }
-        usleep(1000);
+        uint64_t rem_us = ns_to_us_nodiv(deadline - now);
+        int wait_ms = (int)((rem_us * 4294967ULL) >> 32);
+        if (wait_ms < 1) wait_ms = 1;
+        if (wait_ms > 50) wait_ms = 50;
+        struct pollfd pfd = { .fd = e->done_pipe[0], .events = POLLIN, .revents = 0 };
+        (void)poll(&pfd, 1, wait_ms);
     }
-    ink_epdc_done_t done;
-    if (ink_epdc_poll_done(e, &done)) {
-        if (out_us) *out_us = done.epdc_us;
-        return (done.status == INK_ACK_OK) ? 0 : -EIO;
-    }
-    if (out_us) *out_us = e->last_done.epdc_us;
-    return 0;
 }

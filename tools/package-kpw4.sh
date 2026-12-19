@@ -62,8 +62,16 @@ else
     umask 077
     printf "%s\n" "$TOKEN_HEX" > "$TOKEN_FILE"
 fi
-if [ "${#TOKEN_HEX}" -ne 64 ]; then
+if ! [[ "$TOKEN_HEX" =~ ^[0-9a-fA-F]{64}$ ]]; then
     echo "ERR: invalid 64-hex token in $TOKEN_FILE" >&2
+    exit 1
+fi
+if [ -n "$HOST_IP" ] && ! [[ "$HOST_IP" =~ ^[0-9]{1,3}(\.[0-9]{1,3}){3}$ ]]; then
+    echo "ERR: invalid --host IPv4 address: $HOST_IP" >&2
+    exit 1
+fi
+if ! [[ "$PORT" =~ ^[0-9]{1,5}$ ]] || [ "$PORT" -lt 1 ] || [ "$PORT" -gt 65535 ]; then
+    echo "ERR: invalid --port: $PORT" >&2
     exit 1
 fi
 
@@ -101,8 +109,8 @@ TOKEN_HEX="$TOKEN_HEX"
 EOF
 chmod 600 "$OUT_EXT/inkcast.conf"
 
-# Create optional tarball (for USBNetwork/SSH copy)
-tar -C "$OUT_USB" -czf "$TAR_OUT" extensions/inkcast documents
+# Create optional tarball with 0600 permissions (contains pre-shared pairing token)
+(umask 077 && tar -C "$OUT_USB" -czf "$TAR_OUT" extensions/inkcast documents)
 
 echo "=== KPW4 KUAL Package Ready ==="
 echo "  USB Folder : $OUT_EXT"
@@ -134,7 +142,7 @@ if [ "$DO_INSTALL" -eq 1 ]; then
     echo "[kpw4-install] Detected Kindle at: $MOUNT_PATH"
     mkdir -p "$MOUNT_PATH/extensions" "$MOUNT_PATH/documents"
     rm -rf "$MOUNT_PATH/extensions/inkcast"
-    cp -a "$OUT_EXT" "$MOUNT_PATH/extensions/inkcast"
+    cp -r --no-preserve=mode,ownership "$OUT_EXT" "$MOUNT_PATH/extensions/inkcast"
     cp -f "$OUT_USB/documents/InkCast-番茄小说.sh" "$MOUNT_PATH/documents/InkCast-番茄小说.sh"
     cp -f "$OUT_USB/documents/InkCast-硬件探针.sh" "$MOUNT_PATH/documents/InkCast-硬件探针.sh"
     sync

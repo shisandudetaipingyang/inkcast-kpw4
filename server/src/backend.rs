@@ -277,18 +277,48 @@ pub struct RedroidAgentBackend {
     rx_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
+fn read_exact_stream_deadline(
+    stream: &mut TcpStream,
+    mut dst: &mut [u8],
+    deadline: Instant,
+    stop: &AtomicBool,
+) -> io::Result<()> {
+    while !dst.is_empty() {
+        if stop.load(Ordering::Acquire) {
+            return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
+        }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "agent auth timeout"));
+        }
+        match stream.read(dst) {
+            Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
+            Ok(n) => dst = &mut dst[n..],
+            Err(ref e) if e.kind() == io::ErrorKind::Interrupted => continue,
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
+}
+
 fn authenticate_agent_stream(
     stream: &mut TcpStream,
     expected_auth_hex: &str,
+    stop: &AtomicBool,
 ) -> io::Result<()> {
     stream.set_nonblocking(false)?;
     stream.set_nodelay(true)?;
-    stream.set_read_timeout(Some(Duration::from_secs(5)))?;
+    stream.set_read_timeout(Some(Duration::from_millis(300)))?;
+    let deadline = Instant::now() + Duration::from_secs(3);
 
     let mut line = Vec::new();
     let mut b = [0u8; 1];
     while line.len() < 256 {
-        stream.read_exact(&mut b)?;
+        read_exact_stream_deadline(stream, &mut b, deadline, stop)?;
         if b[0] == b'\n' {
             break;
         }
@@ -304,13 +334,13 @@ fn authenticate_agent_stream(
     }
 
     let mut pkt_type = [0u8; 1];
-    stream.read_exact(&mut pkt_type)?;
+    read_exact_stream_deadline(stream, &mut pkt_type, deadline, stop)?;
     if pkt_type[0] == 0x7F {
         let mut lbuf = [0u8; 2];
-        stream.read_exact(&mut lbuf)?;
-        let elen = u16::from_be_bytes(lbuf) as usize;
+        read_exact_stream_deadline(stream, &mut lbuf, deadline, stop)?;
+        let elen = (u16::from_be_bytes(lbuf) as usize).min(512);
         let mut emsg = vec![0u8; elen];
-        stream.read_exact(&mut emsg)?;
+        read_exact_stream_deadline(stream, &mut emsg, deadline, stop)?;
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
             String::from_utf8_lossy(&emsg).to_string(),
@@ -323,7 +353,7 @@ fn authenticate_agent_stream(
         ));
     }
     let mut dims = [0u8; 4];
-    stream.read_exact(&mut dims)?;
+    read_exact_stream_deadline(stream, &mut dims, deadline, stop)?;
     let w = u16::from_be_bytes([dims[0], dims[1]]);
     let h = u16::from_be_bytes([dims[2], dims[3]]);
     if w != GRID_W || h != GRID_H {
@@ -360,6 +390,9 @@ fn read_exact_deadline(
         if stop.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
         }
+        if Instant::now() >= deadline {
+            return Err(io::Error::new(io::ErrorKind::TimedOut, "agent body timeout"));
+        }
         match reader.read(dst) {
             Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
             Ok(n) => dst = &mut dst[n..],
@@ -367,9 +400,7 @@ fn read_exact_deadline(
             Err(ref e)
                 if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
             {
-                if Instant::now() >= deadline {
-                    return Err(io::Error::new(io::ErrorKind::TimedOut, "agent body timeout"));
-                }
+                continue;
             }
             Err(e) => return Err(e),
         }
@@ -501,12 +532,13 @@ fn pump_agent_rx(
                     wire_bytes += 4;
                     let band_idx = u16::from_be_bytes([bhdr[0], bhdr[1]]) as usize;
                     let rows = u16::from_be_bytes([bhdr[2], bhdr[3]]) as usize;
-                    if band_idx >= GRID_TILES_Y as usize || rows == 0 || rows > BAND_HEIGHT {
+                    if band_idx >= GRID_TILES_Y as usize {
                         ok = false;
                         break;
                     }
                     let y0 = band_idx * BAND_HEIGHT;
-                    if y0 + rows > h {
+                    let expected_rows = BAND_HEIGHT.min(h.saturating_sub(y0));
+                    if rows != expected_rows || rows == 0 {
                         ok = false;
                         break;
                     }
@@ -720,7 +752,7 @@ impl RedroidAgentBackend {
                 return Err(io::Error::new(io::ErrorKind::Interrupted, "stopped"));
             }
             match listener.accept() {
-                Ok((mut s, _)) => match authenticate_agent_stream(&mut s, expected_auth_hex) {
+                Ok((mut s, _)) => match authenticate_agent_stream(&mut s, expected_auth_hex, &stop) {
                     Ok(()) => break s,
                     Err(e) => {
                         eprintln!("inkcast-server: rejected unauthorized agent connection: {}", e);
@@ -806,7 +838,7 @@ impl RedroidAgentBackend {
                     }
                     Err(_) => break,
                 };
-                if let Err(e) = authenticate_agent_stream(&mut next, &auth_bg) {
+                if let Err(e) = authenticate_agent_stream(&mut next, &auth_bg, &stop_bg) {
                     eprintln!("inkcast-server: rejected agent reconnect: {}", e);
                     continue;
                 }
@@ -1396,8 +1428,8 @@ fn render_synthetic_page(rgba: &mut [u8], page: u32, scroll_y: i32, input_count:
                     let gx = 68 + col * 36;
                     let gseed = pseed
                         .wrapping_mul(1664525)
-                        .wrapping_add((line as u32) * 1013904223)
-                        .wrapping_add((col as u32) * 2246822519);
+                        .wrapping_add((line as u32).wrapping_mul(1013904223))
+                        .wrapping_add((col as u32).wrapping_mul(2246822519));
                     draw_pseudo_cjk_glyph(rgba, gx, y, gseed, ink, body_top, body_bot);
                 }
                 if line + 1 == lines_in_para && para_idx % 2 == 0 {

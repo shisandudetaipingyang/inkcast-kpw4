@@ -1,6 +1,7 @@
 ﻿param(
     [Parameter(Mandatory = $true)][string]$KernelPath,
-    [Parameter(Mandatory = $true)][string]$ResumeExe
+    [Parameter(Mandatory = $true)][string]$ResumeExe,
+    [Parameter(Mandatory = $false)][string]$TargetUserProfile = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -36,14 +37,19 @@ $asciiKernelDir = Join-Path $env:ProgramData "InkCast"
 if (-not (Test-Path $asciiKernelDir)) {
     New-Item -Path $asciiKernelDir -ItemType Directory -Force | Out-Null
 }
+# Tighten ACL on C:\ProgramData\InkCast (Admins/SYSTEM full, Users read-only) so non-admins cannot tamper kernel
+try {
+    & icacls.exe $asciiKernelDir /inheritance:r /grant:r "*S-1-5-18:(OI)(CI)F" "*S-1-5-32-544:(OI)(CI)F" "*S-1-5-32-545:(OI)(CI)RX" 2>$null | Out-Null
+} catch {}
 $asciiKernelPath = Join-Path $asciiKernelDir "bzImage-wsl2-binderfs"
 if (Test-Path $KernelPath) {
     Copy-Item -Path $KernelPath -Destination $asciiKernelPath -Force
 }
 $effectiveKernel = if (Test-Path $asciiKernelPath) { $asciiKernelPath } else { $KernelPath }
 
-$wslCfgPath = Join-Path $env:USERPROFILE ".wslconfig"
-$wslBakPath = Join-Path $env:USERPROFILE ".wslconfig.inkcast-bak"
+$targetProfile = if ($TargetUserProfile -and (Test-Path $TargetUserProfile)) { $TargetUserProfile } else { $env:USERPROFILE }
+$wslCfgPath = Join-Path $targetProfile ".wslconfig"
+$wslBakPath = Join-Path $targetProfile ".wslconfig.inkcast-bak"
 $escapedKernel = $effectiveKernel.Replace("\", "\\")
 
 $hostRamGb = 8
@@ -179,33 +185,28 @@ if (Test-Path $wslCfgPath) {
     [System.IO.File]::WriteAllText($wslCfgPath, $defaultCfg + "`r`n", $utf8NoBom)
 }
 
-# 3. Allow Kindle Wi-Fi connections through Windows Firewall (TCP 8766 + UDP 8767 + App, both Private & Public)
+# 3. Allow Kindle LAN connections through Windows Firewall (TCP 8766 + UDP 8767 scoped to LocalSubnet only)
 foreach ($rule in @(
     @{ Name = "InkCast-TCP-8766"; Protocol = "TCP"; Port = 8766 },
     @{ Name = "InkCast-UDP-8767"; Protocol = "UDP"; Port = 8767 }
 )) {
     $existing = Get-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue
-    if (-not $existing) {
-        New-NetFirewallRule `
-            -DisplayName $rule.Name `
-            -Direction Inbound `
-            -Action Allow `
-            -Protocol $rule.Protocol `
-            -LocalPort $rule.Port `
-            -Profile Any | Out-Null
-    }
-}
-if ($ResumeExe -and (Test-Path $ResumeExe)) {
-    $appRule = Get-NetFirewallRule -DisplayName "InkCast-App" -ErrorAction SilentlyContinue
-    if ($appRule) {
-        Remove-NetFirewallRule -DisplayName "InkCast-App" -ErrorAction SilentlyContinue
+    if ($existing) {
+        Remove-NetFirewallRule -DisplayName $rule.Name -ErrorAction SilentlyContinue
     }
     New-NetFirewallRule `
-        -DisplayName "InkCast-App" `
+        -DisplayName $rule.Name `
         -Direction Inbound `
         -Action Allow `
-        -Program $ResumeExe `
-        -Profile Any | Out-Null
+        -Protocol $rule.Protocol `
+        -LocalPort $rule.Port `
+        -RemoteAddress LocalSubnet `
+        -Profile Private,Domain | Out-Null
+}
+# Remove legacy wildcard program rule if present from earlier versions
+$legacyAppRule = Get-NetFirewallRule -DisplayName "InkCast-App" -ErrorAction SilentlyContinue
+if ($legacyAppRule) {
+    Remove-NetFirewallRule -DisplayName "InkCast-App" -ErrorAction SilentlyContinue
 }
 
 # 4. Set WSL default version to 2 (best-effort; succeeds once WSL2 is active)

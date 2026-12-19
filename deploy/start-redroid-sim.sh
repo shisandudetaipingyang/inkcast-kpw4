@@ -180,6 +180,10 @@ else
     umask 077
     printf "%s\n" "$TOKEN_HEX" > "$TOKEN_FILE"
 fi
+if ! [[ "$TOKEN_HEX" =~ ^[0-9a-fA-F]{64}$ ]]; then
+    echo "ERR: invalid 64-hex token in $TOKEN_FILE" >&2
+    exit 1
+fi
 
 SRV_PID=""
 AGENT_PID=""

@@ -143,10 +143,10 @@ fn run_adb_shell_timeout(serial: &str, script: &str, timeout: Duration) -> Optio
         .stderr(Stdio::null())
         .spawn()
         .ok()?;
-    let mut stdout = child.stdout.take()?;
+    let stdout = child.stdout.take()?;
     let reader = std::thread::spawn(move || {
         let mut buf = Vec::with_capacity(4096);
-        let _ = stdout.read_to_end(&mut buf);
+        let _ = stdout.take(256 * 1024).read_to_end(&mut buf);
         buf
     });
     let deadline = Instant::now() + timeout;
@@ -157,7 +157,7 @@ fn run_adb_shell_timeout(serial: &str, script: &str, timeout: Duration) -> Optio
                 if Instant::now() >= deadline {
                     let _ = child.kill();
                     let _ = child.wait();
-                    let _ = reader.join();
+                    // Detach reader on timeout so a backgrounded daemon holding stdout can never deadlock probing!
                     return None;
                 }
                 std::thread::sleep(Duration::from_millis(15));
@@ -165,7 +165,6 @@ fn run_adb_shell_timeout(serial: &str, script: &str, timeout: Duration) -> Optio
             Err(_) => {
                 let _ = child.kill();
                 let _ = child.wait();
-                let _ = reader.join();
                 return None;
             }
         }

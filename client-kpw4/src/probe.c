@@ -55,7 +55,7 @@ static void probe_input_devices(void) {
         int has_key = (ev_bits[EV_KEY >> 3] >> (EV_KEY & 7)) & 1;
         struct input_absinfo aix = {0}, aiy = {0};
         const char *proto = "keys";
-        if (has_abs && ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) == 0) {
+        if (has_abs && ioctl(fd, EVIOCGBIT(EV_ABS, sizeof(abs_bits)), abs_bits) >= 0) {
             if (((abs_bits[ABS_MT_SLOT >> 3] >> (ABS_MT_SLOT & 7)) & 1) &&
                 ((abs_bits[ABS_MT_POSITION_X >> 3] >> (ABS_MT_POSITION_X & 7)) & 1)) {
                 proto = "MT-B";
