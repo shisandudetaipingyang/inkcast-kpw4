@@ -342,9 +342,9 @@ pub fn safe_eject_kindle(mount: &Path) -> Result<String, String> {
 pub fn safe_eject_kindle(mount: &Path) -> Result<String, String> {
     use std::os::windows::process::CommandExt;
     let s = mount.to_string_lossy();
-    let drive = s.trim_end_matches('\\');
+    let drive = s.trim_end_matches('\\').replace('\'', "''");
     let ps = format!(
-        "(New-Object -comObject Shell.Application).Namespace(17).ParseName('{}').InvokeVerb('Eject')",
+        "$ErrorActionPreference='Stop'; $item=(New-Object -comObject Shell.Application).Namespace(17).ParseName('{}'); if (-not $item) {{ exit 1 }}; $item.InvokeVerb('Eject')",
         drive
     );
     match Command::new("powershell")

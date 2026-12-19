@@ -6,8 +6,22 @@ set -u
 
 RUN_DIR="/var/tmp/inkcast-run"
 SNAP_DIR="/var/local/inkcast"
+PID_FILE="$RUN_DIR/start-inkcast.pid"
 
 mkdir -p "$RUN_DIR"
+
+# Prevent duplicate concurrent InkCast instances (double-tap in KUAL/Scriptlets)
+if [ "${1:-}" != "--probe" ] && [ "${INKCAST_REEXEC:-0}" != "1" ]; then
+    if [ -f "$PID_FILE" ]; then
+        OLD_PID=$(cat "$PID_FILE" 2>/dev/null || true)
+        if [ -n "$OLD_PID" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+            exit 0
+        fi
+    fi
+    if pidof inkcast-kpw4 >/dev/null 2>&1; then
+        exit 0
+    fi
+fi
 
 # Self-relocate off /mnt/us so even the parent /bin/sh holds ZERO open descriptors on /mnt/us
 if [ "${INKCAST_REEXEC:-0}" != "1" ]; then
@@ -66,12 +80,20 @@ RESTORED=0
 restore_kindle() {
     if [ "$RESTORED" -eq 0 ]; then
         RESTORED=1
+        rm -f "$PID_FILE" 2>/dev/null || true
         killall -CONT awesome cvm 2>/dev/null || true
         lipc-set-prop com.lab126.powerd preventScreenSaver 0 2>/dev/null || true
         sleep 0.3
         lipc-set-prop com.lab126.appmgrd start app://com.lab126.booklet.home 2>/dev/null || true
     fi
 }
+if [ -f "$PID_FILE" ]; then
+    OLD_PID=$(cat "$PID_FILE" 2>/dev/null || true)
+    if [ -n "$OLD_PID" ] && [ "$OLD_PID" != "$$" ] && kill -0 "$OLD_PID" 2>/dev/null; then
+        exit 0
+    fi
+fi
+printf "%s\n" "$$" > "$PID_FILE"
 trap restore_kindle EXIT INT TERM HUP
 
 sleep 1

@@ -271,7 +271,6 @@ impl EpdcScheduler {
 
     pub fn clear_tap_hold(&mut self) {
         self.tap_hold_until = None;
-        self.tap_window_until = None;
     }
 
     /// Credit & anti-backpressure check: prevents stuffing stale frames into kernel TCP `Send-Q`
@@ -619,11 +618,13 @@ mod tests {
         let mut s = EpdcScheduler::new(RefreshProfile::Adaptive);
         let t0 = Instant::now();
 
-        // Clean tap DOWN -> UP arms 220ms burst coalescing window
+        // Clean tap DOWN -> UP arms 240ms burst coalescing window
         s.on_touch(0, t0);
         s.on_touch(2, t0 + Duration::from_millis(15));
         // Frame 1 at +35ms -> 0ms instant dispatch (never delays single-frame page turns!)
         assert!(!s.should_hold_tap_transition(900, t0 + Duration::from_millis(35), false, false));
+        // Clearing hold after instant Frame 1 dispatch MUST preserve tap_window_until so Frame 2 is coalesced!
+        s.clear_tap_hold();
         // Rapid burst animation frame 2 at +80ms -> held & coalesced!
         assert!(s.should_hold_tap_transition(900, t0 + Duration::from_millis(80), false, false));
         assert!(!s.poll_tap_flush_due(t0 + Duration::from_millis(120)));

@@ -66,13 +66,16 @@ if (Test-Path $wslCfgPath) {
     } elseif ($inWsl2 -and -not $wroteKernel) {
         $out.Add("kernel=$escapedKernel")
     }
-    Set-Content -Path $wslCfgPath -Value $out -Encoding UTF8
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    [System.IO.File]::WriteAllText($wslCfgPath, ($out -join "`r`n") + "`r`n", $utf8NoBom)
 } else {
-    @(
+    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
+    $defaultCfg = @(
         "[wsl2]"
         "kernel=$escapedKernel"
         "localhostForwarding=true"
-    ) | Set-Content -Path $wslCfgPath -Encoding UTF8
+    ) -join "`r`n"
+    [System.IO.File]::WriteAllText($wslCfgPath, $defaultCfg + "`r`n", $utf8NoBom)
 }
 
 # 3. Allow Kindle Wi-Fi connections through Windows Firewall (TCP 8766 + UDP 8767)

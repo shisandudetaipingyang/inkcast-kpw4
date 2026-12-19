@@ -45,7 +45,14 @@ adb -s "$ADB_SERIAL" shell pm path "$ADB_KBD_PKG" | grep -q "^package:" || {
     exit 4
 }
 adb -s "$ADB_SERIAL" shell ime enable "$ADB_KBD_PKG/.AdbIME" >/dev/null 2>&1 || true
-adb -s "$ADB_SERIAL" shell ime set "$ADB_KBD_PKG/.AdbIME" >/dev/null 2>&1 || true
+# Keep LatinIME active for on-screen Kindle touch typing; InkcastAgent briefly switches to AdbIME during PC text injection
+if adb -s "$ADB_SERIAL" shell pm path com.android.inputmethod.latin 2>/dev/null | grep -q "^package:"; then
+    adb -s "$ADB_SERIAL" shell ime enable com.android.inputmethod.latin/.LatinIME >/dev/null 2>&1 || true
+    adb -s "$ADB_SERIAL" shell ime set com.android.inputmethod.latin/.LatinIME >/dev/null 2>&1 || true
+    adb -s "$ADB_SERIAL" shell settings put secure show_ime_with_hard_keyboard 1 >/dev/null 2>&1 || true
+else
+    adb -s "$ADB_SERIAL" shell ime set "$ADB_KBD_PKG/.AdbIME" >/dev/null 2>&1 || true
+fi
 
 echo "[4/5] Verifying Fanqie Novel ($FANQIE_PKG)..."
 adb -s "$ADB_SERIAL" shell pm path "$FANQIE_PKG" | grep -q "^package:" || {

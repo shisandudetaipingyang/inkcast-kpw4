@@ -254,16 +254,44 @@ fn clear_runonce_key() {
         .output();
 }
 
+fn ensure_adb_keyboard(ser: &str) {
+    let adbkb = runtime_dir().join("ADBKeyboard.apk");
+    if !adbkb.is_file() {
+        return;
+    }
+    let has_kb = adb_command()
+        .args(["-s", ser, "shell", "pm path com.android.adbkeyboard"])
+        .output()
+        .map(|o| String::from_utf8_lossy(&o.stdout).contains("package:"))
+        .unwrap_or(false);
+    if !has_kb {
+        let _ = adb_command()
+            .args(["-s", ser, "install", "-r", &adbkb.display().to_string()])
+            .output();
+    }
+}
+
 /// Start Redroid inside the isolated `InkCast-Redroid` WSL2 distro (no admin rights needed!)
 /// and wait for ADB (`127.0.0.1:5550` or `5555`) to become online.
 pub fn ensure_wsl_redroid_awake(engine: &ServerEngine) -> io::Result<()> {
     if !is_wsl_distro_installed() {
         return Ok(());
     }
-    // Fast check: if ADB port 5550 is already responding, skip WSL wake
+    // Fast check: only skip WSL wake when Redroid is genuinely booted & responding over ADB
+    // (avoids false positive when socat listens on 5550 after runc crashed).
     let sa5550 = SocketAddr::from(([127, 0, 0, 1], 5550));
     if TcpStream::connect_timeout(&sa5550, Duration::from_millis(200)).is_ok() {
-        return Ok(());
+        let ser = "127.0.0.1:5550";
+        let _ = adb_command().args(["connect", ser]).output();
+        let booted = adb_command()
+            .args(["-s", ser, "shell", "getprop sys.boot_completed"])
+            .output()
+            .map(|o| o.status.success() && String::from_utf8_lossy(&o.stdout).trim() == "1")
+            .unwrap_or(false);
+        if booted {
+            ensure_adb_keyboard(ser);
+            return Ok(());
+        }
     }
 
     engine.log("正在唤醒内置 Redroid 安卓环境（免 Docker Desktop）...");
@@ -297,20 +325,7 @@ pub fn ensure_wsl_redroid_awake(engine: &ServerEngine) -> io::Result<()> {
                     .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
                     .unwrap_or_default();
                 if st == "1" {
-                    // Auto-install bundled ADBKeyboard.apk once if missing
-                    let adbkb = runtime_dir().join("ADBKeyboard.apk");
-                    if adbkb.is_file() {
-                        let has_kb = adb_command()
-                            .args(["-s", &ser, "shell", "pm path com.android.adbkeyboard"])
-                            .output()
-                            .map(|o| String::from_utf8_lossy(&o.stdout).contains("package:"))
-                            .unwrap_or(false);
-                        if !has_kb {
-                            let _ = adb_command()
-                                .args(["-s", &ser, "install", "-r", &adbkb.display().to_string()])
-                                .output();
-                        }
-                    }
+                    ensure_adb_keyboard(&ser);
                     return Ok(());
                 }
             }
@@ -469,13 +484,14 @@ pub fn download_and_install_fanqie_async(engine: Arc<ServerEngine>) {
     std::thread::spawn(move || {
         engine.log("正在从番茄小说官网获取最新安装包（约 150 MB）...");
         let dst = std::env::temp_dir().join("fanqie_official.apk");
+        let dst_ps = dst.display().to_string().replace('\'', "''");
         let ps_script = format!(
             "$ProgressPreference='SilentlyContinue'; \
              $html=(Invoke-WebRequest -UseBasicParsing -Uri 'https://www.changdunovel.com/' -TimeoutSec 20).Content; \
              $m=[regex]::Match($html, 'https://[^\"\\x27\\s<>]+\\.apk[^\"\\x27\\s<>]*'); \
              if (-not $m.Success) {{ exit 2 }}; \
              Invoke-WebRequest -UseBasicParsing -Uri $m.Value -OutFile '{}' -TimeoutSec 180",
-            dst.display()
+            dst_ps
         );
         let res = ps_cmd().args(["-NoProfile", "-Command", &ps_script]).output();
         match res {

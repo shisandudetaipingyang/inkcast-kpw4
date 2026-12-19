@@ -39,7 +39,7 @@ mkdir -p "$DIST_DIR" "$CACHE_DIR" "$HOME/.local/bin"
 T0=$(date +%s%3N)
 
 hash_tree() {
-    find "$@" -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.java' -o -name '*.c' -o -name '*.h' -o -name '*.S' -o -name 'Makefile' -o -name 'build.sh' -o -name 'debloat-redroid.sh' \) 2>/dev/null \
+    find "$@" -type f \( -name '*.rs' -o -name '*.toml' -o -name '*.java' -o -name '*.c' -o -name '*.h' -o -name '*.S' -o -name '*.sh' -o -name '*.json' -o -name '*.xml' -o -name 'Makefile' \) 2>/dev/null \
         | sort | xargs -r sha256sum | sha256sum | awk '{print $1}'
 }
 
@@ -100,7 +100,7 @@ fi
 APP_BIN="$ROOT/server-app/target/release/inkcast-server-app"
 SRV_BIN="$ROOT/server/target/release/inkcast_server"
 
-H_APP="$(hash_tree "$ROOT/server-app/Cargo.toml" "$ROOT/server-app/build.rs" "$ROOT/server-app/src" "$ROOT/server/Cargo.toml" "$ROOT/server/src" "$ROOT/android-agent/InkcastAgent.java" "$ROOT/deploy/debloat-redroid.sh" "$ROOT/client-kpw4/src" "$ROOT/client-kpw4/kual")"
+H_APP="$(hash_tree "$ROOT/server-app/Cargo.toml" "$ROOT/server-app/build.rs" "$ROOT/server-app/src" "$ROOT/server/Cargo.toml" "$ROOT/server/src" "$ROOT/android-agent/InkcastAgent.java" "$ROOT/deploy/debloat-redroid.sh" "$ROOT/client-kpw4/src" "$ROOT/client-kpw4/kual" "$ROOT/proto")"
 H_SRV="$(hash_tree "$ROOT/server/Cargo.toml" "$ROOT/server/src")"
 
 echo "=== [2/4] Parallel Precompilation (All-in-One App || Core Server) ==="

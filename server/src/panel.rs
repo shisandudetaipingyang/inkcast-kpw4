@@ -390,37 +390,63 @@ pub fn execute_action(ctx: &Arc<PanelContext>, body: &str) -> (u16, String) {
             };
             match action.as_str() {
                 "launch_fanqie" => {
-                    let _ = adb_command()
+                    let res = adb_command()
                         .args([
                             "-s",
                             &serial,
                             "shell",
-                            "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true",
+                            "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read",
                         ])
                         .output();
                     ctx.invalidate_cache();
-                    (200, "{\"ok\":true,\"message\":\"已切回番茄小说（保留当前阅读页）\"}".to_string())
+                    match res {
+                        Ok(o) if o.status.success() => (200, "{\"ok\":true,\"message\":\"已切回番茄小说（保留当前阅读页）\"}".to_string()),
+                        Ok(o) => {
+                            let err = String::from_utf8_lossy(&o.stderr);
+                            let out = String::from_utf8_lossy(&o.stdout);
+                            let msg = if err.trim().is_empty() { out.trim() } else { err.trim() };
+                            (502, format!("{{\"ok\":false,\"error\":\"切回番茄失败: {}\"}}", json_escape(msg)))
+                        }
+                        Err(e) => (502, format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e.to_string()))),
+                    }
                 }
                 "restart_fanqie" => {
-                    let _ = adb_command()
-                        .args(["-s", &serial, "shell", "am force-stop com.dragon.read && am start -n com.dragon.read/.pages.splash.SplashActivity"])
+                    let res = adb_command()
+                        .args([
+                            "-s",
+                            &serial,
+                            "shell",
+                            "am force-stop com.dragon.read && am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read",
+                        ])
                         .output();
                     ctx.invalidate_cache();
-                    (200, "{\"ok\":true,\"message\":\"已重启番茄小说进程\"}".to_string())
+                    match res {
+                        Ok(o) if o.status.success() => (200, "{\"ok\":true,\"message\":\"已重启番茄小说进程\"}".to_string()),
+                        Ok(o) => (502, format!("{{\"ok\":false,\"error\":\"重启失败: {}\"}}", json_escape(String::from_utf8_lossy(&o.stderr).trim()))),
+                        Err(e) => (502, format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e.to_string()))),
+                    }
                 }
                 "trim_memory" => {
-                    let _ = adb_command()
+                    let res = adb_command()
                         .args(["-s", &serial, "shell", "am send-trim-memory com.dragon.read RUNNING_CRITICAL && am send-trim-memory com.dragon.read COMPLETE"])
                         .output();
                     ctx.invalidate_cache();
-                    (200, "{\"ok\":true,\"message\":\"已无感触发番茄小说内存缓存回收（不断开阅读页）\"}".to_string())
+                    match res {
+                        Ok(o) if o.status.success() => (200, "{\"ok\":true,\"message\":\"已无感触发番茄小说内存缓存回收（不断开阅读页）\"}".to_string()),
+                        Ok(o) => (502, format!("{{\"ok\":false,\"error\":\"内存回收失败: {}\"}}", json_escape(String::from_utf8_lossy(&o.stderr).trim()))),
+                        Err(e) => (502, format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e.to_string()))),
+                    }
                 }
                 "fix_mtu" => {
-                    let _ = adb_command()
+                    let res = adb_command()
                         .args(["-s", &serial, "shell", "ip link set eth0 mtu 1280"])
                         .output();
                     ctx.invalidate_cache();
-                    (200, "{\"ok\":true,\"message\":\"已设置容器 eth0 MTU = 1280（防 Tailscale PMTU 黑洞）\"}".to_string())
+                    match res {
+                        Ok(o) if o.status.success() => (200, "{\"ok\":true,\"message\":\"已设置容器 eth0 MTU = 1280（防 Tailscale PMTU 黑洞）\"}".to_string()),
+                        Ok(o) => (502, format!("{{\"ok\":false,\"error\":\"设置 MTU 失败: {}\"}}", json_escape(String::from_utf8_lossy(&o.stderr).trim()))),
+                        Err(e) => (502, format!("{{\"ok\":false,\"error\":\"{}\"}}", json_escape(&e.to_string()))),
+                    }
                 }
                 "debloat" => {
                     let script = ctx.repo_root.join("deploy/debloat-redroid.sh");
@@ -460,7 +486,7 @@ pub fn execute_action(ctx: &Arc<PanelContext>, body: &str) -> (u16, String) {
                     let ctx_bg = Arc::clone(ctx);
                     std::thread::spawn(move || {
                         let cmd_str = format!(
-                            "cmd package compile -m {} -f com.dragon.read && cmd package compile -m {} -f com.android.adbkeyboard && cmd package compile --compile-layouts com.dragon.read; touch /data/local/tmp/.fanqie_aot_done",
+                            "cmd package compile -m {} -f com.dragon.read && (cmd package compile -m {} -f com.android.adbkeyboard || true) && (cmd package compile --compile-layouts com.dragon.read || true) && touch /data/local/tmp/.fanqie_aot_done",
                             mode, mode
                         );
                         let res = adb_command()

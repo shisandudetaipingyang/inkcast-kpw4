@@ -2,6 +2,28 @@ use std::env;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::time::SystemTime;
+
+fn newest_mtime(path: &Path) -> Option<SystemTime> {
+    if path.is_file() {
+        return fs::metadata(path).ok().and_then(|m| m.modified().ok());
+    }
+    let mut best: Option<SystemTime> = None;
+    if let Ok(entries) = fs::read_dir(path) {
+        for ent in entries.flatten() {
+            let p = ent.path();
+            if p.file_name().and_then(|n| n.to_str()) == Some("build") {
+                continue;
+            }
+            if let Some(t) = newest_mtime(&p) {
+                if best.map(|b| t > b).unwrap_or(true) {
+                    best = Some(t);
+                }
+            }
+        }
+    }
+    best
+}
 
 fn copy_lf_normalized(src: &Path, dst: &Path) {
     let raw = fs::read_to_string(src)
@@ -27,6 +49,8 @@ fn main() {
     let kpw4_config_xml = root.join("client-kpw4/kual/config.xml");
     let kpw4_menu_json = root.join("client-kpw4/kual/menu.json");
 
+    let kpw4_src_dir = root.join("client-kpw4/src");
+    let proto_dir = root.join("proto");
     for p in [
         &agent_src,
         &agent_build_sh,
@@ -36,6 +60,8 @@ fn main() {
         &kpw4_menu_json,
         &kpw4_arm,
         &kpw4_probe,
+        &kpw4_src_dir,
+        &proto_dir,
     ] {
         println!("cargo:rerun-if-changed={}", p.display());
     }
@@ -68,7 +94,28 @@ fn main() {
         assert!(status.success(), "android-agent/build.sh failed");
     }
 
-    if !kpw4_arm.is_file() || !kpw4_probe.is_file() {
+    let need_kpw4_build = if !kpw4_arm.is_file() || !kpw4_probe.is_file() {
+        true
+    } else if use_prebuilt || host_windows {
+        false
+    } else {
+        let src_newest = [newest_mtime(&kpw4_src_dir), newest_mtime(&proto_dir)]
+            .into_iter()
+            .flatten()
+            .max();
+        let bin_oldest = [
+            fs::metadata(&kpw4_arm).ok().and_then(|m| m.modified().ok()),
+            fs::metadata(&kpw4_probe).ok().and_then(|m| m.modified().ok()),
+        ]
+        .into_iter()
+        .flatten()
+        .min();
+        match (src_newest, bin_oldest) {
+            (Some(s), Some(b)) => s > b,
+            _ => false,
+        }
+    };
+    if need_kpw4_build {
         if host_windows {
             panic!(
                 "missing prebuilt Kindle ARMv7 binaries ({} / {}); build client-kpw4 on Linux/CI first",

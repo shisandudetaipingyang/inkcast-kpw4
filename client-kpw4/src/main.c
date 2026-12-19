@@ -14,17 +14,32 @@
 #include "../../proto/inkcast_proto.h"
 
 #include <errno.h>
+#include <fcntl.h>
 #include <poll.h>
 #include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/stat.h>
 #include <unistd.h>
 
 static volatile sig_atomic_t g_stop = 0;
 static ink_touch_t *g_touch_ptr = NULL;
 static ink_epdc_t  *g_epdc_ptr  = NULL;
+static int          g_lock_fd   = -1;
+
+static uint8_t wfm_priority(uint8_t wfm) {
+    switch (wfm) {
+    case INK_MXCFB_WF_GC16:  return 5u;
+    case INK_MXCFB_WF_GL16:
+    case INK_MXCFB_WF_GLR16: return 4u;
+    case INK_MXCFB_WF_DU4:   return 3u;
+    case INK_MXCFB_WF_DU:    return 2u;
+    case INK_MXCFB_WF_A2:    return 1u;
+    default:                 return 0u;
+    }
+}
 
 static void on_signal(int sig) {
     (void)sig;
@@ -39,6 +54,10 @@ static void emergency_cleanup(void) {
     if (g_epdc_ptr) {
         ink_epdc_close(g_epdc_ptr);
         g_epdc_ptr = NULL;
+    }
+    if (g_lock_fd >= 0) {
+        close(g_lock_fd);
+        g_lock_fd = -1;
     }
 }
 
@@ -130,6 +149,21 @@ int main(int argc, char **argv) {
     signal(SIGHUP, on_signal);
     signal(SIGPIPE, SIG_IGN);
     atexit(emergency_cleanup);
+
+    /* Single-instance lock on real Kindle hardware so double-tapping KUAL/scriptlet
+     * never launches two clients contending for /dev/fb0 and /dev/input. */
+    if (!dry_run && sim_turns == 0) {
+        (void)mkdir("/var/tmp/inkcast-run", 0755);
+        int lfd = open("/var/tmp/inkcast-run/inkcast-kpw4.lock", O_CREAT | O_RDWR | O_CLOEXEC, 0600);
+        if (lfd >= 0) {
+            if (flock(lfd, LOCK_EX | LOCK_NB) != 0) {
+                fprintf(stderr, "inkcast-kpw4: another instance is already running, exiting\n");
+                close(lfd);
+                return 0;
+            }
+            g_lock_fd = lfd;
+        }
+    }
 
     ink_tile_tables_init();
     size_t frame_sz = (size_t)INKCAST_GRID_W * (size_t)INKCAST_GRID_H;
@@ -431,7 +465,7 @@ int main(int argc, char **argv) {
         }
 
         /* Handle incoming network frame */
-        if (pfds[0].revents & (POLLIN | POLLHUP | POLLERR)) {
+        if (!g_stop && (pfds[0].revents & (POLLIN | POLLHUP | POLLERR))) {
             uint8_t mt = 0u; uint16_t fl = 0u; uint32_t plen = 0u;
             const uint8_t *pay = NULL;
             int rr = ink_net_recv_msg(&net, wire_buf, wire_cap, &mt, &fl, &pay, &plen, 200);
@@ -462,9 +496,12 @@ int main(int argc, char **argv) {
                     if (hud.visible) {
                         ink_hud_on_remote_frame(&hud, shadow_y8);
                     }
+                    int had_pending = (pending_dirty.count > 0u);
                     ink_tile_mask_merge(&pending_dirty, &delta_dirty);
                     pending_frame_id = fid;
-                    pending_wfm = wfm;
+                    if (!had_pending || wfm_priority(wfm) >= wfm_priority(pending_wfm)) {
+                        pending_wfm = wfm;
+                    }
                     frames_received++;
                     if (!dry_run && (frames_received & 63u) == 0u) {
                         fprintf(stderr, "inkcast-stats: frames=%u dec_ema_us=%u epdc_ema_us=%u last_wfm=%u\n",

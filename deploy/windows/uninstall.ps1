@@ -2,17 +2,26 @@
 
 Write-Host "=== InkCast Windows 环境卸载与还原 ===" -ForegroundColor Cyan
 
+# 0. Stop any running InkCast Windows GUI / bundled adb.exe before removing data directories
+Write-Host "[0/4] 正在关闭运行中的 InkCast 与 ADB 进程..."
+Stop-Process -Name "InkCast-Windows","inkcast-server-windows","adb" -Force -ErrorAction SilentlyContinue
+Start-Sleep -Milliseconds 500
+
 # 1. Stop & unregister isolated InkCast-Redroid WSL2 distro (never touches user's other WSL distros)
 Write-Host "[1/4] 正在停止并卸载 InkCast-Redroid 安卓容器环境..."
 & wsl.exe -d InkCast-Redroid -- /opt/inkcast/stop-redroid.sh 2>$null | Out-Null
 & wsl.exe --terminate InkCast-Redroid 2>$null | Out-Null
 & wsl.exe --unregister InkCast-Redroid 2>$null | Out-Null
 
-# 2. Remove local app data & RunOnce key
-Write-Host "[2/4] 正在清理本地缓存与自动续装项..."
-$dataDir = Join-Path $env:LOCALAPPDATA "InkCast"
-if (Test-Path $dataDir) {
-    Remove-Item -Path $dataDir -Recurse -Force -ErrorAction SilentlyContinue
+# 2. Remove local app data, pairing token, & RunOnce key
+Write-Host "[2/4] 正在清理本地缓存、配对密钥与自动续装项..."
+foreach ($dir in @(
+    (Join-Path $env:LOCALAPPDATA "InkCast"),
+    (Join-Path $env:APPDATA "InkCast")
+)) {
+    if ($dir -and (Test-Path $dir)) {
+        Remove-Item -Path $dir -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
 Remove-ItemProperty -Path "HKCU:\Software\Microsoft\Windows\CurrentVersion\RunOnce" -Name "InkCastDeployResume" -ErrorAction SilentlyContinue
 

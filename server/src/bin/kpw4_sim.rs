@@ -13,11 +13,20 @@ use inkcast_server::proto::{
 use std::collections::VecDeque;
 use std::io::{self, Read, Write};
 use std::net::{TcpListener, TcpStream, ToSocketAddrs};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 const MAX_LOG_LINES: usize = 60;
+const MAX_HTTP_CONNS: usize = 32;
+
+struct ConnGuard(Arc<AtomicUsize>);
+impl Drop for ConnGuard {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::AcqRel);
+    }
+}
 
 #[derive(Clone, Debug)]
 struct FrameSummary {
@@ -157,6 +166,36 @@ fn read_wire_frame(stream: &mut TcpStream, authenticated: bool) -> io::Result<Ve
     Ok(wire)
 }
 
+/// Peek first byte with a short 8ms poll timeout; once a frame begins, read the complete
+/// header + payload + MAC with a 3s timeout so partial TCP reads NEVER tear or desync the stream.
+fn read_wire_frame_poll(stream: &mut TcpStream, authenticated: bool) -> io::Result<Option<Vec<u8>>> {
+    stream.set_read_timeout(Some(Duration::from_millis(8)))?;
+    let mut hdr_buf = [0u8; HEADER_SIZE];
+    match stream.read(&mut hdr_buf[..1]) {
+        Ok(0) => return Err(io::Error::new(io::ErrorKind::UnexpectedEof, "eof")),
+        Ok(_) => {}
+        Err(ref e)
+            if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+        {
+            return Ok(None);
+        }
+        Err(e) => return Err(e),
+    }
+    stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+    stream.read_exact(&mut hdr_buf[1..])?;
+    let hdr = Header::decode(&hdr_buf)
+        .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)))?;
+    let extra = (hdr.payload_len as usize) + if authenticated { SESSION_MAC_SIZE } else { 0 };
+    if extra > MAX_PAYLOAD_LEN + SESSION_MAC_SIZE {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "oversized frame"));
+    }
+    let mut wire = Vec::with_capacity(HEADER_SIZE + extra);
+    wire.extend_from_slice(&hdr_buf);
+    wire.resize(HEADER_SIZE + extra, 0);
+    stream.read_exact(&mut wire[HEADER_SIZE..])?;
+    Ok(Some(wire))
+}
+
 fn run_inkcast_client(
     host: String,
     port: u16,
@@ -192,7 +231,11 @@ fn run_single_session(
     hub: &Arc<SimHub>,
     rx_cmd: &Receiver<OutboundCmd>,
 ) -> io::Result<()> {
-    let mut stream = TcpStream::connect(target)?;
+    let sock_addr = target
+        .to_socket_addrs()?
+        .next()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "cannot resolve server addr"))?;
+    let mut stream = TcpStream::connect_timeout(&sock_addr, Duration::from_secs(5))?;
     stream.set_nodelay(true)?;
     stream.set_read_timeout(Some(Duration::from_secs(5)))?;
 
@@ -224,6 +267,9 @@ fn run_single_session(
     }
     let chal = ChallengePayload::decode(&c_pay)
         .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)))?;
+    if chal.lut_ver != 1 {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "unsupported lut_ver"));
+    }
     let chal_arr = chal.encode();
 
     // 3. Send MSG_AUTH
@@ -263,17 +309,33 @@ fn run_single_session(
     // Client transmits with c2s, receives with s2c
     codec.enable_session_mac(keys.c2s, keys.s2c);
 
-    {
-        let mut st = hub.state.lock().unwrap();
+    let (sync_mode, sync_tone, sync_af, sync_y1) = {
+        let mut st = hub.state.lock().unwrap_or_else(|e| e.into_inner());
         st.connected = true;
-        st.web_port = wel.web_port;
+        if wel.web_port != 0 {
+            st.web_port = wel.web_port;
+        }
         st.status_msg = format!("authenticated ({})", target);
         st.push_log(format!(
             "[AUTH] Handshake OK · HMAC-SHA256 active · web_port={}",
             wel.web_port
         ));
-    }
+        (st.mode, st.tone_preset, st.anti_flicker, st.ultra_lite_y1)
+    };
     hub.frame_cv.notify_all();
+
+    // Re-sync local UI settings (mode/tone/anti_flicker/ultra_y1) after reconnect
+    for (cmd, arg) in [
+        (6u8, sync_mode),
+        (7u8, sync_tone),
+        (8u8, if sync_af { 0 } else { 1 }),
+        (9u8, if sync_y1 { 1 } else { 0 }),
+    ] {
+        let kw = codec
+            .encode_frame(MsgType::KeyCmd, 0, &KeyCmdPayload { cmd, arg }.encode())
+            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
+        stream.write_all(&kw)?;
+    }
 
     // Request initial keyframe
     let kf = KeyframeReqPayload { reason: 1 };
@@ -282,8 +344,6 @@ fn run_single_session(
         .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
     stream.write_all(&kf_wire)?;
     stream.flush()?;
-
-    stream.set_read_timeout(Some(Duration::from_millis(8)))?;
 
     let mut local_canvas = vec![0xFFu8; FRAME_PIXELS];
 
@@ -365,9 +425,9 @@ fn run_single_session(
             stream.flush()?;
         }
 
-        // 2. Poll incoming frames from inkcast_server
-        match read_wire_frame(&mut stream, true) {
-            Ok(wire) => {
+        // 2. Poll incoming frames from inkcast_server without mid-frame timeout tearing
+        match read_wire_frame_poll(&mut stream, true)? {
+            Some(wire) => {
                 let wire_bytes = wire.len();
                 let (hdr, payload) = codec
                     .decode_frame(&wire)
@@ -380,7 +440,7 @@ fn run_single_session(
                             if epdc_delay_ms > 0 {
                                 std::thread::sleep(Duration::from_millis(epdc_delay_ms));
                             }
-                            let epdc_us = (epdc_delay_ms as u32) * 1000;
+                            let epdc_us = (epdc_delay_ms.min(4_000_000) as u32) * 1000;
                             update_frame_state(hub, &local_canvas, meta, wire_bytes, decode_us);
 
                             let ack = FrameAckPayload {
@@ -400,10 +460,15 @@ fn run_single_session(
                         Err(e) => {
                             hub.state
                                 .lock()
-                                .unwrap()
+                                .unwrap_or_else(|p| p.into_inner())
                                 .push_log(format!("[ERR] decode failed: {:?}", e));
+                            let err_fid = if payload.len() >= 4 {
+                                u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                            } else {
+                                0
+                            };
                             let ack = FrameAckPayload {
-                                frame_id: 0,
+                                frame_id: err_fid,
                                 status: AckStatus::DecodeErr,
                                 wfm_used: 0,
                                 pending_tiles: 0,
@@ -422,11 +487,15 @@ fn run_single_session(
                             stream.flush()?;
                         }
                     }
+                } else if hdr.msg_type == MsgType::Ping && payload.len() == 8 {
+                    let pong = codec
+                        .encode_frame(MsgType::Pong, 0, &payload)
+                        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
+                    stream.write_all(&pong)?;
+                    stream.flush()?;
                 }
             }
-            Err(ref e)
-                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut => {}
-            Err(e) => return Err(e),
+            None => {}
         }
     }
 }
@@ -549,7 +618,7 @@ fn forward_web_proxy(
     s.write_all(req.as_bytes())?;
     s.flush()?;
     let mut resp = Vec::new();
-    let _ = s.read_to_end(&mut resp);
+    let _ = s.take(65536).read_to_end(&mut resp);
     let split = resp.windows(4).position(|w| w == b"\r\n\r\n");
     let (hdr_bytes, body_bytes) = match split {
         Some(pos) => (&resp[..pos], resp[pos + 4..].to_vec()),
@@ -619,17 +688,43 @@ fn handle_http_conn(
             if let Some(pos) = raw.windows(4).position(|w| w == b"\r\n\r\n") {
                 hdr_end = Some(pos + 4);
                 let head = String::from_utf8_lossy(&raw[..pos]);
+                let mut seen_cl: Option<usize> = None;
                 for line in head.lines().skip(1) {
                     if let Some((k, v)) = line.split_once(':') {
                         if k.trim().eq_ignore_ascii_case("content-length") {
-                            content_len = v.trim().parse().unwrap_or(0);
+                            let parsed = match v.trim().parse::<usize>() {
+                                Ok(n) => n,
+                                Err(_) => {
+                                    let _ = send_http(&mut stream, "400 Bad Request", "text/plain", "", b"bad content-length");
+                                    return;
+                                }
+                            };
+                            if let Some(prev) = seen_cl {
+                                if prev != parsed {
+                                    let _ = send_http(&mut stream, "400 Bad Request", "text/plain", "", b"conflicting content-length");
+                                    return;
+                                }
+                            }
+                            if parsed > 32768 {
+                                let _ = send_http(&mut stream, "413 Payload Too Large", "text/plain", "", b"too large");
+                                return;
+                            }
+                            seen_cl = Some(parsed);
+                            content_len = parsed;
                         }
                     }
                 }
             }
         }
         if let Some(he) = hdr_end {
-            if raw.len() >= he + content_len {
+            let need = match he.checked_add(content_len) {
+                Some(v) => v,
+                None => {
+                    let _ = send_http(&mut stream, "413 Payload Too Large", "text/plain", "", b"too large");
+                    return;
+                }
+            };
+            if raw.len() >= need {
                 break;
             }
         }
@@ -640,7 +735,7 @@ fn handle_http_conn(
         None => return,
     };
     let head = String::from_utf8_lossy(&raw[..he - 4]).into_owned();
-    let body_end = (he + content_len).min(raw.len());
+    let body_end = he.saturating_add(content_len).min(raw.len());
     let body = String::from_utf8_lossy(&raw[he..body_end]).into_owned();
 
     let mut lines = head.lines();
@@ -751,15 +846,17 @@ fn handle_http_conn(
                 .and_then(|v| v.parse().ok())
                 .unwrap_or(0);
 
-            let mut st = hub.state.lock().unwrap();
-            if st.last.frame_seq <= after {
+            let mut st = hub.state.lock().unwrap_or_else(|e| e.into_inner());
+            if st.last.frame_seq == 0 || st.last.frame_seq == after {
                 let (guard, _) = hub
                     .frame_cv
-                    .wait_timeout_while(st, Duration::from_secs(12), |s| s.last.frame_seq <= after)
-                    .unwrap();
+                    .wait_timeout_while(st, Duration::from_secs(12), |s| {
+                        s.last.frame_seq == 0 || s.last.frame_seq == after
+                    })
+                    .unwrap_or_else(|e| e.into_inner());
                 st = guard;
             }
-            if st.last.frame_seq <= after {
+            if st.last.frame_seq == 0 || st.last.frame_seq == after {
                 drop(st);
                 let _ = send_http(&mut stream, "204 No Content", "application/octet-stream", "", b"");
                 return;
@@ -769,9 +866,9 @@ fn handle_http_conn(
             let total_frames = st.total_frames;
             let total_bytes = st.total_bytes;
 
-            // Send only dirty bbox rect when contiguous; fall back to full canvas on first paint or seq gap
+            // Send only dirty bbox rect when contiguous; fall back to full canvas on first paint, restart, or seq gap
             let send_full = after == 0
-                || meta.frame_seq > after + 1
+                || meta.frame_seq != after.saturating_add(1)
                 || meta.bbox_w == 0
                 || meta.bbox_h == 0
                 || (meta.bbox_x as u32 + meta.bbox_w as u32) > GRID_W as u32
@@ -989,18 +1086,26 @@ fn main() -> io::Result<()> {
     fill_csprng(&mut sim_cookie_raw)?;
     let sim_cookie: String = sim_cookie_raw.iter().map(|b| format!("{:02x}", b)).collect();
 
+    let active_conns = Arc::new(AtomicUsize::new(0));
     let tx_shared = Arc::new(Mutex::new(tx_cmd));
     for conn in listener.incoming() {
-        let stream = match conn {
+        let mut stream = match conn {
             Ok(s) => s,
             Err(_) => continue,
         };
+        if active_conns.fetch_add(1, Ordering::AcqRel) >= MAX_HTTP_CONNS {
+            active_conns.fetch_sub(1, Ordering::AcqRel);
+            let _ = send_http(&mut stream, "503 Service Unavailable", "text/plain", "", b"busy");
+            continue;
+        }
         let hub_c = Arc::clone(&hub);
         let tx_c = tx_shared.lock().unwrap_or_else(|e| e.into_inner()).clone();
         let host_c = host.clone();
         let tok_c = token_hex.clone();
         let cookie_c = sim_cookie.clone();
+        let ac_c = Arc::clone(&active_conns);
         std::thread::spawn(move || {
+            let _guard = ConnGuard(ac_c);
             handle_http_conn(stream, hub_c, Mutex::new(tx_c), host_c, tok_c, cookie_c);
         });
     }
@@ -1600,14 +1705,18 @@ function mapCoords(ev) {
   return { x, y };
 }
 
-async function sendTouch(action, x, y) {
-  try {
-    await fetch('/api/touch', {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify({ action, x, y })
-    });
-  } catch (_) {}
+let touchQueue = Promise.resolve();
+function sendTouch(action, x, y) {
+  touchQueue = touchQueue.then(async () => {
+    try {
+      await fetch('/api/touch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ action, x, y })
+      });
+    } catch (_) {}
+  });
+  return touchQueue;
 }
 
 async function sendKey(cmd, arg) {
@@ -1803,7 +1912,12 @@ function updateMetricsFromHeaders(h) {
   const tb = Number(h.get('X-Total-Bytes') || '0');
   const bbox = (h.get('X-Bbox') || '0,0,0,0').split(',').map(Number);
 
-  document.getElementById('mFrame').innerHTML = `#${fid} <span class="badge ${wfm}">${wfm}</span>`;
+  const mFrameEl = document.getElementById('mFrame');
+  mFrameEl.textContent = `#${fid} `;
+  const badge = document.createElement('span');
+  badge.className = 'badge ' + wfm.replace(/[^A-Za-z0-9_-]/g, '');
+  badge.textContent = wfm;
+  mFrameEl.appendChild(badge);
   document.getElementById('mFmt').textContent = `${pfmt} / ${cod}`;
   document.getElementById('mTiles').textContent = `${tiles} / 1564`;
   document.getElementById('mWire').textContent = `${(wb / 1024).toFixed(1)} KB · ${dec}µs`;

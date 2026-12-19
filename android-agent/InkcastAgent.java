@@ -69,6 +69,7 @@ public final class InkcastAgent {
     private static HandlerThread capThread;
     private static Handler capHandler;
 
+    private static volatile Socket activeSock;
     private static volatile DataOutputStream out;
     private static final Object outLock = new Object();
     private static volatile boolean sleeping = false;
@@ -187,6 +188,8 @@ public final class InkcastAgent {
                 try (Socket sock = new Socket()) {
                     sock.connect(new InetSocketAddress(host, port), 5000);
                     sock.setTcpNoDelay(true);
+                    sock.setKeepAlive(true);
+                    activeSock = sock;
                     DataOutputStream dos = new DataOutputStream(new BufferedOutputStream(sock.getOutputStream(), 1 << 18));
                     DataInputStream dis = new DataInputStream(new BufferedInputStream(sock.getInputStream()));
 
@@ -258,11 +261,24 @@ public final class InkcastAgent {
                             });
                         } else if (cmd == CMD_TEXT) {
                             int b64Len = dis.readUnsignedShort();
-                            byte[] b64Bytes = new byte[b64Len];
-                            dis.readFully(b64Bytes);
-                            lastInputMs = SystemClock.uptimeMillis();
-                            String b64 = new String(b64Bytes, "UTF-8");
-                            injectBase64Text(b64);
+                            if (b64Len > 8192) {
+                                int rem = b64Len;
+                                while (rem > 0) {
+                                    int skipped = dis.skipBytes(rem);
+                                    if (skipped <= 0) {
+                                        dis.readUnsignedByte();
+                                        skipped = 1;
+                                    }
+                                    rem -= skipped;
+                                }
+                                System.err.println("CMD_TEXT: rejected oversized base64 len=" + b64Len);
+                            } else {
+                                byte[] b64Bytes = new byte[b64Len];
+                                dis.readFully(b64Bytes);
+                                lastInputMs = SystemClock.uptimeMillis();
+                                String b64 = new String(b64Bytes, "UTF-8");
+                                injectBase64Text(b64);
+                            }
                         } else if (cmd == CMD_LUT) {
                             final byte[] newLut = new byte[256];
                             dis.readFully(newLut);
@@ -284,6 +300,7 @@ public final class InkcastAgent {
                 } catch (Throwable t) {
                     synchronized (outLock) {
                         out = null;
+                        activeSock = null;
                     }
                     System.err.println("inkcast-agent reconnect (" + backoffMs + "ms): " + t.getMessage());
                     try {
@@ -408,6 +425,9 @@ public final class InkcastAgent {
             }
 
             encodeAndSendImage(img);
+        } catch (java.io.IOException ioe) {
+            System.err.println("capture write err (closing socket for reconnect): " + ioe.getMessage());
+            closeActiveSocket();
         } catch (Throwable t) {
             System.err.println("capture err: " + t.getMessage());
         } finally {
@@ -516,10 +536,10 @@ public final class InkcastAgent {
                 }
             }
 
-            // Per-32x32-tile Bayer ordered dither ONLY for cover/image tiles (>27% midtones)
+            // Per-32x32-tile Bayer ordered dither ONLY for cover/image tiles (>35% midtones, aligned with server pipeline.rs >360)
             final int[] lut = activeLut;
             for (int tx = 0; tx < TILES_X; tx++) {
-                if (tMid[tx] <= 280) continue;
+                if (tMid[tx] <= 360) continue;
                 int pStart = tx << 4;
                 int pEnd = Math.min(pStart + 16, HALF_W);
                 for (int r = 0; r < rows; r++) {
@@ -612,7 +632,7 @@ public final class InkcastAgent {
                     }
                 }
                 for (int tx = 0; tx < TILES_X; tx++) {
-                    if (tMid[tx] <= 280) continue;
+                    if (tMid[tx] <= 360) continue;
                     int pStart = tx << 4;
                     int pEnd = Math.min(pStart + 16, HALF_W);
                     for (int r = 0; r < rows; r++) {
@@ -642,6 +662,9 @@ public final class InkcastAgent {
                 out.write(txBuf, 0, txPos);
                 out.flush();
             }
+        } catch (java.io.IOException ioe) {
+            System.err.println("reencodeOnLutChange write err: " + ioe.getMessage());
+            closeActiveSocket();
         } catch (Throwable t) {
             System.err.println("reencodeOnLutChange err: " + t.getMessage());
         } finally {
@@ -734,6 +757,18 @@ public final class InkcastAgent {
             }
         }
         return op;
+    }
+
+    private static void closeActiveSocket() {
+        Socket s;
+        synchronized (outLock) {
+            out = null;
+            s = activeSock;
+            activeSock = null;
+        }
+        if (s != null) {
+            try { s.close(); } catch (Throwable ignored) {}
+        }
     }
 
     private static void releaseDisplayMirror() {

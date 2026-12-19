@@ -423,6 +423,7 @@ pub fn handle_client_session_managed(
     let mut last_sent_frame: Option<CapturedFrame> = None;
     let mut pending_tap_frame: Option<CapturedFrame> = None;
     let mut pending_tap_mask: u64 = 0;
+    let mut deferred_throttled_mask: u64 = 0;
     let mut pay_buf: Vec<u8> = Vec::with_capacity(131072);
     let mut tele = Telemetry::default();
     let mut last_activity = Instant::now();
@@ -515,13 +516,22 @@ pub fn handle_client_session_managed(
                                         force_keyframe = true;
                                     }
                                     6 => {
-                                        sched.profile = RefreshProfile::from_u8(k.arg);
+                                        let next_prof = RefreshProfile::from_u8(k.arg);
+                                        sched.profile = next_prof;
+                                        if let Some(ref c) = live_cfg {
+                                            c.set_profile(next_prof);
+                                            seen_cfg_ver = c.version.load(Ordering::Acquire);
+                                        }
                                     }
                                     7 => {
                                         // Additive v1 extension: switch TonePreset (0=Reading, 1=Standard, 2=DarkInvert)
                                         let preset = TonePreset::from_u8(k.arg);
                                         pipeline.set_tone_preset(preset);
                                         let _ = backend.sync_tone_lut(lut_bytes(preset));
+                                        if let Some(ref c) = live_cfg {
+                                            c.set_tone_preset(preset);
+                                            seen_cfg_ver = c.version.load(Ordering::Acquire);
+                                        }
                                         if last_sent_frame
                                             .as_ref()
                                             .map(|f| f.color_space == FrameColorSpace::MappedY8)
@@ -533,11 +543,21 @@ pub fn handle_client_session_managed(
                                     }
                                     8 => {
                                         // Additive v1 extension: toggle anti-flicker (0=On, 1=Off)
-                                        sched.anti_flicker = k.arg == 0;
+                                        let on = k.arg == 0;
+                                        sched.anti_flicker = on;
+                                        if let Some(ref c) = live_cfg {
+                                            c.set_anti_flicker(on);
+                                            seen_cfg_ver = c.version.load(Ordering::Acquire);
+                                        }
                                     }
                                     9 => {
                                         // Additive v1 extension: toggle Ultra-Lite Y1 prose mode (0=Smart4LevelY4, 1=UltraLiteY1)
-                                        sched.ultra_lite_y1 = k.arg != 0;
+                                        let y1 = k.arg != 0;
+                                        sched.ultra_lite_y1 = y1;
+                                        if let Some(ref c) = live_cfg {
+                                            c.set_ultra_lite_y1(y1);
+                                            seen_cfg_ver = c.version.load(Ordering::Acquire);
+                                        }
                                         force_keyframe = true;
                                     }
                                     _ => {
@@ -613,7 +633,10 @@ pub fn handle_client_session_managed(
                 // Send a tiny 8-byte PING (ts_us per PROTOCOL.md) instead of stuffing another frame into a stalled socket!
                 let ts_bytes = now_unix_us().to_le_bytes();
                 if let Ok(ping) = codec.encode_frame(MsgType::Ping, 0, &ts_bytes) {
-                    let _ = write_all_blocking(&mut stream, &ping);
+                    if let Err(e) = write_all_blocking(&mut stream, &ping) {
+                        finish_session(&backend, &active_clients, &telemetry_out, &tele);
+                        return Err(e);
+                    }
                 }
                 std::thread::sleep(Duration::from_millis(8));
                 continue;
@@ -686,9 +709,12 @@ pub fn handle_client_session_managed(
             None
         };
 
-        if let Some(frame) = frame_to_send {
+        if let Some(mut frame) = frame_to_send {
             let t_enc = Instant::now();
             let keyframe_flag = force_keyframe || settle_now;
+            if deferred_throttled_mask != 0 {
+                frame.dirty_band_mask |= deferred_throttled_mask;
+            }
 
             // Stage 1: Diff & classify (masked band scan when Y8/MappedY8 incremental)
             let prep_res = match frame.color_space {
@@ -742,9 +768,11 @@ pub fn handle_client_session_managed(
                     keyframe_flag,
                     settle_now,
                 ) {
+                    deferred_throttled_mask |= frame.dirty_band_mask;
                     tele.throttled_frames = sched.throttled_frames;
                     continue;
                 }
+                deferred_throttled_mask = 0;
 
                 // Stage 2: Select final (Waveform, PixelFmt) FIRST, then pack with the exact chosen format (Y1/Y4)!
                 let (wfm, pixel_fmt) = sched.select_mode(

@@ -35,6 +35,29 @@ pub fn run_discovery_responder_stoppable(
     token: Token,
     stop: Arc<AtomicBool>,
 ) -> std::io::Result<()> {
+    run_discovery_responder_dynamic(
+        bind_addr,
+        move || advertise_ipv4,
+        tcp_port,
+        web_port,
+        token,
+        stop,
+    )
+}
+
+/// Stoppable UDP LAN discovery responder that resolves the current advertised IPv4 dynamically
+/// on each discovery request (handles late Wi-Fi connect or DHCP address changes seamlessly).
+pub fn run_discovery_responder_dynamic<F>(
+    bind_addr: &str,
+    resolve_ipv4: F,
+    tcp_port: u16,
+    web_port: u16,
+    token: Token,
+    stop: Arc<AtomicBool>,
+) -> std::io::Result<()>
+where
+    F: Fn() -> Ipv4Addr,
+{
     let sock = UdpSocket::bind(bind_addr)?;
     sock.set_read_timeout(Some(Duration::from_millis(200)))?;
     let mut buf = [0u8; 128];
@@ -66,10 +89,14 @@ pub fn run_discovery_responder_stoppable(
         }
         last_seen.insert(src.ip(), now_inst);
 
+        let adv_ip = resolve_ipv4();
+        if adv_ip.is_loopback() || adv_ip.is_unspecified() {
+            continue;
+        }
         if let Some(resp) = build_discovery_response(
             &buf[..n],
             now_unix_s(),
-            advertise_ipv4,
+            adv_ip,
             tcp_port,
             web_port,
             &token,

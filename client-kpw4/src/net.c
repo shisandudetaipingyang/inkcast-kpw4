@@ -140,10 +140,15 @@ int ink_discover_lan(const uint8_t token[32], char out_ip[64], uint16_t *out_por
         if (!ink_validate_discovery_response_prefix(resp, sizeof(resp))) continue;
         if (!ink_ct_eq(resp + 16u, req + 8u, 16u)) continue;
         if (!ink_verify_discovery_resp_hmac(token, resp)) continue;
+        uint16_t rport = ink_rd_u16(resp + 6u);
+        if (rport == 0u || resp[8] == 127u ||
+            (resp[8] == 0u && resp[9] == 0u && resp[10] == 0u && resp[11] == 0u)) {
+            continue;
+        }
 
         close(fd);
         snprintf(out_ip, 64u, "%u.%u.%u.%u", resp[8], resp[9], resp[10], resp[11]);
-        *out_port = ink_rd_u16(resp + 6u);
+        *out_port = rport;
         return 0;
     }
 }

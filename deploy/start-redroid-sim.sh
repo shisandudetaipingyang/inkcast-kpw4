@@ -14,7 +14,7 @@ TCP_PORT=8766
 WEB_PORT=8765
 AGENT_PORT=9766
 UI_BIND="127.0.0.1:8780"
-TOKEN_FILE="/tmp/inkcast_token.hex"
+TOKEN_FILE="${INKCAST_TOKEN_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/inkcast/token.hex}"
 FANQIE_APK=""
 ADB_KBD_APK="$ROOT/deploy/apks/ADBKeyboard.apk"
 
@@ -167,14 +167,15 @@ fi
 echo "[6/7] Pushing InkcastAgent & preparing agent transport tcp:$AGENT_PORT..."
 adb -s "$ADB_SERIAL" push "$AGENT_JAR" /data/local/tmp/inkcast-agent.jar >/dev/null
 adb -s "$ADB_SERIAL" reverse --remove "tcp:${AGENT_PORT}" >/dev/null 2>&1 || true
-if [ "$ADB_PORT" != "5555" ]; then
-    adb -s "$ADB_SERIAL" reverse "tcp:${AGENT_PORT}" "tcp:${AGENT_PORT}" >/dev/null 2>&1 || true
-fi
+adb -s "$ADB_SERIAL" reverse "tcp:${AGENT_PORT}" "tcp:${AGENT_PORT}" >/dev/null 2>&1 || true
 adb -s "$ADB_SERIAL" shell "pkill -f '[I]nkcastAgent' >/dev/null 2>&1 || true"
 
 if [ -f "$TOKEN_FILE" ]; then
     TOKEN_HEX="$(tr -d '[:space:]' < "$TOKEN_FILE")"
 else
+    TOKEN_DIR="$(dirname "$TOKEN_FILE")"
+    mkdir -p "$TOKEN_DIR"
+    chmod 700 "$TOKEN_DIR" 2>/dev/null || true
     TOKEN_HEX="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
     umask 077
     printf "%s\n" "$TOKEN_HEX" > "$TOKEN_FILE"
@@ -212,7 +213,8 @@ echo "  ADB 设备: ${ADB_SERIAL}"
 echo "  按 Ctrl+C 停止"
 echo "================================================================"
 
-exec "$SIM_BIN" \
+# Do NOT use `exec` here, otherwise bash exits immediately and `trap cleanup` never runs!
+"$SIM_BIN" \
     --host 127.0.0.1 \
     --port "$TCP_PORT" \
     --token-hex "$TOKEN_HEX" \

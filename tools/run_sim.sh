@@ -18,7 +18,7 @@ PORT=8766
 WEB_PORT=8765
 UI_BIND="127.0.0.1:8780"
 TOKEN_HEX=""
-TOKEN_FILE="/tmp/inkcast_sim_token.hex"
+TOKEN_FILE="${INKCAST_TOKEN_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/inkcast/token.hex}"
 EPDC_DELAY_MS=0
 
 while [ $# -gt 0 ]; do
@@ -63,6 +63,9 @@ if [ -z "$HOST" ]; then
         if [ -f "$TOKEN_FILE" ]; then
             TOKEN_HEX="$(tr -d '[:space:]' < "$TOKEN_FILE")"
         else
+            TOKEN_DIR="$(dirname "$TOKEN_FILE")"
+            mkdir -p "$TOKEN_DIR"
+            chmod 700 "$TOKEN_DIR" 2>/dev/null || true
             TOKEN_HEX="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
             umask 077
             printf "%s\n" "$TOKEN_HEX" > "$TOKEN_FILE"
@@ -92,4 +95,5 @@ echo "  后端目标: ${HOST}:${PORT}"
 echo "  按 Ctrl+C 停止"
 echo "================================================================"
 
-exec "$SIM_BIN" "${SIM_ARGS[@]}"
+# Do NOT use `exec` here, otherwise `trap cleanup` never runs and `inkcast_server` is orphaned!
+"$SIM_BIN" "${SIM_ARGS[@]}"

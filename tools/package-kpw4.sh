@@ -16,7 +16,7 @@ ROOT="$(cd "$(dirname "$0")/.." && pwd)"
 OUT_USB="$ROOT/dist/kpw4-usb"
 OUT_EXT="$OUT_USB/extensions/inkcast"
 TAR_OUT="$ROOT/dist/inkcast-kpw4-kual.tar.gz"
-TOKEN_FILE="${INKCAST_TOKEN_FILE:-/tmp/inkcast_token.hex}"
+TOKEN_FILE="${INKCAST_TOKEN_FILE:-${XDG_CONFIG_HOME:-$HOME/.config}/inkcast/token.hex}"
 PORT="8766"
 HOST_IP=""
 DO_INSTALL=0
@@ -55,6 +55,9 @@ fi
 if [ -f "$TOKEN_FILE" ]; then
     TOKEN_HEX="$(tr -d '[:space:]' < "$TOKEN_FILE")"
 else
+    TOKEN_DIR="$(dirname "$TOKEN_FILE")"
+    mkdir -p "$TOKEN_DIR"
+    chmod 700 "$TOKEN_DIR" 2>/dev/null || true
     TOKEN_HEX="$(python3 -c 'import secrets; print(secrets.token_hex(32))')"
     umask 077
     printf "%s\n" "$TOKEN_HEX" > "$TOKEN_FILE"

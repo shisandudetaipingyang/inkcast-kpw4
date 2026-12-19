@@ -12,6 +12,8 @@ use engine::{EngineConfig, ServerEngine};
 use inkcast_server::panel::PanelSnapshot;
 #[cfg(not(target_os = "windows"))]
 use inkcast_server::pipeline::TonePreset;
+#[cfg(not(target_os = "windows"))]
+use inkcast_server::scheduler::RefreshProfile;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 #[cfg(not(target_os = "windows"))]
@@ -55,6 +57,7 @@ fn parse_cli() -> (EngineConfig, bool, bool) {
                 i += 1;
                 if let Ok(ip) = args[i].parse::<Ipv4Addr>() {
                     cfg.advertise_ip = ip;
+                    cfg.advertise_ip_explicit = true;
                 }
             }
             "--no-discovery" => cfg.enable_discovery = false,
@@ -65,11 +68,60 @@ fn parse_cli() -> (EngineConfig, bool, bool) {
     (cfg, headless, resume_deploy)
 }
 
+#[cfg(unix)]
+fn acquire_headless_lock() -> Option<std::fs::File> {
+    use std::os::unix::io::AsRawFd;
+    extern "C" {
+        fn flock(fd: i32, operation: i32) -> i32;
+    }
+    const LOCK_EX_NB: i32 = 2 | 4;
+    let lock_path = std::env::temp_dir().join("inkcast-server-app-headless.lock");
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .write(true)
+        .open(lock_path)
+        .ok()?;
+    let rc = unsafe { flock(file.as_raw_fd(), LOCK_EX_NB) };
+    if rc == 0 {
+        Some(file)
+    } else {
+        None
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_headless_lock() -> Option<()> {
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn CreateMutexW(
+            lp_mutex_attributes: *mut core::ffi::c_void,
+            b_initial_owner: i32,
+            lp_name: *const u16,
+        ) -> *mut core::ffi::c_void;
+        fn GetLastError() -> u32;
+    }
+    const ERROR_ALREADY_EXISTS: u32 = 183;
+    let name: Vec<u16> = "Local\\InkCastServerHeadlessMutex\0".encode_utf16().collect();
+    let h = unsafe { CreateMutexW(core::ptr::null_mut(), 0, name.as_ptr()) };
+    if h.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        None
+    } else {
+        Some(())
+    }
+}
+
 fn main() {
     let (cfg, headless, resume_deploy) = parse_cli();
     let engine = ServerEngine::new(cfg);
 
     if headless {
+        let _headless_lock = match acquire_headless_lock() {
+            Some(g) => g,
+            None => {
+                eprintln!("ERR: another inkcast-server-app --headless instance is already running");
+                std::process::exit(1);
+            }
+        };
         if let Err(e) = engine.start_blocking() {
             eprintln!("ERR: {}", e);
             std::process::exit(1);
@@ -97,7 +149,7 @@ mod linux_ui {
     use super::*;
     use crate::gtk4_ffi::*;
     use std::ffi::{c_int, c_void};
-    use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::{AtomicBool, AtomicUsize};
     use std::sync::Mutex;
 
     const SIMPLE_DARK_CSS: &str = r#"
@@ -294,21 +346,22 @@ entry.s-entry {
             .unwrap_or(ui.engine.cfg.advertise_ip);
         set_label(ui.lbl_addr, &format!("本机局域网地址：{}", ip));
 
-        // 3. Mode & Night button labels
+        // 3. Mode (4 modes aligned with KPW4 HUD) & Tone (3 presets) button labels
+        let prof = RefreshProfile::from_u8(ui.engine.live_cfg.profile.load(Ordering::Relaxed));
         let lite = ui.engine.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
-        let mode_lbl = cstr(if lite {
-            "阅读模式：极速省流"
-        } else {
-            "阅读模式：清晰文字"
+        let mode_lbl = cstr(match (prof, lite) {
+            (RefreshProfile::Adaptive, true) => "阅读模式：极速省流",
+            (RefreshProfile::Fast, _) => "阅读模式：极速翻页",
+            (RefreshProfile::Crisp, _) => "阅读模式：精致图文",
+            _ => "阅读模式：智能清晰",
         });
         gtk_button_set_label(ui.btn_mode, mode_lbl.as_ptr());
 
-        let night = TonePreset::from_u8(ui.engine.live_cfg.tone_preset.load(Ordering::Relaxed))
-            == TonePreset::DarkInvert;
-        let night_lbl = cstr(if night {
-            "夜间模式：已开启"
-        } else {
-            "夜间模式：关闭"
+        let tone = TonePreset::from_u8(ui.engine.live_cfg.tone_preset.load(Ordering::Relaxed));
+        let night_lbl = cstr(match tone {
+            TonePreset::DarkInvert => "画质色调：夜间反色",
+            TonePreset::Standard => "画质色调：标准原色",
+            TonePreset::Reading => "画质色调：阅读高对比",
         });
         gtk_button_set_label(ui.btn_night, night_lbl.as_ptr());
 
@@ -341,10 +394,19 @@ entry.s-entry {
     struct ActivateData {
         engine: Arc<ServerEngine>,
         stop_bg: Arc<AtomicBool>,
+        activated: AtomicBool,
+        main_win: AtomicUsize,
     }
 
     unsafe extern "C" fn on_activate(app: Ptr, data: *mut c_void) {
         let act = &*(data as *const ActivateData);
+        if act.activated.swap(true, Ordering::SeqCst) {
+            let existing = act.main_win.load(Ordering::Acquire) as Ptr;
+            if !existing.is_null() {
+                gtk_window_present(existing);
+            }
+            return;
+        }
         let engine = Arc::clone(&act.engine);
         let stop_bg = Arc::clone(&act.stop_bg);
         let prov = gtk_css_provider_new();
@@ -353,6 +415,7 @@ entry.s-entry {
         gtk_style_context_add_provider_for_display(gdk_display_get_default(), prov, CSS_PRIO_APP);
 
         let win = gtk_application_window_new(app);
+        act.main_win.store(win as usize, Ordering::Release);
         let wtitle = cstr("InkCast 番茄阅读助手");
         gtk_window_set_title(win, wtitle.as_ptr());
         gtk_window_set_default_size(win, 500, 400);
@@ -392,8 +455,8 @@ entry.s-entry {
 
         let row2 = gtk_box_new(ORIENT_H, 10);
         gtk_box_set_homogeneous(row2, 1);
-        let btn_mode = make_button("阅读模式：清晰文字", "s-btn");
-        let btn_night = make_button("夜间模式：关闭", "s-btn");
+        let btn_mode = make_button("阅读模式：智能清晰", "s-btn");
+        let btn_night = make_button("画质色调：阅读高对比", "s-btn");
         gtk_box_append(row2, btn_mode);
         gtk_box_append(row2, btn_night);
         gtk_box_append(root, row2);
@@ -446,23 +509,40 @@ entry.s-entry {
         {
             let eng = Arc::clone(&engine);
             connect_clicked(btn_mode, Box::new(move || {
-                let next = !eng.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
-                eng.live_cfg.set_ultra_lite_y1(next);
-                eng.log(if next {
-                    "✓ 已切换：极速省流模式（黑白快翻）"
-                } else {
-                    "✓ 已切换：清晰阅读模式（4 灰清晰文字）"
-                });
+                let prof = RefreshProfile::from_u8(eng.live_cfg.profile.load(Ordering::Relaxed));
+                let lite = eng.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
+                match (prof, lite) {
+                    (RefreshProfile::Adaptive, false) => {
+                        eng.live_cfg.set_profile(RefreshProfile::Adaptive);
+                        eng.live_cfg.set_ultra_lite_y1(true);
+                        eng.log("✓ 已切换：极速省流模式（Y1 黑白快翻）");
+                    }
+                    (RefreshProfile::Adaptive, true) => {
+                        eng.live_cfg.set_ultra_lite_y1(false);
+                        eng.live_cfg.set_profile(RefreshProfile::Fast);
+                        eng.log("✓ 已切换：极速翻页模式（Fast）");
+                    }
+                    (RefreshProfile::Fast, _) => {
+                        eng.live_cfg.set_ultra_lite_y1(false);
+                        eng.live_cfg.set_profile(RefreshProfile::Crisp);
+                        eng.log("✓ 已切换：精致图文模式（Crisp 16灰）");
+                    }
+                    _ => {
+                        eng.live_cfg.set_ultra_lite_y1(false);
+                        eng.live_cfg.set_profile(RefreshProfile::Adaptive);
+                        eng.log("✓ 已切换：智能清晰模式（DU4 清晰文字）");
+                    }
+                }
             }));
         }
         {
             let eng = Arc::clone(&engine);
             connect_clicked(btn_night, Box::new(move || {
                 let cur = TonePreset::from_u8(eng.live_cfg.tone_preset.load(Ordering::Relaxed));
-                let next = if cur == TonePreset::DarkInvert {
-                    TonePreset::Reading
-                } else {
-                    TonePreset::DarkInvert
+                let next = match cur {
+                    TonePreset::Reading => TonePreset::DarkInvert,
+                    TonePreset::DarkInvert => TonePreset::Standard,
+                    TonePreset::Standard => TonePreset::Reading,
                 };
                 eng.apply_tone_preset(next);
             }));
@@ -552,6 +632,8 @@ entry.s-entry {
             let act_box = Box::into_raw(Box::new(ActivateData {
                 engine: Arc::clone(&engine),
                 stop_bg: Arc::clone(&stop_bg),
+                activated: AtomicBool::new(false),
+                main_win: AtomicUsize::new(0),
             }));
             let sig = cstr("activate");
             g_signal_connect_data(

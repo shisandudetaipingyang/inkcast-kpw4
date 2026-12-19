@@ -1,16 +1,29 @@
 use inkcast_server::auth::{default_token_path, load_or_create_token_file, parse_token_hex, AuthRateLimiter};
 use inkcast_server::backend::{AndroidBackend, MockFanqieBackend, RedroidAgentBackend};
-use inkcast_server::discovery::run_discovery_responder;
+use inkcast_server::discovery::run_discovery_responder_dynamic;
 use inkcast_server::panel::PanelContext;
 use inkcast_server::scheduler::RefreshProfile;
 use inkcast_server::session::{handle_client_session_managed, Telemetry};
 use inkcast_server::web_input::run_web_input_server_with_panel;
 
-use std::net::{Ipv4Addr, TcpListener};
+use std::net::{Ipv4Addr, SocketAddr, TcpListener, UdpSocket};
 use std::path::PathBuf;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
+
+fn detect_lan_ipv4() -> Option<Ipv4Addr> {
+    let sock = UdpSocket::bind("0.0.0.0:0").ok()?;
+    sock.connect("192.168.1.1:80")
+        .or_else(|_| sock.connect("192.168.0.1:80"))
+        .or_else(|_| sock.connect("10.0.0.1:80"))
+        .or_else(|_| sock.connect("8.8.8.8:80"))
+        .ok()?;
+    match sock.local_addr().ok()? {
+        SocketAddr::V4(v4) if !v4.ip().is_loopback() => Some(*v4.ip()),
+        _ => None,
+    }
+}
 
 const MAX_ACTIVE_CLIENTS: usize = 16;
 
@@ -31,7 +44,7 @@ fn main() -> std::io::Result<()> {
     let mut token_hex_arg: Option<String> = None;
     let mut unsafe_dev_mock = false;
     let mut enable_discovery = false;
-    let mut advertise_ip = Ipv4Addr::new(127, 0, 0, 1);
+    let mut advertise_ip: Option<Ipv4Addr> = None;
     let mut profile = RefreshProfile::Adaptive;
 
     let mut i = 1;
@@ -46,7 +59,7 @@ fn main() -> std::io::Result<()> {
             "--unsafe-dev-mock" => { unsafe_dev_mock = true; i += 1; }
             "--enable-discovery" => { enable_discovery = true; i += 1; }
             "--advertise-ip" if i + 1 < args.len() => {
-                advertise_ip = args[i + 1].parse().unwrap_or(Ipv4Addr::LOCALHOST);
+                advertise_ip = args[i + 1].parse().ok();
                 i += 2;
             }
             "--mode" if i + 1 < args.len() => {
@@ -115,8 +128,21 @@ fn main() -> std::io::Result<()> {
     }
 
     if enable_discovery {
+        let stop_disc = Arc::new(AtomicBool::new(false));
         std::thread::spawn(move || {
-            if let Err(e) = run_discovery_responder("0.0.0.0:8767", advertise_ip, tcp_port, web_port, token) {
+            let resolver = move || {
+                advertise_ip
+                    .or_else(detect_lan_ipv4)
+                    .unwrap_or(Ipv4Addr::LOCALHOST)
+            };
+            if let Err(e) = run_discovery_responder_dynamic(
+                "0.0.0.0:8767",
+                resolver,
+                tcp_port,
+                web_port,
+                token,
+                stop_disc,
+            ) {
                 eprintln!("discovery error: {}", e);
             }
         });

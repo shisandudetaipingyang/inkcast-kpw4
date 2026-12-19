@@ -249,6 +249,7 @@ pub struct RedroidAgentBackend {
     latest: Arc<(Mutex<LatestSlot>, Condvar)>,
     counters: Arc<AgentCounters>,
     stop_flag: Arc<AtomicBool>,
+    home_inflight: Arc<AtomicBool>,
     rx_thread: Mutex<Option<JoinHandle<()>>>,
 }
 
@@ -326,6 +327,7 @@ fn pump_agent_rx(
     mut rx_stream: TcpStream,
     latest: &Arc<(Mutex<LatestSlot>, Condvar)>,
     counters: &Arc<AgentCounters>,
+    stop: &Arc<AtomicBool>,
     y8_canvas: &mut Vec<u8>,
     rle_scratch: &mut Vec<u8>,
     y4_scratch: &mut Vec<u8>,
@@ -336,9 +338,20 @@ fn pump_agent_rx(
     let h = GRID_H as usize;
 
     loop {
-        if rx_stream.read_exact(&mut pkt).is_err() {
+        if stop.load(Ordering::Acquire) {
             break;
         }
+        let _ = rx_stream.set_read_timeout(Some(Duration::from_millis(500)));
+        match rx_stream.read_exact(&mut pkt) {
+            Ok(()) => {}
+            Err(ref e)
+                if e.kind() == io::ErrorKind::WouldBlock || e.kind() == io::ErrorKind::TimedOut =>
+            {
+                continue;
+            }
+            Err(_) => break,
+        }
+        let _ = rx_stream.set_read_timeout(Some(Duration::from_secs(5)));
         match pkt[0] {
             0x02 => {
                 // Legacy PKT_RGBA: [0x02][tsNs:8B][len:4B][rgba]
@@ -603,6 +616,7 @@ impl RedroidAgentBackend {
                 first_rx,
                 &latest_bg,
                 &counters_bg,
+                &stop_bg,
                 &mut y8_canvas,
                 &mut rle_scratch,
                 &mut y4_scratch,
@@ -610,13 +624,13 @@ impl RedroidAgentBackend {
             if let Ok(mut g) = agent_stream_bg.lock() {
                 *g = None;
             }
-            if stop_bg.load(Ordering::Relaxed) {
+            if stop_bg.load(Ordering::Acquire) {
                 return;
             }
             eprintln!("inkcast-server: InkcastAgent disconnected; awaiting hot-reconnect...");
 
             let _ = listener.set_nonblocking(true);
-            while !stop_bg.load(Ordering::Relaxed) {
+            while !stop_bg.load(Ordering::Acquire) {
                 let mut next = match listener.accept() {
                     Ok((s, _)) => s,
                     Err(e) if e.kind() == io::ErrorKind::WouldBlock => {
@@ -636,7 +650,12 @@ impl RedroidAgentBackend {
                     Ok(c) => c,
                     Err(_) => continue,
                 };
-                if let Ok(mut g) = agent_stream_bg.lock() {
+                {
+                    let mut g = agent_stream_bg.lock().unwrap_or_else(|e| e.into_inner());
+                    if stop_bg.load(Ordering::Acquire) {
+                        let _ = next.shutdown(std::net::Shutdown::Both);
+                        break;
+                    }
                     *g = Some(next);
                 }
                 counters_bg.reconnects.fetch_add(1, Ordering::Relaxed);
@@ -645,6 +664,7 @@ impl RedroidAgentBackend {
                     rx_clone,
                     &latest_bg,
                     &counters_bg,
+                    &stop_bg,
                     &mut y8_canvas,
                     &mut rle_scratch,
                     &mut y4_scratch,
@@ -652,7 +672,7 @@ impl RedroidAgentBackend {
                 if let Ok(mut g) = agent_stream_bg.lock() {
                     *g = None;
                 }
-                if !stop_bg.load(Ordering::Relaxed) {
+                if !stop_bg.load(Ordering::Acquire) {
                     eprintln!("inkcast-server: InkcastAgent disconnected; awaiting hot-reconnect...");
                 }
             }
@@ -665,12 +685,13 @@ impl RedroidAgentBackend {
             latest,
             counters,
             stop_flag: stop,
+            home_inflight: Arc::new(AtomicBool::new(false)),
             rx_thread: Mutex::new(Some(rx_handle)),
         }))
     }
 
     pub fn close_agent_stream(&self) {
-        self.stop_flag.store(true, Ordering::Relaxed);
+        self.stop_flag.store(true, Ordering::Release);
         if let Ok(mut g) = self.agent_stream.lock() {
             if let Some(s) = g.take() {
                 let _ = s.shutdown(std::net::Shutdown::Both);
@@ -739,18 +760,22 @@ impl AndroidBackend for RedroidAgentBackend {
             1 => 4,  // KEYCODE_BACK
             2 => {
                 // Fanqie Kiosk Lock: NEVER exit com.dragon.read to AOSP Launcher; re-focus Fanqie asynchronously
-                // so a slow ADB daemon never stalls the KPW4 session event loop.
-                let serial = self.adb_serial.clone();
-                std::thread::spawn(move || {
-                    let _ = adb_command()
-                        .args([
-                            "-s",
-                            &serial,
-                            "shell",
-                            "cmd statusbar collapse 2>/dev/null || true; am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true",
-                        ])
-                        .output();
-                });
+                // so a slow ADB daemon never stalls the KPW4 session event loop (deduped with home_inflight).
+                if !self.home_inflight.swap(true, Ordering::AcqRel) {
+                    let serial = self.adb_serial.clone();
+                    let guard = Arc::clone(&self.home_inflight);
+                    std::thread::spawn(move || {
+                        let _ = adb_command()
+                            .args([
+                                "-s",
+                                &serial,
+                                "shell",
+                                "cmd statusbar collapse 2>/dev/null || true; am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true",
+                            ])
+                            .output();
+                        guard.store(false, Ordering::Release);
+                    });
+                }
                 return Ok(());
             }
             3 => 24, // KEYCODE_VOLUME_UP
@@ -770,8 +795,9 @@ impl AndroidBackend for RedroidAgentBackend {
 
     fn inject_utf8_text(&self, text: &str) -> io::Result<()> {
         let b64 = base64_encode(text.as_bytes());
-        // Fast path: send CMD_TEXT (0x14) directly over open InkcastAgent tunnel (~5ms vs ~400ms adb fork)
-        if b64.len() <= u16::MAX as usize {
+        // Fast path: send CMD_TEXT (0x14) directly over open InkcastAgent tunnel (~5ms vs ~400ms adb fork).
+        // Match InkcastAgent.isValidBase64() 8192-byte cap so oversized payloads never get silently dropped.
+        if b64.len() <= 8192 {
             if let Ok(mut g) = self.agent_stream.lock() {
                 if let Some(s) = g.as_mut() {
                     let mut hdr = [0u8; 3];
@@ -786,21 +812,22 @@ impl AndroidBackend for RedroidAgentBackend {
                 }
             }
         }
-        // Fallback path: native `cmd activity broadcast` via ADB
+        // Fallback path: briefly switch to AdbIME, broadcast ADB_INPUT_B64, then restore previous IME
+        let sh = format!(
+            "PREV=$(settings get secure default_input_method 2>/dev/null || true); \
+             ime enable com.android.adbkeyboard/.AdbIME >/dev/null 2>&1 || true; \
+             ime set com.android.adbkeyboard/.AdbIME >/dev/null 2>&1 || true; \
+             sleep 0.08; \
+             cmd activity broadcast -a ADB_INPUT_B64 --es msg '{}'; \
+             RC=$?; \
+             if [ -n \"$PREV\" ] && [ \"$PREV\" != \"com.android.adbkeyboard/.AdbIME\" ]; then \
+               sleep 0.06; ime set \"$PREV\" >/dev/null 2>&1 || true; \
+             fi; \
+             exit $RC",
+            b64
+        );
         let status = adb_command()
-            .args([
-                "-s",
-                &self.adb_serial,
-                "shell",
-                "cmd",
-                "activity",
-                "broadcast",
-                "-a",
-                "ADB_INPUT_B64",
-                "--es",
-                "msg",
-                &b64,
-            ])
+            .args(["-s", &self.adb_serial, "shell", &sh])
             .status()?;
         if !status.success() {
             return Err(io::Error::new(

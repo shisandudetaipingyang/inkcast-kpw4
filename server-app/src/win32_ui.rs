@@ -6,6 +6,7 @@ use crate::engine::ServerEngine;
 use crate::kindle_usb::detect_primary_lan_ipv4;
 use inkcast_server::panel::PanelSnapshot;
 use inkcast_server::pipeline::TonePreset;
+use inkcast_server::scheduler::RefreshProfile;
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
 use std::ptr;
@@ -66,6 +67,13 @@ struct MSG {
 #[link(name = "kernel32")]
 extern "system" {
     fn GetModuleHandleW(lp_module_name: *const u16) -> HINSTANCE;
+    fn CreateMutexW(
+        lp_mutex_attributes: *mut c_void,
+        b_initial_owner: i32,
+        lp_name: *const u16,
+    ) -> *mut c_void;
+    fn GetLastError() -> u32;
+    fn CloseHandle(h_object: *mut c_void) -> i32;
 }
 
 #[link(name = "user32")]
@@ -103,7 +111,12 @@ extern "system" {
     fn KillTimer(h_wnd: HWND, u_id_event: usize) -> i32;
     fn LoadCursorW(h_instance: HINSTANCE, lp_cursor_name: *const u16) -> HCURSOR;
     fn MessageBoxW(h_wnd: HWND, lp_text: *const u16, lp_caption: *const u16, u_type: u32) -> i32;
+    fn FindWindowW(lp_class_name: *const u16, lp_window_name: *const u16) -> HWND;
+    fn SetForegroundWindow(h_wnd: HWND) -> i32;
 }
+
+const ERROR_ALREADY_EXISTS: u32 = 183;
+const SW_RESTORE: i32 = 9;
 
 const MB_YESNOCANCEL: u32 = 0x0000_0003;
 const MB_OK: u32 = 0x0000_0000;
@@ -327,25 +340,26 @@ unsafe fn refresh_ui() {
         .unwrap_or(app.engine.cfg.advertise_ip);
     set_text_if_changed(app.lbl_addr, &mut cache.addr, &format!("本机局域网地址：{}", ip));
 
+    let prof = RefreshProfile::from_u8(app.engine.live_cfg.profile.load(Ordering::Relaxed));
     let lite = app.engine.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
     set_text_if_changed(
         app.btn_mode,
         &mut cache.mode,
-        if lite {
-            "阅读模式：极速省流"
-        } else {
-            "阅读模式：清晰文字"
+        match (prof, lite) {
+            (RefreshProfile::Adaptive, true) => "阅读模式：极速省流",
+            (RefreshProfile::Fast, _) => "阅读模式：极速翻页",
+            (RefreshProfile::Crisp, _) => "阅读模式：精致图文",
+            _ => "阅读模式：智能清晰",
         },
     );
-    let night = TonePreset::from_u8(app.engine.live_cfg.tone_preset.load(Ordering::Relaxed))
-        == TonePreset::DarkInvert;
+    let tone = TonePreset::from_u8(app.engine.live_cfg.tone_preset.load(Ordering::Relaxed));
     set_text_if_changed(
         app.btn_night,
         &mut cache.night,
-        if night {
-            "夜间模式：已开启"
-        } else {
-            "夜间模式：关闭"
+        match tone {
+            TonePreset::DarkInvert => "画质色调：夜间反色",
+            TonePreset::Standard => "画质色调：标准原色",
+            TonePreset::Reading => "画质色调：阅读高对比",
         },
     );
 
@@ -406,22 +420,41 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         app.engine.log("✓ 已发送全屏清残影");
                     }
                     ID_BTN_MODE => {
-                        let next = !app.engine.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
-                        app.engine.live_cfg.set_ultra_lite_y1(next);
-                        app.engine.log(if next {
-                            "✓ 已切换：极速省流模式（黑白快翻）"
-                        } else {
-                            "✓ 已切换：清晰阅读模式（4 灰清晰文字）"
-                        });
+                        let prof = RefreshProfile::from_u8(
+                            app.engine.live_cfg.profile.load(Ordering::Relaxed),
+                        );
+                        let lite = app.engine.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
+                        match (prof, lite) {
+                            (RefreshProfile::Adaptive, false) => {
+                                app.engine.live_cfg.set_profile(RefreshProfile::Adaptive);
+                                app.engine.live_cfg.set_ultra_lite_y1(true);
+                                app.engine.log("✓ 已切换：极速省流模式（Y1 黑白快翻）");
+                            }
+                            (RefreshProfile::Adaptive, true) => {
+                                app.engine.live_cfg.set_ultra_lite_y1(false);
+                                app.engine.live_cfg.set_profile(RefreshProfile::Fast);
+                                app.engine.log("✓ 已切换：极速翻页模式（Fast）");
+                            }
+                            (RefreshProfile::Fast, _) => {
+                                app.engine.live_cfg.set_ultra_lite_y1(false);
+                                app.engine.live_cfg.set_profile(RefreshProfile::Crisp);
+                                app.engine.log("✓ 已切换：精致图文模式（Crisp 16灰）");
+                            }
+                            _ => {
+                                app.engine.live_cfg.set_ultra_lite_y1(false);
+                                app.engine.live_cfg.set_profile(RefreshProfile::Adaptive);
+                                app.engine.log("✓ 已切换：智能清晰模式（DU4 清晰文字）");
+                            }
+                        }
                     }
                     ID_BTN_NIGHT => {
                         let cur = TonePreset::from_u8(
                             app.engine.live_cfg.tone_preset.load(Ordering::Relaxed),
                         );
-                        let next = if cur == TonePreset::DarkInvert {
-                            TonePreset::Reading
-                        } else {
-                            TonePreset::DarkInvert
+                        let next = match cur {
+                            TonePreset::Reading => TonePreset::DarkInvert,
+                            TonePreset::DarkInvert => TonePreset::Standard,
+                            TonePreset::Standard => TonePreset::Reading,
                         };
                         app.engine.apply_tone_preset(next);
                     }
@@ -471,9 +504,22 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
 
 pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
     unsafe {
+        let class_name = to_wide("InkCastServerStudioWin");
+        // Single-instance guard: focus existing window instead of spawning duplicate server processes
+        let mutex_name = to_wide("Local\\InkCastServerStudioGuiMutex");
+        let h_mutex = CreateMutexW(ptr::null_mut(), 0, mutex_name.as_ptr());
+        if !h_mutex.is_null() && GetLastError() == ERROR_ALREADY_EXISTS {
+            let existing = FindWindowW(class_name.as_ptr(), ptr::null());
+            if !existing.is_null() {
+                ShowWindow(existing, SW_RESTORE);
+                SetForegroundWindow(existing);
+            }
+            CloseHandle(h_mutex);
+            return;
+        }
+
         let hinst = GetModuleHandleW(ptr::null());
         let bg_brush = CreateSolidBrush(0x0014_1111); // Verdoid dark #111114
-        let class_name = to_wide("InkCastServerStudioWin");
         let wc = WNDCLASSW {
             style: 0,
             lpfn_wnd_proc: wnd_proc,
@@ -564,8 +610,8 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
 
         let btn_toggle = mk_btn("启动服务", ID_BTN_TOGGLE, 22, 112, 224, 44);
         let btn_gc16 = mk_btn("全屏清残影", ID_BTN_GC16, 258, 112, 224, 44);
-        let btn_mode = mk_btn("阅读模式：清晰文字", ID_BTN_MODE, 22, 168, 224, 44);
-        let btn_night = mk_btn("夜间模式：关闭", ID_BTN_NIGHT, 258, 168, 224, 44);
+        let btn_mode = mk_btn("阅读模式：智能清晰", ID_BTN_MODE, 22, 168, 224, 44);
+        let btn_night = mk_btn("画质色调：阅读高对比", ID_BTN_NIGHT, 258, 168, 224, 44);
         let btn_fanqie = mk_btn("回到番茄小说", ID_BTN_FANQIE, 22, 224, 224, 44);
         let btn_eject = mk_btn("未插入 Kindle USB", ID_BTN_EJECT, 258, 224, 224, 44);
         EnableWindow(btn_eject as HWND, 0);
@@ -604,13 +650,19 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
             let dep_slot = Arc::clone(&cached_needs_deploy);
             let sb = Arc::clone(&stop_bg);
             std::thread::spawn(move || {
+                let mut tick: u32 = 0;
+                let mut was_deploying = false;
                 while !sb.load(Ordering::Relaxed) {
                     eng.poll_kindle_usb(false);
-                    if !eng.is_running() && !eng.deploying.load(Ordering::Acquire) {
-                        dep_slot.store(crate::win_deploy::needs_first_time_deploy(), Ordering::Release);
-                    } else if eng.is_running() {
+                    let now_deploying = eng.deploying.load(Ordering::Acquire);
+                    if eng.is_running() {
                         dep_slot.store(false, Ordering::Release);
+                    } else if !now_deploying && (was_deploying || (tick > 0 && tick % 12 == 0)) {
+                        // Avoid spawning wsl.exe every 1.2s; re-probe only after deploy finishes or every ~14s
+                        dep_slot.store(crate::win_deploy::needs_first_time_deploy(), Ordering::Release);
                     }
+                    was_deploying = now_deploying;
+                    tick = tick.wrapping_add(1);
                     let cur = eng.collect_snapshot(false);
                     if let Ok(mut g) = sn.lock() {
                         *g = cur;
@@ -684,5 +736,8 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
         DeleteObject(font_big as *mut c_void);
         DeleteObject(font_ui as *mut c_void);
         DeleteObject(bg_brush as *mut c_void);
+        if !h_mutex.is_null() {
+            CloseHandle(h_mutex);
+        }
     }
 }
