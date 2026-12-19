@@ -21,6 +21,7 @@ use std::time::{Duration, Instant};
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
 pub const WSL_DISTRO_NAME: &str = "InkCast-Redroid";
 pub const EXIT_REBOOT_REQUIRED: u32 = 3010;
+const WINDOWS_BUNDLE_URL: &str = "https://github.com/shisandudetaipingyang/inkcast-kpw4/releases/latest/download/InkCast-Windows-Offline.zip";
 
 type HWND = *mut c_void;
 type HANDLE = *mut c_void;
@@ -128,9 +129,7 @@ fn decode_wsl_output(bytes: &[u8]) -> String {
             .trim_start_matches('\u{feff}')
             .to_string()
     } else {
-        String::from_utf8_lossy(bytes)
-            .replace('\0', "")
-            .to_string()
+        String::from_utf8_lossy(bytes).replace('\0', "").to_string()
     }
 }
 
@@ -146,7 +145,9 @@ pub fn runtime_dir() -> PathBuf {
 }
 
 fn nonempty_file(path: &Path) -> bool {
-    fs::metadata(path).map(|m| m.is_file() && m.len() > 0).unwrap_or(false)
+    fs::metadata(path)
+        .map(|m| m.is_file() && m.len() > 0)
+        .unwrap_or(false)
 }
 
 pub fn has_offline_bundle() -> bool {
@@ -155,6 +156,9 @@ pub fn has_offline_bundle() -> bool {
         && nonempty_file(&rt.join("bzImage-wsl2-binderfs"))
         && nonempty_file(&rt.join("setup-elevated.ps1"))
         && nonempty_file(&rt.join("ADBKeyboard.apk"))
+        && nonempty_file(&rt.join("adb.exe"))
+        && nonempty_file(&rt.join("AdbWinApi.dll"))
+        && nonempty_file(&rt.join("AdbWinUsbApi.dll"))
 }
 
 static WSL_INSTALLED_CACHE: OnceLock<Mutex<Option<(Instant, bool)>>> = OnceLock::new();
@@ -179,7 +183,8 @@ pub fn is_wsl_distro_installed() -> bool {
     let val = match wsl_cmd().args(["-l", "-q"]).output() {
         Ok(out) if out.status.success() => {
             let text = decode_wsl_output(&out.stdout);
-            text.lines().any(|l| l.trim().eq_ignore_ascii_case(WSL_DISTRO_NAME))
+            text.lines()
+                .any(|l| l.trim().eq_ignore_ascii_case(WSL_DISTRO_NAME))
         }
         _ => false,
     };
@@ -210,11 +215,13 @@ pub fn is_wslconfig_ready() -> bool {
     let Ok(content) = fs::read_to_string(path) else {
         return false;
     };
-    content.to_ascii_lowercase().contains("bzimage-wsl2-binderfs")
+    content
+        .to_ascii_lowercase()
+        .contains("bzimage-wsl2-binderfs")
 }
 
 pub fn needs_first_time_deploy() -> bool {
-    has_offline_bundle() && (!is_wsl_distro_installed() || !is_wslconfig_ready())
+    !has_offline_bundle() || !is_wsl_distro_installed() || !is_wslconfig_ready()
 }
 
 fn wsl_data_dir() -> PathBuf {
@@ -240,7 +247,8 @@ fn run_elevated_setup(hwnd: HWND) -> io::Result<u32> {
     let rt = runtime_dir();
     let script = rt.join("setup-elevated.ps1");
     let kernel = rt.join("bzImage-wsl2-binderfs");
-    let exe_path = std::env::current_exe().unwrap_or_else(|_| exe_dir().join("InkCast-Windows.exe"));
+    let exe_path =
+        std::env::current_exe().unwrap_or_else(|_| exe_dir().join("InkCast-Windows.exe"));
 
     if !script.is_file() {
         return Err(io::Error::new(
@@ -305,6 +313,119 @@ fn clear_runonce_key() {
             "Remove-ItemProperty -Path 'HKCU:\\Software\\Microsoft\\Windows\\CurrentVersion\\RunOnce' -Name 'InkCastDeployResume' -ErrorAction SilentlyContinue",
         ])
         .output();
+}
+
+fn ps_quote(value: &str) -> String {
+    format!("'{}'", value.replace('\'', "''"))
+}
+
+fn windows_bundle_url() -> String {
+    let candidate = std::env::var("INKCAST_WINDOWS_BUNDLE_URL").unwrap_or_default();
+    if candidate.starts_with("https://github.com/shisandudetaipingyang/inkcast-kpw4/releases/")
+        && candidate.ends_with("InkCast-Windows-Offline.zip")
+    {
+        candidate
+    } else {
+        WINDOWS_BUNDLE_URL.to_string()
+    }
+}
+
+/// Recover a partially copied or single-executable Windows package before any WSL work.
+/// The release ZIP contains the exact Redroid rootfs, BinderFS kernel, ADB platform tools,
+/// setup scripts and keyboard APK needed by a clean Windows 10/11 installation. The archive
+/// is downloaded to a temporary file, checked against the published SHA256SUMS.txt, extracted
+/// into a staging directory, and copied into the executable's runtime directory after validation.
+fn ensure_runtime_bundle(engine: &ServerEngine) -> io::Result<()> {
+    if has_offline_bundle() {
+        return Ok(());
+    }
+
+    let rt = runtime_dir();
+    fs::create_dir_all(&rt)?;
+    let temp_root =
+        std::env::temp_dir().join(format!("inkcast-windows-bootstrap-{}", std::process::id()));
+    let zip_path = temp_root.join("InkCast-Windows-Offline.zip");
+    let sum_path = temp_root.join("SHA256SUMS.txt");
+    let extract_dir = temp_root.join("extract");
+    let url = windows_bundle_url();
+    let url_ps = ps_quote(&url);
+    let sum_url = url.replace("/InkCast-Windows-Offline.zip", "/SHA256SUMS.txt");
+    let sum_url_ps = ps_quote(&sum_url);
+    let zip_ps = ps_quote(&zip_path.display().to_string());
+    let sum_ps = ps_quote(&sum_path.display().to_string());
+    let extract_ps = ps_quote(&extract_dir.display().to_string());
+    let runtime_ps = ps_quote(&rt.display().to_string());
+    let script = format!(
+        r#"[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12;
+$ProgressPreference='SilentlyContinue';
+$ErrorActionPreference='Stop';
+$tmp=Split-Path -Parent {zip};
+New-Item -ItemType Directory -Force -Path $tmp | Out-Null;
+Remove-Item -LiteralPath {zip},{sum},{extract} -Force -Recurse -ErrorAction SilentlyContinue;
+function Download-WithRetry([string]$uri,[string]$out,[int]$timeout) {{
+    for ($attempt=1; $attempt -le 3; $attempt++) {{
+        try {{
+            Invoke-WebRequest -UseBasicParsing -Uri $uri -OutFile $out -TimeoutSec $timeout;
+            if ((Get-Item -LiteralPath $out).Length -gt 0) {{ return }}
+        }} catch {{
+            if ($attempt -eq 3) {{ throw }}
+        }}
+        Remove-Item -LiteralPath $out -Force -ErrorAction SilentlyContinue;
+        Start-Sleep -Seconds 2;
+    }}
+    throw '下载失败'
+}};
+Download-WithRetry {url} ({zip} + '.part') 1800;
+Move-Item -LiteralPath ({zip} + '.part') -Destination {zip} -Force;
+Download-WithRetry {sumurl} {sum} 60;
+$line=Get-Content -LiteralPath {sum} | Where-Object {{ $_ -match '\sInkCast-Windows-Offline\.zip$' }} | Select-Object -First 1;
+if (-not $line) {{ throw '发布包缺少 SHA256 校验值' }};
+$expected=($line -split '\s+')[0].ToLowerInvariant();
+$actual=(Get-FileHash -Algorithm SHA256 -LiteralPath {zip}).Hash.ToLowerInvariant();
+if ($actual -ne $expected) {{ throw ('Windows 包 SHA256 校验失败: ' + $actual) }};
+Expand-Archive -LiteralPath {zip} -DestinationPath {extract} -Force;
+$source=(Get-ChildItem -LiteralPath {extract} -Directory -Recurse | Where-Object {{ $_.Name -eq 'runtime' }} | Select-Object -First 1);
+if (-not $source) {{ throw 'Windows 包内缺少 runtime 目录' }};
+$required=@('inkcast-wsl-rootfs.tar.gz','bzImage-wsl2-binderfs','setup-elevated.ps1','ADBKeyboard.apk','adb.exe','AdbWinApi.dll','AdbWinUsbApi.dll');
+foreach ($name in $required) {{ $item=Join-Path $source.FullName $name; if (-not (Test-Path -LiteralPath $item)) {{ throw ('Windows 包缺少 runtime\\' + $name) }} }};
+New-Item -ItemType Directory -Force -Path {runtime} | Out-Null;
+Copy-Item -Path (Join-Path $source.FullName '*') -Destination {runtime} -Recurse -Force;
+if (-not (Test-Path -LiteralPath (Join-Path {runtime} 'inkcast-wsl-rootfs.tar.gz'))) {{ throw 'runtime 复制失败' }};
+Remove-Item -LiteralPath {extract},{zip},{sum} -Force -Recurse -ErrorAction SilentlyContinue"#,
+        zip = zip_ps,
+        sum = sum_ps,
+        extract = extract_ps,
+        url = url_ps,
+        sumurl = sum_url_ps,
+        runtime = runtime_ps,
+    );
+
+    engine.log("未找到完整 Windows runtime，正在下载并校验 Redroid 一键部署包（约 1 GB）...");
+    fs::create_dir_all(&temp_root)?;
+    let result = ps_cmd()
+        .args([
+            "-NoProfile",
+            "-ExecutionPolicy",
+            "Bypass",
+            "-Command",
+            &script,
+        ])
+        .output()?;
+    if !result.status.success() || !has_offline_bundle() {
+        let stderr = String::from_utf8_lossy(&result.stderr).trim().to_string();
+        let stdout = String::from_utf8_lossy(&result.stdout).trim().to_string();
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        return Err(io::Error::new(
+            io::ErrorKind::Other,
+            if detail.is_empty() {
+                format!("Redroid Windows 部署包下载失败，请检查网络或访问 {}", url)
+            } else {
+                format!("Redroid Windows 部署包下载失败: {}", detail)
+            },
+        ));
+    }
+    engine.log("✓ Redroid、ADB 依赖和 WSL 启动文件已准备完成");
+    Ok(())
 }
 
 fn ensure_adb_keyboard(ser: &str) -> io::Result<()> {
@@ -396,10 +517,16 @@ fn download_fanqie_apk_blocking(engine: &ServerEngine) -> io::Result<PathBuf> {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_nanos())
         .unwrap_or(0);
-    let dst = std::env::temp_dir().join(format!("inkcast_fanqie_{}_{}.apk", std::process::id(), ts));
-    let dst_ps = dst.display().to_string().replace('\\', "\\\\").replace('\'', "''");
+    let dst =
+        std::env::temp_dir().join(format!("inkcast_fanqie_{}_{}.apk", std::process::id(), ts));
+    let dst_ps = dst
+        .display()
+        .to_string()
+        .replace('\\', "\\\\")
+        .replace('\'', "''");
     let ps_script = format!(
-        "$ProgressPreference='SilentlyContinue'; \
+        "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
+         $ProgressPreference='SilentlyContinue'; \
          $html=(Invoke-WebRequest -UseBasicParsing -Uri 'https://www.changdunovel.com/' -TimeoutSec 20).Content; \
          $m=[regex]::Match($html, 'https://[^\"\\x27\\s<>]+\\.apk[^\"\\x27\\s<>]*'); \
          if ($m.Success) {{ $downloadUrl=$m.Value }} else {{ $downloadUrl='https://fqnovel.ugurl.cn/ncX3' }}; \
@@ -414,8 +541,13 @@ fn download_fanqie_apk_blocking(engine: &ServerEngine) -> io::Result<PathBuf> {
         dst_ps.clone(),
         dst_ps,
     );
-    let res = ps_cmd().args(["-NoProfile", "-Command", &ps_script]).output()?;
-    if !res.status.success() || !dst.is_file() || fs::metadata(&dst).map(|m| m.len() == 0).unwrap_or(true) {
+    let res = ps_cmd()
+        .args(["-NoProfile", "-Command", &ps_script])
+        .output()?;
+    if !res.status.success()
+        || !dst.is_file()
+        || fs::metadata(&dst).map(|m| m.len() == 0).unwrap_or(true)
+    {
         let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
         let _ = fs::remove_file(&dst);
         return Err(io::Error::new(
@@ -517,8 +649,7 @@ pub fn ensure_wsl_redroid_awake(engine: &ServerEngine) -> io::Result<()> {
             io::ErrorKind::Other,
             format!(
                 "启动 Redroid 失败: {} {}",
-                detail,
-                "(请确认电脑已在 BIOS 开启虚拟化 VT-x/SVM)"
+                detail, "(请确认电脑已在 BIOS 开启虚拟化 VT-x/SVM)"
             ),
         ));
     }
@@ -563,7 +694,10 @@ pub fn ensure_wsl_redroid_awake(engine: &ServerEngine) -> io::Result<()> {
     };
     Err(io::Error::new(
         io::ErrorKind::TimedOut,
-        format!("Redroid 启动超时（40秒），请重试或检查是否开启 BIOS 虚拟化。{}", detail),
+        format!(
+            "Redroid 启动超时（40秒），请重试或检查是否开启 BIOS 虚拟化。{}",
+            detail
+        ),
     ))
 }
 
@@ -597,12 +731,9 @@ pub fn run_one_click_deploy(engine: Arc<ServerEngine>, hwnd_raw: usize) {
 }
 
 fn deploy_inner(engine: &ServerEngine, hwnd: HWND) -> io::Result<bool> {
-    if !has_offline_bundle() {
-        return Err(io::Error::new(
-            io::ErrorKind::NotFound,
-            "未找到完整 runtime 离线包（需要 Redroid rootfs、BinderFS 内核和 ADBKeyboard.apk）",
-        ));
-    }
+    // A copied executable or a partially extracted ZIP is recoverable. Download and verify
+    // the complete runtime before asking for elevation so the first click stays self-contained.
+    ensure_runtime_bundle(engine)?;
 
     // Step 1: Elevated one-time setup (WSL2 features + .wslconfig BinderFS kernel + Firewall rules)
     engine.log("步骤 1/3：正在配置 WSL2 内核与防火墙（请点击弹出的管理员「是」）...");
@@ -693,7 +824,10 @@ pub fn pick_apk_file_dialog(hwnd: HWND) -> Option<PathBuf> {
     if ok == 0 {
         return None;
     }
-    let nul = file_buf.iter().position(|&c| c == 0).unwrap_or(file_buf.len());
+    let nul = file_buf
+        .iter()
+        .position(|&c| c == 0)
+        .unwrap_or(file_buf.len());
     let path_str = String::from_utf16_lossy(&file_buf[..nul]);
     if path_str.is_empty() {
         None
@@ -741,10 +875,22 @@ pub fn download_and_install_fanqie_async(engine: Arc<ServerEngine>) {
 
 fn install_apk_blocking(engine: &ServerEngine, apk_path: &Path) -> io::Result<()> {
     let serial = engine.current_adb_serial();
-    engine.log(format!("正在安装 {} ...", apk_path.file_name().and_then(|s| s.to_str()).unwrap_or("APK")));
+    engine.log(format!(
+        "正在安装 {} ...",
+        apk_path
+            .file_name()
+            .and_then(|s| s.to_str())
+            .unwrap_or("APK")
+    ));
     // Do NOT pass `-g` (avoids silently granting all dangerous Android runtime permissions)
     let out = adb_command()
-        .args(["-s", &serial, "install", "-r", &apk_path.display().to_string()])
+        .args([
+            "-s",
+            &serial,
+            "install",
+            "-r",
+            &apk_path.display().to_string(),
+        ])
         .output()?;
     if !out.status.success() {
         let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();

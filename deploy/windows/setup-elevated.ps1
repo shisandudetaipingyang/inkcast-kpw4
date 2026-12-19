@@ -22,6 +22,16 @@ foreach ($feat in @("Microsoft-Windows-Subsystem-Linux", "VirtualMachinePlatform
         }
     }
 }
+# WSL2 requires Windows 10 2004 (build 19041) or newer. Fail with a useful message
+# instead of leaving the user with an opaque `wsl --import` error on older systems.
+try {
+    $osBuild = [int](Get-CimInstance -ClassName Win32_OperatingSystem -ErrorAction Stop).BuildNumber
+    if ($osBuild -lt 19041) {
+        throw "当前 Windows 版本过旧（build $osBuild），Redroid 需要 Windows 10 2004 / build 19041 或更新版本"
+    }
+} catch {
+    if ($_.Exception.Message -like "当前 Windows 版本过旧*") { throw }
+}
 # Ensure Windows Hypervisor launch is enabled (fixes 0x80370102 on laptops where VMware/anti-cheat disabled it)
 try {
     $bcd = & bcdedit.exe /enum "{current}" 2>$null | Out-String
@@ -210,6 +220,9 @@ if ($legacyAppRule) {
 }
 
 # 4. Set WSL default version to 2 (best-effort; succeeds once WSL2 is active)
+if (-not (Test-Path (Join-Path $env:WINDIR "System32\wsl.exe"))) {
+    throw "找不到 wsl.exe。请确认已启用 Windows Subsystem for Linux，或更新 Windows 10/11 后重试"
+}
 try {
     & wsl.exe --set-default-version 2 2>$null | Out-Null
 } catch {}

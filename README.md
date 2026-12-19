@@ -49,6 +49,8 @@ Kindle 客户端在连接、断线和重连时会显示对应状态，远程画�
 
 Redroid 使用阅读兼容型极简配置。它关闭蓝牙、电话、短信、打印、备份、桌面启动器和诊断组件，保留 WebView、文件选择器、DownloadManager、媒体提供者、字体、权限、安装器、输入法和网络栈，保证登录、下载、漫画图片和网页渲染可用。容器默认使用 12 FPS、384 MB Dalvik 堆和 128 KB 日志缓冲，应用数据保留在持久化卷中。
 
+Windows 端首次点击「一键部署环境」会先检查 `runtime/`。如果用户只拿到单个 EXE 或压缩包未完整解压，程序会从 GitHub Release 下载 `InkCast-Windows-Offline.zip`，校验 `SHA256SUMS.txt` 后补齐 Redroid rootfs、BinderFS 内核、ADB Platform-Tools、ADBKeyboard 和 WSL 启动脚本，再继续启用 WSL2、导入安卓环境、安装番茄小说并启动服务。也可以设置 `INKCAST_WINDOWS_BUNDLE_URL` 指向同一 GitHub 仓库下的固定 Release ZIP。
+
 ## 真机 KPW4 首次上机步骤
 
 1. 运行 `bash deploy/start-redroid-sim.sh` 一键启动 Redroid、InkCastAgent、服务端与 KPW4 模拟器。也可以手动启动 Redroid（`deploy/docker-compose.redroid.yml`），安装 `com.dragon.read` 与 `ADBKeyboard.apk`，再运行 `bash deploy/fanqie-setup.sh 127.0.0.1:5550`。
