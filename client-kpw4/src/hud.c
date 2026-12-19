@@ -200,3 +200,62 @@ void ink_hud_adjust_frontlight(ink_hud_t *h, int delta, int dry_run) {
         close(fd);
     }
 }
+
+/* Crisp floating ▲ / ▼ page-scroll buttons on right edge (y=660..868, above keyboard & below HUD). */
+static void draw_nav_button(uint8_t *y8, uint16_t x0, uint16_t y0, uint16_t w, uint16_t h, int is_up) {
+    /* 2px pure-white outer halo so buttons stand out crisply over dark covers, then 3px black border */
+    fill_rect(y8, x0, y0, w, h, 0xFFu);
+    draw_box(y8, (uint16_t)(x0 + 2u), (uint16_t)(y0 + 2u), (uint16_t)(w - 4u), (uint16_t)(h - 4u), 0x00u, 0xFFu);
+
+    /* Bold centered solid-black triangle arrow (width 39px, height 20px, zero hardware division) */
+    uint16_t cx = (uint16_t)(x0 + (w >> 1));
+    uint16_t top_y = (uint16_t)(y0 + ((h - 20u) >> 1));
+    for (uint16_t r = 0u; r < 20u; ++r) {
+        uint16_t half = is_up ? r : (uint16_t)(19u - r);
+        uint16_t py = (uint16_t)(top_y + r);
+        uint16_t lx = (cx > half) ? (uint16_t)(cx - half) : 0u;
+        uint16_t span = (uint16_t)((half << 1) + 1u);
+        if (py < INKCAST_GRID_H && (uint32_t)lx + (uint32_t)span <= INKCAST_GRID_W) {
+            memset(y8 + (size_t)py * INKCAST_GRID_W + lx, 0x00u, (size_t)span);
+        }
+    }
+}
+
+static void save_nav_rect(ink_hud_t *h, const uint8_t *shadow_y8) {
+    for (uint16_t r = 0u; r < INK_NAV_H; ++r) {
+        memcpy(h->saved_nav + (size_t)r * INK_NAV_W,
+               shadow_y8 + (size_t)(INK_NAV_Y0 + r) * INKCAST_GRID_W + INK_NAV_X0,
+               (size_t)INK_NAV_W);
+    }
+}
+
+void ink_hud_restore_nav(const ink_hud_t *h, uint8_t *shadow_y8) {
+    if (!h || !h->nav_visible || !shadow_y8) return;
+    for (uint16_t r = 0u; r < INK_NAV_H; ++r) {
+        memcpy(shadow_y8 + (size_t)(INK_NAV_Y0 + r) * INKCAST_GRID_W + INK_NAV_X0,
+               h->saved_nav + (size_t)r * INK_NAV_W,
+               (size_t)INK_NAV_W);
+    }
+}
+
+void ink_hud_on_remote_nav(ink_hud_t *h, uint8_t *shadow_y8) {
+    if (!h || !shadow_y8) return;
+    save_nav_rect(h, shadow_y8);
+    h->nav_visible = 1;
+    draw_nav_button(shadow_y8, INK_NAV_X0, INK_NAV_Y0, INK_NAV_W, 96u, 1);
+    draw_nav_button(shadow_y8, INK_NAV_X0, (uint16_t)(INK_NAV_Y0 + 112u), INK_NAV_W, 96u, 0);
+}
+
+void ink_hud_close_nav(ink_hud_t *h, uint8_t *shadow_y8) {
+    if (!h || !h->nav_visible || !shadow_y8) return;
+    ink_hud_restore_nav(h, shadow_y8);
+    h->nav_visible = 0;
+}
+
+int ink_hud_nav_hit(const ink_hud_t *h, uint16_t x, uint16_t y) {
+    if (!h || !h->nav_visible) return 0;
+    if (x < (uint16_t)(INK_NAV_X0 - 12u)) return 0;
+    if (y >= (uint16_t)(INK_NAV_Y0 - 12u) && y < (uint16_t)(INK_NAV_Y0 + 104u)) return 1;
+    if (y >= (uint16_t)(INK_NAV_Y0 + 104u) && y < (uint16_t)(INK_NAV_Y0 + INK_NAV_H + 12u)) return 2;
+    return 0;
+}

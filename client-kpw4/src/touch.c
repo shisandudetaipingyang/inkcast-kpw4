@@ -14,6 +14,9 @@
 #include <unistd.h>
 
 #define INK_TEST_BIT(arr, bit) (((arr)[(bit) >> 3] >> ((bit) & 7)) & 1u)
+/* 24px (~2.0mm on 300 DPI KPW4) touch-slop deadzone: filters capacitive finger jitter on taps
+ * so single clicks never falsely emit MOVE / enter scroll mode or drift on lift-off. */
+#define INK_TOUCH_SLOP_PX 24u
 
 /* Software shift-subtract unsigned division for one-time open() scale setup (zero hardware div). */
 static uint32_t u64_div_nodiv(uint64_t num, uint64_t den) {
@@ -227,6 +230,7 @@ int ink_touch_read(ink_touch_t *t, ink_touch_ev_t *out) {
                     t->sy = t->y[0];
                     t->down_ms = ts_ms;
                     t->last_move_ns = now_ns;
+                    t->drag_started = 0;
                     t->hud_consumed = 0;
                     out->valid = 1u;
                     out->slot = 0u;
@@ -241,6 +245,7 @@ int ink_touch_read(ink_touch_t *t, ink_touch_ev_t *out) {
                      * so lifting the finger below the HUD bar NEVER immediately closes the HUD! */
                     if (t->hud_consumed) {
                         t->hud_consumed = 0;
+                        t->drag_started = 0;
                         prev0 = t->active[0];
                         continue;
                     }
@@ -248,6 +253,7 @@ int ink_touch_read(ink_touch_t *t, ink_touch_ev_t *out) {
                     uint16_t dy = (t->y[0] > t->sy) ? (uint16_t)(t->y[0] - t->sy) : 0u;
                     uint16_t dx = (t->x[0] > t->sx) ? (uint16_t)(t->x[0] - t->sx) : (uint16_t)(t->sx - t->x[0]);
                     if (t->sy < 220u && dy >= 75u && dy >= dx) {
+                        t->drag_started = 0;
                         out->valid = 1u;
                         out->hud_gesture = 1u;
                         out->x = t->x[0];
@@ -255,11 +261,17 @@ int ink_touch_read(ink_touch_t *t, ink_touch_ev_t *out) {
                         out->ts_ms = ts_ms;
                         return 1;
                     }
+                    /* Clean single tap (never exceeded 24px slop): snap UP coordinate to DOWN (sx, sy)
+                     * to eliminate capacitive lift-off drift and guarantee 100% crisp Android click hits! */
+                    int was_clean_tap = !t->drag_started &&
+                        dx < INK_TOUCH_SLOP_PX &&
+                        ((t->y[0] > t->sy) ? (uint16_t)(t->y[0] - t->sy) : (uint16_t)(t->sy - t->y[0])) < INK_TOUCH_SLOP_PX;
+                    t->drag_started = 0;
                     out->valid = 1u;
                     out->slot = 0u;
                     out->action = INK_TOUCH_UP;
-                    out->x = t->x[0];
-                    out->y = t->y[0];
+                    out->x = was_clean_tap ? t->sx : t->x[0];
+                    out->y = was_clean_tap ? t->sy : t->y[0];
                     out->ts_ms = ts_ms;
                     return 1;
                 }
@@ -269,12 +281,30 @@ int ink_touch_read(ink_touch_t *t, ink_touch_ev_t *out) {
                         continue;
                     }
                     /* Instant live HUD trigger during top-edge downward drag (start y < 220, dy >= 75px) */
-                    uint16_t dy = (t->y[0] > t->sy) ? (uint16_t)(t->y[0] - t->sy) : 0u;
+                    uint16_t dy_down = (t->y[0] > t->sy) ? (uint16_t)(t->y[0] - t->sy) : 0u;
+                    uint16_t dy_abs = (t->y[0] > t->sy) ? dy_down : (uint16_t)(t->sy - t->y[0]);
                     uint16_t dx = (t->x[0] > t->sx) ? (uint16_t)(t->x[0] - t->sx) : (uint16_t)(t->sx - t->x[0]);
-                    if (t->sy < 220u && dy >= 75u && dy >= dx) {
+                    if (t->sy < 220u && dy_down >= 75u && dy_down >= dx) {
                         t->hud_consumed = 1;
+                        t->drag_started = 0;
                         out->valid = 1u;
                         out->hud_gesture = 1u;
+                        out->x = t->x[0];
+                        out->y = t->y[0];
+                        out->ts_ms = ts_ms;
+                        return 1;
+                    }
+                    /* Suppress micro-jitter MOVE while finger remains inside 24px single-tap deadzone */
+                    if (!t->drag_started) {
+                        if (dx < INK_TOUCH_SLOP_PX && dy_abs < INK_TOUCH_SLOP_PX) {
+                            prev0 = t->active[0];
+                            continue;
+                        }
+                        t->drag_started = 1;
+                        t->last_move_ns = now_ns;
+                        out->valid = 1u;
+                        out->slot = 0u;
+                        out->action = INK_TOUCH_MOVE;
                         out->x = t->x[0];
                         out->y = t->y[0];
                         out->ts_ms = ts_ms;

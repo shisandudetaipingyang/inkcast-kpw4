@@ -15,9 +15,13 @@ pub const GRID_TILES_Y: u16 = 46;
 pub const GRID_TILE_COUNT: u16 = 1564;
 
 pub const FLAG_KEYFRAME: u16 = 0x0001;
-pub const FLAG_RESERVED_MASK: u16 = 0xFFFE;
+/// Header flag on `FrameDelta` instructing capable clients to show floating ▲/▼ page-scroll buttons.
+pub const FLAG_SCROLL_NAV: u16 = 0x0004;
+pub const FLAG_RESERVED_MASK: u16 = 0xFFFA;
 /// Capability bit negotiated in Hello.caps / Challenge.server_caps enabling `Codec::Lz4Compact (2)`.
 pub const CAP_COMPACT_CODEC: u32 = 0x0000_0008;
+/// Capability bit negotiated in Hello.caps / Challenge.server_caps enabling `FLAG_SCROLL_NAV` & scroll cmds.
+pub const CAP_SCROLL_NAV: u32 = 0x0000_0010;
 
 pub const DISCOVERY_PORT: u16 = 8767;
 pub const DISCOVERY_MAGIC_REQ: u32 = 0x444B_4E49;  // "INKD"
@@ -605,7 +609,7 @@ impl KeyCmdPayload {
         if b[2] != 0 || b[3] != 0 {
             return Err(ProtoError::ReservedNonZero);
         }
-        if !(1..=9).contains(&b[0]) {
+        if !(1..=11).contains(&b[0]) {
             return Err(ProtoError::InvalidField);
         }
         Ok(Self {

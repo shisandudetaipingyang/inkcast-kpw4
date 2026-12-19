@@ -61,6 +61,17 @@ static void emergency_cleanup(void) {
     }
 }
 
+static void mark_nav_tiles_dirty(ink_tile_mask_t *mask) {
+    /* Tiles covering INK_NAV_X0..INK_NAV_X0+INK_NAV_W (984..1064 -> tx 30..33)
+     * and INK_NAV_Y0..INK_NAV_Y0+INK_NAV_H (660..868 -> ty 20..27). */
+    for (uint16_t ty = 20u; ty <= 27u; ++ty) {
+        uint16_t row_base = (uint16_t)(ty * INKCAST_GRID_TILES_X);
+        for (uint16_t tx = 30u; tx <= 33u; ++tx) {
+            ink_tile_mask_set(mask, (uint16_t)(row_base + tx));
+        }
+    }
+}
+
 static void queue_hud_refresh(ink_epdc_t *epdc, const uint8_t *shadow_y8,
                               ink_tile_mask_t *pending_dirty, uint8_t *pending_wfm) {
     if (!ink_epdc_is_busy(epdc)) {
@@ -282,6 +293,7 @@ int main(int argc, char **argv) {
 
     ink_hud_t hud;
     ink_hud_init(&hud);
+    int nav_pressed = 0; /* 0=none, 1=▲ scroll up, 2=▼ scroll down */
 
     ink_tile_mask_t pending_dirty;
     ink_tile_mask_clear(&pending_dirty);
@@ -502,6 +514,7 @@ int main(int argc, char **argv) {
             ink_touch_ev_t ev;
             while (ink_touch_read(&touch, &ev) > 0) {
                 if (ev.hud_gesture) {
+                    nav_pressed = 0;
                     if (hud.visible) ink_hud_close(&hud, shadow_y8);
                     else {
                         /* Cancel any in-progress touch on Android before opening HUD */
@@ -510,6 +523,7 @@ int main(int argc, char **argv) {
                     }
                     queue_hud_refresh(&epdc, shadow_y8, &pending_dirty, &pending_wfm);
                 } else if (hud.visible) {
+                    nav_pressed = 0;
                     if (ev.action == INK_TOUCH_UP) {
                         ink_hud_action_t act = ink_hud_hit(&hud, ev.x, ev.y);
                         if (act == INK_HUD_ACT_EXIT) { g_stop = 1; break; }
@@ -547,6 +561,19 @@ int main(int argc, char **argv) {
                             queue_hud_refresh(&epdc, shadow_y8, &pending_dirty, &pending_wfm);
                         }
                     }
+                } else if (hud.nav_visible && ev.action == INK_TOUCH_DOWN && ink_hud_nav_hit(&hud, ev.x, ev.y) != 0) {
+                    /* Consume press on floating ▲/▼ scroll button locally so Android never sees stray click */
+                    nav_pressed = ink_hud_nav_hit(&hud, ev.x, ev.y);
+                } else if (nav_pressed != 0) {
+                    if (ev.action == INK_TOUCH_UP) {
+                        int hit = ink_hud_nav_hit(&hud, ev.x, ev.y);
+                        if (hit == nav_pressed) {
+                            send_key_cmd(&net, (hit == 1) ? INK_KEY_SCROLL_UP : INK_KEY_SCROLL_DOWN, 0u);
+                        }
+                        nav_pressed = 0;
+                    } else if (ev.action == INK_TOUCH_CANCEL) {
+                        nav_pressed = 0;
+                    }
                 } else {
                     send_touch(&net, ev.slot, ev.action, ev.x, ev.y, ev.ts_ms);
                 }
@@ -576,12 +603,26 @@ int main(int argc, char **argv) {
                     /* Restore real remote pixels under HUD before applying incremental delta tiles */
                     ink_hud_restore_top(&hud, shadow_y8);
                 }
+                if (hud.nav_visible) {
+                    /* Restore real remote pixels under floating ▲/▼ scroll buttons before applying delta */
+                    ink_hud_restore_nav(&hud, shadow_y8);
+                }
                 if (ink_decode_frame_delta(pay, plen, shadow_y8, scratch, INKCAST_MAX_PAYLOAD,
                                            &delta_dirty, &fid, &wfm) == 0) {
                     uint64_t t_dec1 = ink_now_ns();
                     last_decode_us = (uint32_t)(((t_dec1 - t_dec0) * 4294967ULL) >> 32);
                     if (dec_ema_us == 0u) dec_ema_us = last_decode_us;
                     else dec_ema_us = (uint32_t)((int32_t)dec_ema_us + (((int32_t)last_decode_us - (int32_t)dec_ema_us) >> 2));
+                    int want_nav = ((fl & INKCAST_FLAG_SCROLL_NAV) != 0u) ? 1 : 0;
+                    if (want_nav != hud.nav_visible) {
+                        mark_nav_tiles_dirty(&delta_dirty);
+                    }
+                    if (want_nav) {
+                        ink_hud_on_remote_nav(&hud, shadow_y8);
+                    } else {
+                        hud.nav_visible = 0;
+                        nav_pressed = 0;
+                    }
                     if (hud.visible) {
                         ink_hud_on_remote_frame(&hud, shadow_y8);
                     }
@@ -598,6 +639,9 @@ int main(int argc, char **argv) {
                         fflush(stderr);
                     }
                 } else {
+                    if (hud.nav_visible) {
+                        ink_hud_on_remote_nav(&hud, shadow_y8);
+                    }
                     if (hud.visible) {
                         ink_hud_open(&hud, shadow_y8);
                     }
@@ -613,6 +657,7 @@ int main(int argc, char **argv) {
     /* Persist atomic RLE-Y8 snapshot on clean exit (0 handles on /mnt/us) */
     if (snap_path && snap_path[0] && frames_received > 0u) {
         if (hud.visible) ink_hud_close(&hud, shadow_y8);
+        if (hud.nav_visible) ink_hud_close_nav(&hud, shadow_y8);
         (void)ink_snapshot_save_atomic(snap_path, shadow_y8, frame_sz);
     }
 

@@ -19,6 +19,7 @@ typedef struct {
     uint16_t sx, sy;
     uint64_t down_ms;
     uint64_t last_move_ns;
+    int      drag_started; /* 0 while finger stays inside 24px (~2mm) tap deadzone */
     int      hud_consumed; /* 1 after HUD gesture fired -> swallows trailing MOVE/UP so lifting finger never closes HUD */
     int      grabbed;
     char     dev_path[128];

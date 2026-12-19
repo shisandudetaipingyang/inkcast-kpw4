@@ -87,6 +87,12 @@ pub struct EpdcScheduler {
     tap_frames_seen: u32,
     tap_anim_mode: bool,
     tap_single_streak: u8,
+    touch_down_at: Option<Instant>,
+    touch_down_pos: Option<(u16, u16)>,
+    press_ripple_held: bool,
+    button_scroll_hold_until: Option<Instant>,
+    pub scroll_nav_visible: bool,
+    scroll_nav_sticky: bool,
     last_small_bbox: Option<(u16, u16, u16, u16)>,
     last_small_sent_at: Option<Instant>,
     small_repeat_streak: u32,
@@ -125,6 +131,12 @@ impl EpdcScheduler {
             tap_frames_seen: 0,
             tap_anim_mode: false,
             tap_single_streak: 0,
+            touch_down_at: None,
+            touch_down_pos: None,
+            press_ripple_held: false,
+            button_scroll_hold_until: None,
+            scroll_nav_visible: false,
+            scroll_nav_sticky: false,
             last_small_bbox: None,
             last_small_sent_at: None,
             small_repeat_streak: 0,
@@ -132,13 +144,21 @@ impl EpdcScheduler {
     }
 
     pub fn on_touch(&mut self, action: u8, now: Instant) {
+        self.on_touch_pos(action, 536, 724, now);
+    }
+
+    pub fn on_touch_pos(&mut self, action: u8, x: u16, y: u16, now: Instant) {
         self.last_touch_at = Some(now);
         self.small_repeat_streak = 0;
         self.last_small_bbox = None;
+        self.button_scroll_hold_until = None;
         match action {
             0 => {
                 // DOWN
                 self.touch_down = true;
+                self.touch_down_at = Some(now);
+                self.touch_down_pos = Some((x, y));
+                self.press_ripple_held = false;
                 self.scrolling = false;
                 self.settle_due = None;
                 self.settle_deadline = None;
@@ -148,9 +168,18 @@ impl EpdcScheduler {
                 self.tap_frames_seen = 0;
             }
             1 => {
-                // MOVE -> live finger drag scrolling active (0ms A2, no tap coalesce)
+                // MOVE -> live finger drag scrolling active (0ms DU, no tap coalesce)
                 self.touch_down = true;
+                self.press_ripple_held = false;
                 self.scrolling = true;
+                if let Some((sx, sy)) = self.touch_down_pos {
+                    let dx = x.abs_diff(sx);
+                    let dy = y.abs_diff(sy);
+                    if dy >= 72 && dy > dx {
+                        // Explicit vertical drag -> show ▲/▼ scroll buttons even on text-only lists
+                        self.scroll_nav_sticky = true;
+                    }
+                }
                 self.settle_due = None;
                 self.settle_deadline = None;
                 self.tap_origin = None;
@@ -160,6 +189,10 @@ impl EpdcScheduler {
             }
             2 | 3 => {
                 // UP / CANCEL
+                let was_ripple_held = self.press_ripple_held;
+                self.press_ripple_held = false;
+                self.touch_down_at = None;
+                self.touch_down_pos = None;
                 if self.scrolling {
                     // Scroll release -> arm fling-aware settle (300ms after last motion, capped at 1.1s)
                     // so Android Bookstore inertia finishes BEFORE we run the crisp ghost-clearing pass!
@@ -170,12 +203,20 @@ impl EpdcScheduler {
                     self.tap_hold_until = None;
                     self.tap_frames_seen = 0;
                 } else {
+                    // Clean horizontal tap on prose reading page -> exit sticky vertical-scroll nav
+                    if self.on_prose_page && (x < 360 || x > 712) {
+                        self.scroll_nav_sticky = false;
+                    }
                     // Clean tap release -> arm adaptive 240ms burst coalescing window.
-                    // Starts at 0ms 1st-frame dispatch (zero added latency for instant page turns),
-                    // and automatically adapts to 75ms single-flash coalescing if Fanqie emits multi-frame slide animations!
+                    // If a transient press ripple was held during DOWN, give Android 45ms to deliver
+                    // the real post-click frame so the ripple never flashes separately on E-Ink!
                     self.tap_origin = Some(now);
                     self.tap_window_until = Some(now + Duration::from_millis(240));
-                    self.tap_hold_until = None;
+                    self.tap_hold_until = if was_ripple_held {
+                        Some(now + Duration::from_millis(45))
+                    } else {
+                        None
+                    };
                     self.tap_frames_seen = 0;
                 }
                 self.touch_down = false;
@@ -189,18 +230,46 @@ impl EpdcScheduler {
         self.last_touch_at = Some(now);
         self.small_repeat_streak = 0;
         self.last_small_bbox = None;
+        self.press_ripple_held = false;
+        self.button_scroll_hold_until = None;
         self.tap_origin = None;
         self.tap_window_until = None;
         self.tap_hold_until = None;
         self.tap_frames_seen = 0;
     }
 
-    /// Adaptive Tap Page-Turn Coalescing:
-    /// - Starts with 0ms instant 1st-frame dispatch (zero added delay when Fanqie uses instant page turns).
-    /// - If Fanqie's custom reader view emits 2+ large frames within 480ms of a clean Tap (ignoring Android's
-    ///   `animator_duration_scale=0`), automatically activates `tap_anim_mode` to hold Frame 1 for a crisp 75ms
-    ///   settle (capped at 240ms) -> eliminates double-refresh & cuts animated page-turn bandwidth by 50%!
-    /// - Auto-recovers back to 0ms dispatch after 3 consecutive single-frame taps.
+    /// Invoked when the user taps the floating ▲/▼ page-scroll button on Kindle.
+    /// Holds intermediate frames from the ~185ms zero-fling Android swipe so E-Ink paints
+    /// ONE single crisp settled post-scroll frame with zero dragging ghosting.
+    pub fn on_button_scroll(&mut self, now: Instant) {
+        self.on_user_key(now);
+        self.scroll_nav_sticky = true;
+        self.settle_due = None;
+        self.settle_deadline = None;
+        self.button_scroll_hold_until = Some(now + Duration::from_millis(235));
+    }
+
+    /// Decide whether the current page benefits from floating ▲/▼ vertical page-scroll buttons:
+    /// - Non-prose pages (Bookstore, Bookshelf, Search, Rankings, Book Detail, Comments): SHOW.
+    /// - Prose reading pages: HIDE (unless user explicitly scrolled vertically on a text-only list).
+    /// - Blank white loading flashes (>= 1480 pure-white tiles): preserve previous state (zero flicker).
+    pub fn update_scroll_nav(&mut self, is_prose_page: bool, pure_white_tiles: u16) -> bool {
+        if pure_white_tiles >= 1480 {
+            return self.scroll_nav_visible;
+        }
+        if !is_prose_page {
+            self.scroll_nav_visible = true;
+        } else {
+            self.scroll_nav_visible = self.scroll_nav_sticky;
+        }
+        self.scroll_nav_visible
+    }
+
+    /// Adaptive Tap Page-Turn Coalescing + Press-Ripple Suppression + Button-Scroll Settle:
+    /// - During a synthetic ▲/▼ button scroll (~235ms), holds intermediate frames for a single crisp repaint.
+    /// - During the first 160ms of a still single-tap DOWN, holds tiny press-ripple highlights (<= 180 tiles)
+    ///   so EPDC credit stays free for the real post-UP destination page (eliminates double-flash & 200ms stall!).
+    /// - After clean UP, starts with 0ms instant 1st-frame dispatch and auto-adapts to 75ms coalescing on animated turns.
     pub fn should_hold_tap_transition(
         &mut self,
         dirty_tiles: u16,
@@ -208,7 +277,26 @@ impl EpdcScheduler {
         is_keyframe: bool,
         is_settle: bool,
     ) -> bool {
-        if is_keyframe || is_settle || self.touch_down || self.scrolling || dirty_tiles < 250 {
+        if is_keyframe || is_settle {
+            return false;
+        }
+        if let Some(until) = self.button_scroll_hold_until {
+            if now < until {
+                return true;
+            }
+            self.button_scroll_hold_until = None;
+        }
+        // Single-tap press-ripple suppression: hold small press highlight while finger is resting (< 160ms)
+        if self.touch_down && !self.scrolling && dirty_tiles <= 180 {
+            if let Some(t_down) = self.touch_down_at {
+                if now.duration_since(t_down) < Duration::from_millis(160) {
+                    self.press_ripple_held = true;
+                    self.tap_hold_until = Some(t_down + Duration::from_millis(160));
+                    return true;
+                }
+            }
+        }
+        if self.touch_down || self.scrolling || dirty_tiles < 250 {
             return false;
         }
         // Detect post-ACK follow-up animation frame (e.g. Fanqie slide finished while KPW4 was refreshing Frame 1)
@@ -245,15 +333,22 @@ impl EpdcScheduler {
     }
 
     pub fn is_tap_hold_active(&self) -> bool {
-        self.tap_hold_until.is_some()
+        self.tap_hold_until.is_some() || self.button_scroll_hold_until.is_some()
     }
 
-    /// Returns `true` when a held tap transition frame's debounce window has expired and is ready to flush.
+    /// Returns `true` when a held tap transition, press-ripple, or button-scroll debounce window has expired.
     pub fn poll_tap_flush_due(&mut self, now: Instant) -> bool {
+        if let Some(due) = self.button_scroll_hold_until {
+            if now >= due {
+                self.button_scroll_hold_until = None;
+                return true;
+            }
+        }
         if let Some(due) = self.tap_hold_until {
             if now >= due {
                 self.tap_hold_until = None;
                 self.tap_window_until = None;
+                self.press_ripple_held = false;
                 if self.tap_frames_seen <= 1 {
                     self.tap_single_streak = self.tap_single_streak.saturating_add(1);
                     if self.tap_single_streak >= 3 {
@@ -271,6 +366,8 @@ impl EpdcScheduler {
 
     pub fn clear_tap_hold(&mut self) {
         self.tap_hold_until = None;
+        self.press_ripple_held = false;
+        self.button_scroll_hold_until = None;
     }
 
     /// Credit & anti-backpressure check: prevents stuffing stale frames into kernel TCP `Send-Q`
@@ -703,5 +800,48 @@ mod tests {
         // Matching ACK for f2 releases credit cleanly
         assert!(s.on_ack_frame(f2, AckStatus::Ok, 7, 200_000));
         assert!(!s.in_flight);
+    }
+
+    #[test]
+    fn press_ripple_hold_and_scroll_nav_button_lifecycle() {
+        let mut s = EpdcScheduler::new(RefreshProfile::Adaptive);
+        let t0 = Instant::now();
+
+        // 1. Bookstore (non-prose) -> scroll nav buttons automatically shown
+        assert!(s.update_scroll_nav(false, 400));
+        // Blank white loading flash (>=1480 pure-white tiles) -> preserves visibility (no flicker!)
+        assert!(s.update_scroll_nav(true, 1520));
+        // Real prose reading page -> buttons automatically hidden
+        assert!(!s.update_scroll_nav(true, 900));
+
+        // 2. Single tap press-ripple suppression: small highlight during DOWN (<160ms) is held,
+        //    then real click result after UP dispatches immediately at 0ms!
+        s.on_touch_pos(0, 420, 600, t0);
+        assert!(s.should_hold_tap_transition(48, t0 + Duration::from_millis(30), false, false));
+        assert!(s.is_tap_hold_active());
+        s.on_touch_pos(2, 420, 600, t0 + Duration::from_millis(70));
+        // Real post-click page frame dispatches immediately (no double-flash!)
+        assert!(!s.should_hold_tap_transition(900, t0 + Duration::from_millis(95), false, false));
+
+        // 3. Explicit vertical drag on a text-only list -> keeps ▲/▼ buttons visible until horizontal prose tap
+        let t1 = t0 + Duration::from_millis(500);
+        s.on_prose_page = true;
+        s.on_touch_pos(0, 500, 900, t1);
+        s.on_touch_pos(1, 505, 760, t1 + Duration::from_millis(40));
+        s.on_touch_pos(2, 505, 700, t1 + Duration::from_millis(80));
+        assert!(s.update_scroll_nav(true, 900));
+        // Horizontal tap on right edge of prose page -> exits sticky scroll nav and hides buttons
+        s.on_touch_pos(0, 920, 720, t1 + Duration::from_millis(300));
+        s.on_touch_pos(2, 920, 720, t1 + Duration::from_millis(340));
+        assert!(!s.update_scroll_nav(true, 900));
+
+        // 4. Button scroll coalescing: holds intermediate frames during 235ms synthetic zero-fling swipe
+        let t2 = t1 + Duration::from_millis(600);
+        s.on_button_scroll(t2);
+        assert!(s.update_scroll_nav(true, 900));
+        assert!(s.should_hold_tap_transition(1100, t2 + Duration::from_millis(80), false, false));
+        assert!(s.should_hold_tap_transition(1100, t2 + Duration::from_millis(180), false, false));
+        assert!(!s.poll_tap_flush_due(t2 + Duration::from_millis(200)));
+        assert!(s.poll_tap_flush_due(t2 + Duration::from_millis(240)));
     }
 }

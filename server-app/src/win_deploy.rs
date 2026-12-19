@@ -589,7 +589,9 @@ fn install_apk_blocking(engine: &ServerEngine, apk_path: &Path) -> io::Result<()
             &serial,
             "shell",
             "cmd deviceidle whitelist +com.dragon.read >/dev/null 2>&1 || true; \
-             am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true; \
+             COMP=$(cmd package resolve-activity --brief com.dragon.read 2>/dev/null | tail -n 1); \
+             case \"$COMP\" in com.dragon.read/*) ;; *) COMP='com.dragon.read/.pages.splash.SplashActivity' ;; esac; \
+             am start -n \"$COMP\" -f 0x10200000 >/dev/null 2>&1 || true; \
              nohup sh -c 'cmd package compile -m speed-profile com.dragon.read >/dev/null 2>&1' >/dev/null 2>&1 &",
         ])
         .output();

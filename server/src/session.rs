@@ -8,8 +8,8 @@ use crate::pipeline::{lut_bytes, FramePipeline, TonePreset};
 use crate::proto::{
     AuthPayload, ChallengePayload, FrameAckPayload, Header, HelloPayload, KeyCmdPayload,
     KeyframeReqPayload, MsgType, ProtoError, SessionCodec, SessionRx, TouchEventPayload,
-    WelcomePayload, WelcomeStatus, CAP_COMPACT_CODEC, FLAG_KEYFRAME, GRID_H, GRID_W, HEADER_SIZE,
-    MAX_PAYLOAD_LEN, SESSION_MAC_SIZE,
+    WelcomePayload, WelcomeStatus, CAP_COMPACT_CODEC, CAP_SCROLL_NAV, FLAG_KEYFRAME,
+    FLAG_SCROLL_NAV, GRID_H, GRID_W, HEADER_SIZE, MAX_PAYLOAD_LEN, SESSION_MAC_SIZE,
 };
 use crate::scheduler::{CreditState, EpdcScheduler, RefreshProfile};
 
@@ -451,11 +451,12 @@ pub fn handle_client_session_managed(
 
     // 2. Send MSG_CHALLENGE with CSPRNG server_nonce
     let client_supports_compact = (hello.caps & CAP_COMPACT_CODEC) != 0;
+    let client_supports_scroll_nav = (hello.caps & CAP_SCROLL_NAV) != 0;
     let mut server_nonce = [0u8; 16];
     fill_csprng(&mut server_nonce)?;
     let challenge = ChallengePayload {
         server_nonce,
-        server_caps: 0x0000_000F,
+        server_caps: 0x0000_001F,
         lut_ver: LUT_V1_VERSION as u16,
     };
     let chal_bytes = challenge.encode();
@@ -950,13 +951,16 @@ pub fn handle_client_session_managed(
                 enum FrameDecision {
                     HoldTap,
                     ThrottleAnim,
-                    Send(crate::proto::Waveform, crate::proto::PixelFmt, u32),
+                    Send(crate::proto::Waveform, crate::proto::PixelFmt, u32, bool),
                 }
 
                 let decision = {
                     let (lock, _) = &*shared;
                     let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                     st.sched.on_prose_page = prepared.is_prose_page;
+                    let show_scroll_nav = st
+                        .sched
+                        .update_scroll_nav(prepared.is_prose_page, prepared.pure_white_tiles);
                     let now_s1 = Instant::now();
                     if !settle_now {
                         st.sched.on_motion_frame(prepared.dirty_tile_count, now_s1);
@@ -1001,7 +1005,7 @@ pub fn handle_client_session_managed(
                                 force_gc16,
                             );
                             let fid = st.sched.next_frame_id;
-                            FrameDecision::Send(wfm, pixel_fmt, fid)
+                            FrameDecision::Send(wfm, pixel_fmt, fid, show_scroll_nav)
                         }
                     }
                 };
@@ -1018,7 +1022,7 @@ pub fn handle_client_session_managed(
                         deferred_throttled_mask |= frame.dirty_band_mask;
                         continue;
                     }
-                    FrameDecision::Send(wfm, pixel_fmt, frame_id) => {
+                    FrameDecision::Send(wfm, pixel_fmt, frame_id, show_scroll_nav) => {
                         pending_tap_frame = None;
                         pending_tap_mask = 0;
                         deferred_throttled_mask = 0;
@@ -1049,7 +1053,10 @@ pub fn handle_client_session_managed(
                                         ));
                                     }
                                 };
-                                let flags = if keyframe_flag { FLAG_KEYFRAME } else { 0 };
+                                let mut flags = if keyframe_flag { FLAG_KEYFRAME } else { 0 };
+                                if client_supports_scroll_nav && show_scroll_nav {
+                                    flags |= FLAG_SCROLL_NAV;
+                                }
                                 if let Err(e) = tx_codec.encode_frame_parts_into(
                                     &mut wire_buf,
                                     MsgType::FrameDelta,
@@ -1218,24 +1225,40 @@ fn spawn_rx_thread(
                             let (lock, cv) = &*shared;
                             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                             st.last_rx_at = now;
-                            st.sched.on_touch(t.action, now);
+                            st.sched.on_touch_pos(t.action, t.x, t.y, now);
                             if t.action == 2 || t.action == 3 {
                                 cv.notify_all();
                             }
                         }
                         // Inject immediately outside lock (<0.1ms touch-to-Android latency!)
                         let _ = backend.inject_touch(t.action, t.x, t.y);
+                        if t.action == 2 || t.action == 3 {
+                            backend.wake_waiters();
+                        }
                     }
                 }
                 MsgType::KeyCmd => {
                     if let Ok(k) = KeyCmdPayload::decode(payload) {
                         let mut inject_android_key = false;
+                        let mut inject_scroll_dir: Option<bool> = None;
                         let mut sync_lut_preset: Option<TonePreset> = None;
                         {
                             let (lock, cv) = &*shared;
                             let mut st = lock.lock().unwrap_or_else(|e| e.into_inner());
                             st.last_rx_at = now;
-                            st.sched.on_user_key(now);
+                            match k.cmd {
+                                10 => {
+                                    st.sched.on_button_scroll(now);
+                                    inject_scroll_dir = Some(false);
+                                }
+                                11 => {
+                                    st.sched.on_button_scroll(now);
+                                    inject_scroll_dir = Some(true);
+                                }
+                                _ => {
+                                    st.sched.on_user_key(now);
+                                }
+                            }
                             match k.cmd {
                                 5 => {
                                     st.force_gc16 = true;
@@ -1272,6 +1295,7 @@ fn spawn_rx_thread(
                                         c.set_ultra_lite_y1(y1);
                                     }
                                 }
+                                10 | 11 => {}
                                 _ => {
                                     inject_android_key = true;
                                 }
@@ -1280,6 +1304,9 @@ fn spawn_rx_thread(
                         }
                         if let Some(preset) = sync_lut_preset {
                             let _ = backend.sync_tone_lut(lut_bytes(preset));
+                        }
+                        if let Some(down) = inject_scroll_dir {
+                            let _ = backend.inject_scroll(down);
                         }
                         if inject_android_key {
                             let _ = backend.inject_key(k.cmd);

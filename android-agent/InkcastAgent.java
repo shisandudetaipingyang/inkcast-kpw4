@@ -56,6 +56,7 @@ public final class InkcastAgent {
     private static final int CMD_TEXT  = 0x14;
     private static final int CMD_LUT   = 0x15;
     private static final int CMD_PING  = 0x16;
+    private static final int CMD_SCROLL = 0x17;
 
     // E-Ink-aware adaptive capture pacing:
     // - 1st frame right after touch/key fires with 0ms delay (instantNextFrame)
@@ -79,6 +80,10 @@ public final class InkcastAgent {
     private static ImageReader reader;
     private static HandlerThread capThread;
     private static Handler capHandler;
+    private static HandlerThread scrollThread;
+    private static Handler scrollHandler;
+    private static final Object inputLock = new Object();
+    private static volatile int pendingScrolls = 0;
 
     private static volatile Socket activeSock;
     private static volatile DataOutputStream out;
@@ -179,6 +184,9 @@ public final class InkcastAgent {
         capThread = new HandlerThread("inkcast-cap");
         capThread.start();
         capHandler = new Handler(capThread.getLooper());
+        scrollThread = new HandlerThread("inkcast-scroll");
+        scrollThread.start();
+        scrollHandler = new Handler(scrollThread.getLooper());
 
         try {
             setupDisplayMirror();
@@ -239,11 +247,31 @@ public final class InkcastAgent {
                             int y = dis.readUnsignedShort();
                             lastInputMs = SystemClock.uptimeMillis();
                             touchDown = (action == 0 || action == 1);
-                            if (action == 0 || action == 2) {
+                            if (action == 1 || action == 2) {
                                 instantNextFrame = true;
                             }
                             injectTouch(action, x, y);
-                            triggerPendingFlushAsync();
+                            if (action != 0) {
+                                triggerPendingFlushAsync();
+                            }
+                        } else if (cmd == CMD_SCROLL) {
+                            final boolean scrollDown = (dis.readUnsignedByte() != 0);
+                            lastInputMs = SystemClock.uptimeMillis();
+                            if (pendingScrolls < 2) {
+                                pendingScrolls++;
+                                scrollHandler.post(new Runnable() {
+                                    @Override
+                                    public void run() {
+                                        try {
+                                            injectZeroFlingScroll(scrollDown);
+                                        } catch (Throwable t) {
+                                            System.err.println("injectZeroFlingScroll err: " + t.getMessage());
+                                        } finally {
+                                            if (pendingScrolls > 0) pendingScrolls--;
+                                        }
+                                    }
+                                });
+                            }
                         } else if (cmd == CMD_KEY) {
                             int keycode = dis.readInt();
                             lastInputMs = SystemClock.uptimeMillis();
@@ -998,32 +1026,89 @@ public final class InkcastAgent {
     }
 
     private static void injectTouch(int action, int x, int y) throws Exception {
-        long now = SystemClock.uptimeMillis();
-        int androidAct;
-        if (action == 0) {
-            touchDownTime = now;
-            androidAct = MotionEvent.ACTION_DOWN;
-        } else {
-            if (touchDownTime == 0L) {
+        synchronized (inputLock) {
+            long now = SystemClock.uptimeMillis();
+            int androidAct;
+            if (action == 0) {
                 touchDownTime = now;
-            }
-            if (action == 1) {
-                androidAct = MotionEvent.ACTION_MOVE;
-            } else if (action == 2) {
-                androidAct = MotionEvent.ACTION_UP;
+                androidAct = MotionEvent.ACTION_DOWN;
             } else {
-                androidAct = MotionEvent.ACTION_CANCEL;
+                if (touchDownTime == 0L) {
+                    touchDownTime = now;
+                }
+                if (action == 2 && now <= touchDownTime) {
+                    now = touchDownTime + 1L;
+                }
+                if (action == 1) {
+                    androidAct = MotionEvent.ACTION_MOVE;
+                } else if (action == 2) {
+                    androidAct = MotionEvent.ACTION_UP;
+                } else {
+                    androidAct = MotionEvent.ACTION_CANCEL;
+                }
+            }
+            float sx = (srcDisplayW == TARGET_W) ? (float) x : ((float) x * (float) srcDisplayW / (float) TARGET_W);
+            float sy = (srcDisplayH == TARGET_H) ? (float) y : ((float) y * (float) srcDisplayH / (float) TARGET_H);
+            MotionEvent ev = MotionEvent.obtain(touchDownTime, now, androidAct, sx, sy, 0);
+            ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            try {
+                mInjectInput.invoke(inputMgr, ev, 0);
+            } finally {
+                ev.recycle();
             }
         }
-        float sx = (srcDisplayW == TARGET_W) ? (float) x : ((float) x * (float) srcDisplayW / (float) TARGET_W);
-        float sy = (srcDisplayH == TARGET_H) ? (float) y : ((float) y * (float) srcDisplayH / (float) TARGET_H);
-        MotionEvent ev = MotionEvent.obtain(touchDownTime, now, androidAct, sx, sy, 0);
-        ev.setSource(InputDevice.SOURCE_TOUCHSCREEN);
-        try {
-            mInjectInput.invoke(inputMgr, ev, 0);
-        } finally {
-            ev.recycle();
+    }
+
+    // Controlled E-Ink discrete vertical page scroll (~760px step):
+    // Moves smoothly in 10 linear steps (~140ms) then holds stationary at the destination for ~44ms
+    // before ACTION_UP so Android VelocityTracker measures ~0 px/s -> ZERO fling overshoot & crisp 1-flash settle!
+    private static void injectZeroFlingScroll(boolean down) throws Exception {
+        final int x = TARGET_W / 2;
+        final int startY = down ? 1140 : 380;
+        final int endY = down ? 380 : 1140;
+        final int steps = 10;
+        final float sx = (srcDisplayW == TARGET_W) ? (float) x : ((float) x * (float) srcDisplayW / (float) TARGET_W);
+        final float scaleY = (srcDisplayH == TARGET_H) ? 1.0f : ((float) srcDisplayH / (float) TARGET_H);
+
+        synchronized (inputLock) {
+            long downTime = SystemClock.uptimeMillis();
+            touchDownTime = downTime;
+            touchDown = true;
+            lastInputMs = downTime;
+
+            MotionEvent evDown = MotionEvent.obtain(downTime, downTime, MotionEvent.ACTION_DOWN, sx, startY * scaleY, 0);
+            evDown.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            try { mInjectInput.invoke(inputMgr, evDown, 0); } finally { evDown.recycle(); }
+
+            for (int i = 1; i <= steps; i++) {
+                Thread.sleep(14L);
+                long t = SystemClock.uptimeMillis();
+                float curY = (startY + ((endY - startY) * i) / (float) steps) * scaleY;
+                MotionEvent evMove = MotionEvent.obtain(downTime, t, MotionEvent.ACTION_MOVE, sx, curY, 0);
+                evMove.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                try { mInjectInput.invoke(inputMgr, evMove, 0); } finally { evMove.recycle(); }
+            }
+
+            // Hold stationary at endY for 44ms to cancel Android VelocityTracker fling inertia
+            float finalY = endY * scaleY;
+            for (int h = 0; h < 2; h++) {
+                Thread.sleep(22L);
+                long t = SystemClock.uptimeMillis();
+                MotionEvent evHold = MotionEvent.obtain(downTime, t, MotionEvent.ACTION_MOVE, sx, finalY, 0);
+                evHold.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+                try { mInjectInput.invoke(inputMgr, evHold, 0); } finally { evHold.recycle(); }
+            }
+
+            long upTime = SystemClock.uptimeMillis();
+            if (upTime <= downTime) upTime = downTime + 1L;
+            MotionEvent evUp = MotionEvent.obtain(downTime, upTime, MotionEvent.ACTION_UP, sx, finalY, 0);
+            evUp.setSource(InputDevice.SOURCE_TOUCHSCREEN);
+            try { mInjectInput.invoke(inputMgr, evUp, 0); } finally { evUp.recycle(); }
+            touchDown = false;
+            lastInputMs = upTime;
+            instantNextFrame = true;
         }
+        triggerPendingFlushAsync();
     }
 
     private static void injectKey(int keycode) throws Exception {

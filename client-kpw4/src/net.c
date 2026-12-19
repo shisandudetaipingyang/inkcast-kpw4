@@ -555,7 +555,7 @@ int ink_net_connect_and_auth(ink_net_t *n, const char *host, uint16_t port, cons
     uint8_t hello[INKCAST_HELLO_SIZE];
     ink_wr_u16(hello + 0u, INKCAST_GRID_W);
     ink_wr_u16(hello + 2u, INKCAST_GRID_H);
-    ink_wr_u32(hello + 4u, 0x0000000Fu);
+    ink_wr_u32(hello + 4u, 0x0000001Fu);
     if (fill_urandom(hello + 8u, 16u) != 0) {
         ink_net_close(n);
         return -EIO;

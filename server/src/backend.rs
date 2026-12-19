@@ -142,6 +142,10 @@ pub trait AndroidBackend: Send + Sync {
     }
     fn inject_touch(&self, action: u8, x: u16, y: u16) -> io::Result<()>;
     fn inject_key(&self, cmd: u8) -> io::Result<()>;
+    /// Inject a controlled zero-fling vertical page scroll (`down=true` reveals content below).
+    fn inject_scroll(&self, _down: bool) -> io::Result<()> {
+        Ok(())
+    }
     fn inject_utf8_text(&self, text: &str) -> io::Result<()>;
     fn set_sleeping(&self, sleeping: bool) -> io::Result<()>;
     fn request_force_frame(&self) -> io::Result<()> {
@@ -956,7 +960,7 @@ impl AndroidBackend for RedroidAgentBackend {
                                 "-s",
                                 &serial,
                                 "shell",
-                                "cmd statusbar collapse 2>/dev/null || true; am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true",
+                                "cmd statusbar collapse 2>/dev/null || true; COMP=$(cmd package resolve-activity --brief com.dragon.read 2>/dev/null | tail -n 1); case \"$COMP\" in com.dragon.read/*) ;; *) COMP='com.dragon.read/.pages.splash.SplashActivity' ;; esac; am start -n \"$COMP\" -f 0x10200000 >/dev/null 2>&1 || true",
                             ])
                             .output();
                         guard.store(false, Ordering::Release);
@@ -971,6 +975,11 @@ impl AndroidBackend for RedroidAgentBackend {
         let mut buf = [0u8; 5];
         buf[0] = 0x11;
         buf[1..5].copy_from_slice(&keycode.to_be_bytes());
+        self.write_agent_bytes(&buf)
+    }
+
+    fn inject_scroll(&self, down: bool) -> io::Result<()> {
+        let buf = [0x17u8, if down { 1u8 } else { 0u8 }];
         self.write_agent_bytes(&buf)
     }
 

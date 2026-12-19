@@ -352,6 +352,7 @@ impl ServerEngine {
                 } else if fanqie_ok
                     && (focus.contains("launcher")
                         || focus.contains("Launcher")
+                        || focus.contains("FallbackHome")
                         || snap.android.fanqie_pid == "-")
                 {
                     let streak = self.launcher_streak.fetch_add(1, Ordering::Relaxed) + 1;
@@ -366,7 +367,7 @@ impl ServerEngine {
                                     "-s",
                                     &serial,
                                     "shell",
-                                    "am force-stop com.android.launcher3 >/dev/null 2>&1 || true; am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true",
+                                    "am force-stop com.android.launcher3 >/dev/null 2>&1 || true; COMP=$(cmd package resolve-activity --brief com.dragon.read 2>/dev/null | tail -n 1); case \"$COMP\" in com.dragon.read/*) ;; *) COMP='com.dragon.read/.pages.splash.SplashActivity' ;; esac; am start -n \"$COMP\" -f 0x10200000 >/dev/null 2>&1 || true",
                                 ])
                                 .output();
                             ctx_ref.invalidate_cache();
@@ -554,7 +555,7 @@ impl ServerEngine {
 
             let gw_dns = detect_lan_gateway_ipv4().unwrap_or_else(|| "192.168.1.1".to_string());
             let launch_tail = if has_fanqie {
-                "pidof com.dragon.read >/dev/null 2>&1 || am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true"
+                "pidof com.dragon.read >/dev/null 2>&1 || { COMP=$(cmd package resolve-activity --brief com.dragon.read 2>/dev/null | tail -n 1); case \"$COMP\" in com.dragon.read/*) ;; *) COMP='com.dragon.read/.pages.splash.SplashActivity' ;; esac; am start -n \"$COMP\" -f 0x10200000 >/dev/null 2>&1 || true; }"
             } else {
                 "true"
             };
@@ -608,7 +609,7 @@ impl ServerEngine {
         } else {
             // Safe, non-destructive setup for Windows emulators (MuMu/LDPlayer/WSA) & real Android devices
             let launch_tail = if has_fanqie {
-                "pidof com.dragon.read >/dev/null 2>&1 || am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read >/dev/null 2>&1 || true"
+                "pidof com.dragon.read >/dev/null 2>&1 || { COMP=$(cmd package resolve-activity --brief com.dragon.read 2>/dev/null | tail -n 1); case \"$COMP\" in com.dragon.read/*) ;; *) COMP='com.dragon.read/.pages.splash.SplashActivity' ;; esac; am start -n \"$COMP\" -f 0x10200000 >/dev/null 2>&1 || true; }"
             } else {
                 "true"
             };

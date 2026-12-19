@@ -523,7 +523,7 @@ pub fn execute_action(ctx: &Arc<PanelContext>, body: &str) -> (u16, String) {
                             "-s",
                             &serial,
                             "shell",
-                            "am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read",
+                            "COMP=$(cmd package resolve-activity --brief com.dragon.read 2>/dev/null | tail -n 1); case \"$COMP\" in com.dragon.read/*) ;; *) COMP='com.dragon.read/.pages.splash.SplashActivity' ;; esac; am start -n \"$COMP\" -f 0x10200000",
                         ])
                         .output();
                     ctx.invalidate_cache();
@@ -544,7 +544,7 @@ pub fn execute_action(ctx: &Arc<PanelContext>, body: &str) -> (u16, String) {
                             "-s",
                             &serial,
                             "shell",
-                            "am force-stop com.dragon.read && am start -a android.intent.action.MAIN -c android.intent.category.LAUNCHER -f 0x10200000 com.dragon.read",
+                            "am force-stop com.dragon.read && COMP=$(cmd package resolve-activity --brief com.dragon.read 2>/dev/null | tail -n 1); case \"$COMP\" in com.dragon.read/*) ;; *) COMP='com.dragon.read/.pages.splash.SplashActivity' ;; esac; am start -n \"$COMP\" -f 0x10200000",
                         ])
                         .output();
                     ctx.invalidate_cache();

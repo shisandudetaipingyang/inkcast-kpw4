@@ -8,6 +8,10 @@ extern "C" {
 #endif
 
 #define INK_HUD_HEIGHT 128u
+#define INK_NAV_X0     984u
+#define INK_NAV_Y0     660u
+#define INK_NAV_W      80u
+#define INK_NAV_H      208u
 
 typedef enum {
     INK_HUD_ACT_NONE   = 0,
@@ -27,7 +31,9 @@ typedef struct {
     int     frontlight_max;    /* sysfs max_brightness (default 240) */
     int     frontlight_synced; /* 1 once read from sysfs */
     char    bl_path[304];      /* auto-discovered /sys/class/backlight/<dev>/brightness */
+    int     nav_visible;       /* 1 when floating ▲/▼ scroll buttons are composited on scrollable pages */
     uint8_t saved_top[1072 * INK_HUD_HEIGHT];
+    uint8_t saved_nav[INK_NAV_W * INK_NAV_H];
 } ink_hud_t;
 
 void ink_hud_init(ink_hud_t *h);
@@ -37,6 +43,11 @@ void ink_hud_on_remote_frame(ink_hud_t *h, uint8_t *shadow_y8);
 void ink_hud_close(ink_hud_t *h, uint8_t *shadow_y8);
 ink_hud_action_t ink_hud_hit(const ink_hud_t *h, uint16_t x, uint16_t y);
 void ink_hud_adjust_frontlight(ink_hud_t *h, int delta, int dry_run);
+
+void ink_hud_restore_nav(const ink_hud_t *h, uint8_t *shadow_y8);
+void ink_hud_on_remote_nav(ink_hud_t *h, uint8_t *shadow_y8);
+void ink_hud_close_nav(ink_hud_t *h, uint8_t *shadow_y8);
+int  ink_hud_nav_hit(const ink_hud_t *h, uint16_t x, uint16_t y);
 
 #ifdef __cplusplus
 }
