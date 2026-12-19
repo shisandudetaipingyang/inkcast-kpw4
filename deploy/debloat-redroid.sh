@@ -11,6 +11,12 @@ ADB_SERIAL="${1:-127.0.0.1:5550}"
 MODE="${2:-debloat}"
 
 # Audited list of AOSP apps & background services completely unrelated to Fanqie Novel.
+# This is a compatibility-balanced reader profile. It removes telephony,
+# Bluetooth, printing, backup, launcher and diagnostics, while keeping the
+# WebView, DocumentsUI, DownloadManager, media providers, codecs, fonts,
+# package installer, permissions, input methods and network stack required by
+# arbitrary reading and manga APKs.
+#
 # Strictly excluded from this list (kept enabled):
 #   com.dragon.read, com.android.adbkeyboard, com.android.webview, android,
 #   android.ext.services, android.ext.shared, com.android.systemui,
@@ -20,7 +26,9 @@ MODE="${2:-debloat}"
 #   com.android.certinstaller, com.android.se, com.android.modulemetadata,
 #   com.android.inputdevices, com.android.providers.media*, com.android.providers.downloads,
 #   com.android.externalstorage, com.android.theme.font.notoserifsource,
-#   com.android.inputmethod.latin, com.android.phone, com.android.server.telecom, com.android.providers.telephony
+#   com.android.inputmethod.latin, com.android.phone, com.android.server.telecom, com.android.providers.telephony,
+#   com.android.documentsui, com.android.providers.downloads.ui, com.android.htmlviewer,
+#   com.android.providers.userdictionary, com.google.android.webview
 DEBLOAT_PKGS=(
     com.android.bluetooth
     com.android.bluetoothmidiservice
@@ -36,17 +44,13 @@ DEBLOAT_PKGS=(
     com.android.providers.calendar
     com.android.camera2
     com.android.cameraextensions
-    com.android.gallery3d
     com.android.music
     com.android.musicfx
     com.android.soundpicker
     com.android.deskclock
     com.android.quicksearchbox
     com.android.launcher3
-    com.android.htmlviewer
     org.chromium.webview_shell
-    com.android.documentsui
-    com.android.providers.downloads.ui
     com.android.bips
     com.android.printspooler
     com.android.printservice.recommendation
@@ -71,7 +75,13 @@ DEBLOAT_PKGS=(
     com.android.storagemanager
     com.android.traceur
     com.android.vpndialogs
-    com.android.providers.userdictionary
+    com.android.emergency
+    com.android.stk
+    com.android.cellbroadcastreceiver
+    com.android.cellbroadcastservice
+    com.android.carrierconfig
+    com.android.carrierdefaultapp
+    com.android.ons
     com.android.cts.ctsshim
     com.android.cts.priv.ctsshim
 )
@@ -90,6 +100,12 @@ if [ "$MODE" = "--restore" ]; then
     done
     adb -s "$ADB_SERIAL" shell "$SCRIPT"
     adb -s "$ADB_SERIAL" shell settings delete global activity_manager_constants >/dev/null 2>&1 || true
+    adb -s "$ADB_SERIAL" shell settings delete global cached_apps_freezer >/dev/null 2>&1 || true
+    adb -s "$ADB_SERIAL" shell settings delete global app_standby_enabled >/dev/null 2>&1 || true
+    adb -s "$ADB_SERIAL" shell settings delete global bluetooth_on >/dev/null 2>&1 || true
+    adb -s "$ADB_SERIAL" shell settings delete global wifi_scan_always_enabled >/dev/null 2>&1 || true
+    adb -s "$ADB_SERIAL" shell settings delete global location_mode >/dev/null 2>&1 || true
+    adb -s "$ADB_SERIAL" shell settings delete global private_dns_mode >/dev/null 2>&1 || true
     echo "REDROID_RESTORE_OK"
     exit 0
 fi
@@ -112,10 +128,12 @@ settings put global private_dns_mode off >/dev/null 2>&1 || true
 setprop persist.sys.timezone Asia/Shanghai >/dev/null 2>&1 || true
 cmd deviceidle whitelist +com.dragon.read >/dev/null 2>&1 || true
 settings put global activity_manager_constants max_cached_processes=4 >/dev/null 2>&1 || true
+settings put global cached_apps_freezer enabled >/dev/null 2>&1 || true
+settings put global app_standby_enabled 1 >/dev/null 2>&1 || true
 settings put global bluetooth_on 0 >/dev/null 2>&1 || true
 settings put global wifi_scan_always_enabled 0 >/dev/null 2>&1 || true
 settings put global location_mode 0 >/dev/null 2>&1 || true
-setprop persist.logd.size 256K >/dev/null 2>&1 || true
+setprop persist.logd.size 128K >/dev/null 2>&1 || true
 "
 adb -s "$ADB_SERIAL" shell "$SCRIPT"
 

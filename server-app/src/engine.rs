@@ -1239,7 +1239,7 @@ impl ServerEngine {
 }
 
 /// Pure-ADB native Redroid debloat & low-RAM runtime tuning (works on Linux & vanilla Windows with 0 bash dependency).
-/// Disables 52 unrelated AOSP apps/services, caps `max_cached_processes=4`, disables BT/Wi-Fi scan/Location,
+/// Disables 54 unrelated AOSP apps/services, caps `max_cached_processes=4`, disables BT/Wi-Fi scan/Location,
 /// and trims caches -> saves ~350-450 MB RAM & eliminates idle Android background wakeups.
 fn debloat_redroid_native(serial: &str) -> io::Result<String> {
     const PKGS: &[&str] = &[
@@ -1257,17 +1257,13 @@ fn debloat_redroid_native(serial: &str) -> io::Result<String> {
         "com.android.providers.calendar",
         "com.android.camera2",
         "com.android.cameraextensions",
-        "com.android.gallery3d",
         "com.android.music",
         "com.android.musicfx",
         "com.android.soundpicker",
         "com.android.deskclock",
         "com.android.quicksearchbox",
         "com.android.launcher3",
-        "com.android.htmlviewer",
         "org.chromium.webview_shell",
-        "com.android.documentsui",
-        "com.android.providers.downloads.ui",
         "com.android.bips",
         "com.android.printspooler",
         "com.android.printservice.recommendation",
@@ -1292,7 +1288,13 @@ fn debloat_redroid_native(serial: &str) -> io::Result<String> {
         "com.android.storagemanager",
         "com.android.traceur",
         "com.android.vpndialogs",
-        "com.android.providers.userdictionary",
+        "com.android.emergency",
+        "com.android.stk",
+        "com.android.cellbroadcastreceiver",
+        "com.android.cellbroadcastservice",
+        "com.android.carrierconfig",
+        "com.android.carrierdefaultapp",
+        "com.android.ons",
         "com.android.cts.ctsshim",
         "com.android.cts.priv.ctsshim",
     ];
@@ -1305,6 +1307,8 @@ fn debloat_redroid_native(serial: &str) -> io::Result<String> {
     }
     sh.push_str(
         "settings put global activity_manager_constants max_cached_processes=4 >/dev/null 2>&1 || true; \
+         settings put global cached_apps_freezer enabled >/dev/null 2>&1 || true; \
+         settings put global app_standby_enabled 1 >/dev/null 2>&1 || true; \
          settings put global bluetooth_on 0 >/dev/null 2>&1 || true; \
          settings put global wifi_scan_always_enabled 0 >/dev/null 2>&1 || true; \
          settings put global location_mode 0 >/dev/null 2>&1 || true; \

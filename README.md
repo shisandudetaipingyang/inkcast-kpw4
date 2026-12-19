@@ -47,6 +47,8 @@ bash tests/test_deploy_contract.sh
 
 Kindle 客户端在连接、断线和重连时会显示对应状态，远程画面首帧到达后自动清除状态提示。客户端继续使用脏 tile、Y1/DU4 和压缩差分传输，服务端 UI 的 USB 与网络状态轮询已降低空闲唤醒频率。
 
+Redroid 使用阅读兼容型极简配置。它关闭蓝牙、电话、短信、打印、备份、桌面启动器和诊断组件，保留 WebView、文件选择器、DownloadManager、媒体提供者、字体、权限、安装器、输入法和网络栈，保证登录、下载、漫画图片和网页渲染可用。容器默认使用 12 FPS、384 MB Dalvik 堆和 128 KB 日志缓冲，应用数据保留在持久化卷中。
+
 ## 真机 KPW4 首次上机步骤
 
 1. 运行 `bash deploy/start-redroid-sim.sh` 一键启动 Redroid、InkCastAgent、服务端与 KPW4 模拟器。也可以手动启动 Redroid（`deploy/docker-compose.redroid.yml`），安装 `com.dragon.read` 与 `ADBKeyboard.apk`，再运行 `bash deploy/fanqie-setup.sh 127.0.0.1:5550`。

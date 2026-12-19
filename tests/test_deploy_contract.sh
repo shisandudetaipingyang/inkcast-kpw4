@@ -58,6 +58,11 @@ require_text "$HOST_SETUP" 'docker-compose-v2'
 require_text "$HOST_SETUP" 'adb'
 require_text "$HOST_SETUP" 'binder_linux'
 require_text "$HOST_SETUP" 'net.ipv4.ip_forward=1'
+require_text "$ROOT/deploy/debloat-redroid.sh" 'com.android.documentsui'
+require_text "$ROOT/deploy/debloat-redroid.sh" 'com.android.providers.downloads.ui'
+require_text "$ROOT/deploy/debloat-redroid.sh" 'cached_apps_freezer enabled'
+require_text "$COMPOSE" 'androidboot.redroid_fps=12'
+require_text "$COMPOSE" 'dalvik.vm.heapsize=384m'
 
 # The Windows desktop one-click path must import and boot its Redroid WSL distro.
 require_text "$WINDOWS_DEPLOY" 'WSL_DISTRO_NAME: &str = "InkCast-Redroid"'
