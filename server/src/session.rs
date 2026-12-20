@@ -372,6 +372,7 @@ impl Drop for RxThreadGuard {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 pub fn handle_client_session(
     stream: TcpStream,
     peer_ip: String,
@@ -503,7 +504,7 @@ pub fn handle_client_session_managed(
     let chal_bytes = challenge.encode();
     let chal_wire = codec
         .encode_frame(MsgType::Challenge, 0, &chal_bytes)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
+        .map_err(|e| io::Error::other(format!("{:?}", e)))?;
     stream.write_all(&chal_wire)?;
     stream.flush()?;
 
@@ -549,7 +550,7 @@ pub fn handle_client_session_managed(
     };
     let wel_wire = codec
         .encode_frame(MsgType::Welcome, 0, &welcome.encode())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
+        .map_err(|e| io::Error::other(format!("{:?}", e)))?;
     stream.write_all(&wel_wire)?;
     stream.flush()?;
 
@@ -845,7 +846,7 @@ pub fn handle_client_session_managed(
         for pong_ts in pongs_to_send {
             if let Err(e) = tx_codec.encode_frame_into(&mut wire_buf, MsgType::Pong, 0, &pong_ts) {
                 finish_session(&backend, &active_clients, &telemetry_out, &tele);
-                return Err(io::Error::new(io::ErrorKind::Other, format!("{:?}", e)));
+                return Err(io::Error::other(format!("{:?}", e)));
             }
             if let Err(e) = write_all_checked(&mut stream, &wire_buf) {
                 finish_session(&backend, &active_clients, &telemetry_out, &tele);
@@ -1123,10 +1124,7 @@ pub fn handle_client_session_managed(
                                     if e == ProtoError::RekeyRequired {
                                         return Ok(());
                                     }
-                                    return Err(io::Error::new(
-                                        io::ErrorKind::Other,
-                                        format!("{:?}", e),
-                                    ));
+                                    return Err(io::Error::other(format!("{:?}", e)));
                                 }
                                 let enc_us = t_enc.elapsed().as_micros() as u32;
                                 // Mark in-flight BEFORE writing to socket so a fast full-duplex RX FrameAck

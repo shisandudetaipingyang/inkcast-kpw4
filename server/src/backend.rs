@@ -436,6 +436,7 @@ fn init_y4_bands() -> [Arc<[u8]>; GRID_TILES_Y as usize] {
     })
 }
 
+#[allow(clippy::too_many_arguments)]
 fn pump_agent_rx(
     rx_stream: TcpStream,
     latest: &Arc<(Mutex<LatestSlot>, Condvar)>,
@@ -515,7 +516,7 @@ fn pump_agent_rx(
                     cv.notify_all();
                 }
             }
-            0x03 | 0x04 | 0x05 => {
+            0x03..=0x05 => {
                 // PKT_Y8_DELTA (0x03) / PKT_Y8_RLE_DELTA (0x04) / PKT_Y4_RLE_DELTA (0x05):
                 // [pkt][tsNs:8B][bandCount:2B] + per band:
                 //   0x03: [bandIdx:2B][rows:2B][raw_y8]
@@ -1072,8 +1073,7 @@ impl AndroidBackend for RedroidAgentBackend {
             .args(["-s", &self.adb_serial, "shell", &sh])
             .status()?;
         if !status.success() {
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
+            return Err(io::Error::other(
                 "ADBKeyboard broadcast failed (ensure com.android.adbkeyboard is enabled)",
             ));
         }
@@ -1246,6 +1246,7 @@ fn mock_glyph_row(c: u8, r: usize) -> u8 {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn fill_rgba_rect(
     rgba: &mut [u8],
     x0: i32,
@@ -1276,6 +1277,7 @@ fn fill_rgba_rect(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn draw_mock_text(
     rgba: &mut [u8],
     x0: i32,
@@ -1296,7 +1298,7 @@ fn draw_mock_text(
                     if (bits & (0x10 >> c)) != 0 {
                         fill_rgba_rect(
                             rgba,
-                            cx + (c as i32) * scale,
+                            cx + c * scale,
                             y0 + (r as i32) * scale,
                             scale,
                             scale,
@@ -1350,7 +1352,7 @@ fn draw_pseudo_cjk_glyph(
 fn render_synthetic_page(rgba: &mut [u8], page: u32, scroll_y: i32, input_count: u32, last_text: &str) {
     let w = GRID_W as i32;
     let h = GRID_H as i32;
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px[0] = 246;
         px[1] = 240;
         px[2] = 224;
@@ -1391,7 +1393,7 @@ fn render_synthetic_page(rgba: &mut [u8], page: u32, scroll_y: i32, input_count:
         y += 88;
     }
 
-    if (page - 1) % 5 == 0 {
+    if (page - 1).is_multiple_of(5) {
         let ch_title = format!("CHAPTER {:02}", chapter);
         draw_mock_text(rgba, 68, y, 5, &ch_title, ink, body_top, body_bot);
         y += 56;
@@ -1447,7 +1449,7 @@ fn render_synthetic_page(rgba: &mut [u8], page: u32, scroll_y: i32, input_count:
                         .wrapping_add((col as u32).wrapping_mul(2246822519));
                     draw_pseudo_cjk_glyph(rgba, gx, y, gseed, ink, body_top, body_bot);
                 }
-                if line + 1 == lines_in_para && para_idx % 2 == 0 {
+                if line + 1 == lines_in_para && para_idx.is_multiple_of(2) {
                     let bx = (68 + max_cols * 36 + 12).min(w - 110);
                     fill_rgba_rect(rgba, bx, y + 2, 54, 24, bubble_bg, body_top, body_bot);
                     let cnt = 8 + ((pseed >> 11) % 88);
@@ -1537,23 +1539,21 @@ impl AndroidBackend for MockFanqieBackend {
                     self.cv.notify_all();
                 }
             }
-            2 => {
-                if !g.dragged {
-                    if x < 340 {
-                        if g.page > 1 {
-                            g.page -= 1;
-                        }
-                        g.scroll_y = 0;
-                    } else {
-                        g.page += 1;
-                        g.scroll_y = 0;
+            2 if !g.dragged => {
+                if x < 340 {
+                    if g.page > 1 {
+                        g.page -= 1;
                     }
-                    let (p, sy, ic, txt) = (g.page, g.scroll_y, g.input_count, g.last_text.clone());
-                    render_synthetic_page(&mut g.frame, p, sy, ic, &txt);
-                    g.frame_arc = Arc::from(g.frame.as_slice());
-                    g.seq += 1;
-                    self.cv.notify_all();
+                    g.scroll_y = 0;
+                } else {
+                    g.page += 1;
+                    g.scroll_y = 0;
                 }
+                let (p, sy, ic, txt) = (g.page, g.scroll_y, g.input_count, g.last_text.clone());
+                render_synthetic_page(&mut g.frame, p, sy, ic, &txt);
+                g.frame_arc = Arc::from(g.frame.as_slice());
+                g.seq += 1;
+                self.cv.notify_all();
             }
             _ => {}
         }
@@ -1613,7 +1613,7 @@ impl AndroidBackend for MockFanqieBackend {
 
 pub fn base64_encode(input: &[u8]) -> String {
     const TBL: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(((input.len() + 2) / 3) * 4);
+    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
     for chunk in input.chunks(3) {
         let b0 = chunk[0] as u32;
         let b1 = if chunk.len() > 1 { chunk[1] as u32 } else { 0 };

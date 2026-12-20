@@ -723,7 +723,7 @@ impl ServerEngine {
             .output()?;
         let _ = fs::remove_file(&tmp_jar);
         if !push_status.status.success() {
-            return Err(io::Error::new(io::ErrorKind::Other, "adb push embedded InkcastAgent failed"));
+            return Err(io::Error::other("adb push embedded InkcastAgent failed"));
         }
         if cancel_flag.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "启动已取消"));
@@ -878,7 +878,7 @@ impl ServerEngine {
                     let now = std::time::Instant::now();
                     let since = *disconnected_since.get_or_insert(now);
                     if since.elapsed() < Duration::from_secs(3)
-                        || last_respawn.map_or(false, |t| t.elapsed() < Duration::from_secs(backoff_secs))
+                        || last_respawn.is_some_and(|t| t.elapsed() < Duration::from_secs(backoff_secs))
                     {
                         continue;
                     }
@@ -1318,8 +1318,7 @@ fn debloat_redroid_native(serial: &str) -> io::Result<String> {
     );
     let out = adb_cmd().args(["-s", serial, "shell", &sh]).output()?;
     if !out.status.success() {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
+        return Err(io::Error::other(
             String::from_utf8_lossy(&out.stderr).trim().to_string(),
         ));
     }

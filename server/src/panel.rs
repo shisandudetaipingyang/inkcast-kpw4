@@ -204,15 +204,13 @@ echo "FOCUS=$(dumpsys window displays 2>/dev/null | grep -m 1 mCurrentFocus)"
             match k {
                 "FQ_PID" => snap.fanqie_pid = v.split_whitespace().next().unwrap_or("-").to_string(),
                 "FQ_RSS" => snap.fanqie_rss_mb = v.parse().unwrap_or(snap.fanqie_rss_mb),
-                "FOCUS" => {
-                    if !v.is_empty() {
-                        let clean = v
-                            .split_whitespace()
-                            .last()
-                            .unwrap_or(v)
-                            .trim_end_matches('}');
-                        snap.focused_app = clean.to_string();
-                    }
+                "FOCUS" if !v.is_empty() => {
+                    let clean = v
+                        .split_whitespace()
+                        .last()
+                        .unwrap_or(v)
+                        .trim_end_matches('}');
+                    snap.focused_app = clean.to_string();
                 }
                 _ => {}
             }

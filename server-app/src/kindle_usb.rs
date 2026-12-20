@@ -113,9 +113,11 @@ fn is_virtual_iface_name(name: &str) -> bool {
         || lower.contains("sing-box")
 }
 
+type LanCandidatesEntry = Option<(Instant, Vec<Ipv4Addr>)>;
+
 /// Cached LAN candidate list (20s TTL) so Windows GUI polling never spams `ipconfig.exe`
 /// subprocesses (eliminates Windows Defender AV scan CPU overhead on idle polling).
-static LAN_CANDIDATES_CACHE: OnceLock<Mutex<Option<(Instant, Vec<Ipv4Addr>)>>> = OnceLock::new();
+static LAN_CANDIDATES_CACHE: OnceLock<Mutex<LanCandidatesEntry>> = OnceLock::new();
 
 pub fn detect_lan_candidates() -> Vec<Ipv4Addr> {
     let lock = LAN_CANDIDATES_CACHE.get_or_init(|| Mutex::new(None));

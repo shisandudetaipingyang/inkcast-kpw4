@@ -141,7 +141,7 @@ fn seq_rekey_boundary_and_mac_bitflip_rejected() {
 fn bench_full_frame_fanqie_page_encode_release() {
     let mut pipe = FramePipeline::new();
     let mut rgba = vec![0u8; FRAME_PIXELS * 4];
-    for px in rgba.chunks_exact_mut(4) {
+    for px in rgba.as_chunks_mut::<4>().0 {
         px[0] = 248; px[1] = 242; px[2] = 228; px[3] = 255;
     }
     for row in (100..1340).step_by(54) {

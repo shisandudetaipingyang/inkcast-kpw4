@@ -270,7 +270,7 @@ pub fn compress_block_hc_into(
         }
 
         // Lazy-1 evaluation: if current match is modest, check ip+1 for a strictly better match
-        if best_mlen < 48 && ip + 1 <= mflimit {
+        if best_mlen < 48 && ip < mflimit {
             let ip1 = ip + 1;
             if let Some(fc1) = hc_insert(src, head, chain, base, ip1) {
                 next_to_insert = ip1 + 1;
@@ -410,11 +410,9 @@ pub fn decompress_block_exact(src: &[u8], expected_len: usize) -> Result<Vec<u8>
         if out.len().checked_add(match_len).ok_or(Lz4Error::OutputOverflow)? > expected_len {
             return Err(Lz4Error::OutputOverflow);
         }
-        let mut ref_pos = out.len() - offset;
-        for _ in 0..match_len {
+        for ref_pos in (out.len() - offset..).take(match_len) {
             let byte = out[ref_pos];
             out.push(byte);
-            ref_pos += 1;
         }
     }
 

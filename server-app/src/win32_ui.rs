@@ -14,18 +14,30 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
+#[allow(clippy::upper_case_acronyms)]
 type HWND = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HINSTANCE = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HICON = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HCURSOR = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HBRUSH = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HFONT = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HMENU = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HDC = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type WPARAM = usize;
+#[allow(clippy::upper_case_acronyms)]
 type LPARAM = isize;
+#[allow(clippy::upper_case_acronyms)]
 type LRESULT = isize;
 
+#[allow(clippy::upper_case_acronyms)]
 #[repr(C)]
 struct WNDCLASSW {
     style: u32,
@@ -40,6 +52,7 @@ struct WNDCLASSW {
     lpsz_class_name: *const u16,
 }
 
+#[allow(clippy::upper_case_acronyms)]
 #[repr(C)]
 struct RECT {
     left: i32,
@@ -48,12 +61,14 @@ struct RECT {
     bottom: i32,
 }
 
+#[allow(clippy::upper_case_acronyms)]
 #[repr(C)]
 struct POINT {
     x: i32,
     y: i32,
 }
 
+#[allow(clippy::upper_case_acronyms)]
 #[repr(C)]
 struct MSG {
     hwnd: HWND,
@@ -580,7 +595,7 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
         );
         if hwnd.is_null() {
             UnregisterClassW(class_name.as_ptr(), hinst);
-            DeleteObject(bg_brush as *mut c_void);
+            DeleteObject(bg_brush);
             if !h_mutex.is_null() {
                 CloseHandle(h_mutex);
             }
@@ -686,7 +701,7 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
                     let now_deploying = eng.deploying.load(Ordering::Acquire);
                     if eng.is_running() {
                         dep_slot.store(false, Ordering::Release);
-                    } else if !now_deploying && (was_deploying || (tick > 0 && tick % 10 == 0)) {
+                    } else if !now_deploying && (was_deploying || (tick > 0 && tick.is_multiple_of(10))) {
                         dep_slot.store(crate::win_deploy::needs_first_time_deploy(), Ordering::Release);
                     }
                     was_deploying = now_deploying;
@@ -696,7 +711,7 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
                         *g = cur;
                     }
                     // Refresh cached LAN IP every ~25s (zero ipconfig.exe spam on Windows!)
-                    if tick % 10 == 0 {
+                    if tick.is_multiple_of(10) {
                         if let Some(ip) = detect_primary_lan_ipv4() {
                             if let Ok(mut g) = ip_slot.lock() {
                                 *g = ip;
@@ -774,9 +789,9 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
         let _ = bg_handle.join();
         engine.stop();
         UnregisterClassW(class_name.as_ptr(), hinst);
-        DeleteObject(font_big as *mut c_void);
-        DeleteObject(font_ui as *mut c_void);
-        DeleteObject(bg_brush as *mut c_void);
+        DeleteObject(font_big);
+        DeleteObject(font_ui);
+        DeleteObject(bg_brush);
         if !h_mutex.is_null() {
             CloseHandle(h_mutex);
         }

@@ -23,11 +23,16 @@ pub const WSL_DISTRO_NAME: &str = "InkCast-Redroid";
 pub const EXIT_REBOOT_REQUIRED: u32 = 3010;
 const WINDOWS_BUNDLE_URL: &str = "https://github.com/shisandudetaipingyang/inkcast-kpw4/releases/latest/download/InkCast-Windows-Offline.zip";
 
+#[allow(clippy::upper_case_acronyms)]
 type HWND = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HANDLE = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HINSTANCE = *mut c_void;
+#[allow(clippy::upper_case_acronyms)]
 type HKEY = *mut c_void;
 
+#[allow(clippy::upper_case_acronyms)]
 #[repr(C)]
 struct SHELLEXECUTEINFOW {
     cb_size: u32,
@@ -47,6 +52,7 @@ struct SHELLEXECUTEINFOW {
     h_process: HANDLE,
 }
 
+#[allow(clippy::upper_case_acronyms)]
 #[repr(C)]
 struct OPENFILENAMEW {
     l_struct_size: u32,
@@ -122,8 +128,8 @@ fn decode_wsl_output(bytes: &[u8]) -> String {
     if looks_utf16le {
         let slice = if has_utf16_bom { &bytes[2..] } else { bytes };
         let mut u16s = Vec::with_capacity(slice.len() / 2);
-        for ch in slice.chunks_exact(2) {
-            u16s.push(u16::from_le_bytes([ch[0], ch[1]]));
+        for ch in slice.as_chunks::<2>().0 {
+            u16s.push(u16::from_le_bytes(*ch));
         }
         String::from_utf16_lossy(&u16s)
             .trim_start_matches('\u{feff}')
@@ -415,14 +421,11 @@ Remove-Item -LiteralPath {extract},{zip},{sum} -Force -Recurse -ErrorAction Sile
         let stderr = String::from_utf8_lossy(&result.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&result.stdout).trim().to_string();
         let detail = if stderr.is_empty() { stdout } else { stderr };
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            if detail.is_empty() {
-                format!("Redroid Windows 部署包下载失败，请检查网络或访问 {}", url)
-            } else {
-                format!("Redroid Windows 部署包下载失败: {}", detail)
-            },
-        ));
+        return Err(io::Error::other(if detail.is_empty() {
+            format!("Redroid Windows 部署包下载失败，请检查网络或访问 {}", url)
+        } else {
+            format!("Redroid Windows 部署包下载失败: {}", detail)
+        }));
     }
     engine.log("✓ Redroid、ADB 依赖和 WSL 启动文件已准备完成");
     Ok(())
@@ -444,14 +447,11 @@ fn ensure_adb_keyboard(ser: &str) -> io::Result<()> {
             .output()?;
         if !out.status.success() {
             let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                if err.is_empty() {
-                    "ADBKeyboard 安装失败".to_string()
-                } else {
-                    err
-                },
-            ));
+            return Err(io::Error::other(if err.is_empty() {
+                "ADBKeyboard 安装失败".to_string()
+            } else {
+                err
+            }));
         }
     }
     let verified = adb_command()
@@ -479,10 +479,7 @@ fn install_fanqie_at_serial(engine: &ServerEngine, ser: &str, apk: &Path) -> io:
     if !out.status.success() {
         let err = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            if err.is_empty() { stdout } else { err },
-        ));
+        return Err(io::Error::other(if err.is_empty() { stdout } else { err }));
     }
     let verified = adb_command()
         .args(["-s", ser, "shell", "pm path com.dragon.read"])
@@ -550,14 +547,11 @@ fn download_fanqie_apk_blocking(engine: &ServerEngine) -> io::Result<PathBuf> {
     {
         let err = String::from_utf8_lossy(&res.stderr).trim().to_string();
         let _ = fs::remove_file(&dst);
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            if err.is_empty() {
-                "番茄官网下载失败或返回地址未通过 HTTPS 域名校验".to_string()
-            } else {
-                err
-            },
-        ));
+        return Err(io::Error::other(if err.is_empty() {
+            "番茄官网下载失败或返回地址未通过 HTTPS 域名校验".to_string()
+        } else {
+            err
+        }));
     }
     Ok(dst)
 }
@@ -645,13 +639,10 @@ pub fn ensure_wsl_redroid_awake(engine: &ServerEngine) -> io::Result<()> {
             .filter(|s| !s.is_empty())
             .collect::<Vec<_>>()
             .join(" | ");
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!(
-                "启动 Redroid 失败: {} {}",
-                detail, "(请确认电脑已在 BIOS 开启虚拟化 VT-x/SVM)"
-            ),
-        ));
+        return Err(io::Error::other(format!(
+            "启动 Redroid 失败: {} {}",
+            detail, "(请确认电脑已在 BIOS 开启虚拟化 VT-x/SVM)"
+        )));
     }
 
     // Wait up to 40s for Redroid adbd to come online
@@ -742,10 +733,10 @@ fn deploy_inner(engine: &ServerEngine, hwnd: HWND) -> io::Result<bool> {
         return Ok(true);
     }
     if rc != 0 {
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            format!("系统环境配置脚本返回错误码 {}", rc),
-        ));
+        return Err(io::Error::other(format!(
+            "系统环境配置脚本返回错误码 {}",
+            rc
+        )));
     }
 
     // Ensure WSL uses our freshly written .wslconfig BinderFS kernel
@@ -771,10 +762,11 @@ fn deploy_inner(engine: &ServerEngine, hwnd: HWND) -> io::Result<bool> {
         if !out.status.success() {
             let err = decode_wsl_output(&out.stderr);
             let sout = decode_wsl_output(&out.stdout);
-            return Err(io::Error::new(
-                io::ErrorKind::Other,
-                format!("WSL2 导入失败: {} {}", err.trim(), sout.trim()),
-            ));
+            return Err(io::Error::other(format!(
+                "WSL2 导入失败: {} {}",
+                err.trim(),
+                sout.trim()
+            )));
         }
     } else {
         engine.log("步骤 2/3：检测到 InkCast-Redroid 环境已导入，跳过重复导入");
@@ -895,10 +887,7 @@ fn install_apk_blocking(engine: &ServerEngine, apk_path: &Path) -> io::Result<()
     if !out.status.success() {
         let msg = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let sout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        return Err(io::Error::new(
-            io::ErrorKind::Other,
-            if msg.is_empty() { sout } else { msg },
-        ));
+        return Err(io::Error::other(if msg.is_empty() { sout } else { msg }));
     }
     let has_fanqie = adb_command()
         .args(["-s", &serial, "shell", "pm path com.dragon.read"])

@@ -294,7 +294,7 @@ impl FramePipeline {
         self.source_packed_y4 = false;
         self.ensure_y8_buf();
         let lut = lut_for_preset(self.preset);
-        for (dst, px) in self.y8_buf.iter_mut().zip(rgba.chunks_exact(4)) {
+        for (dst, px) in self.y8_buf.iter_mut().zip(rgba.as_chunks::<4>().0) {
             let luma = ((px[0] as u32 * 77 + px[1] as u32 * 150 + px[2] as u32 * 29) >> 8) as usize;
             *dst = lut[luma];
         }
@@ -391,10 +391,7 @@ impl FramePipeline {
         if upgrade_y1_tiles && !full {
             for ty in 0..GRID_TILES_Y as usize {
                 let base = ty * (GRID_TILES_X as usize);
-                if self.prev_tile_rep[base..base + (GRID_TILES_X as usize)]
-                    .iter()
-                    .any(|&r| r == REP_Y1)
-                {
+                if self.prev_tile_rep[base..base + (GRID_TILES_X as usize)].contains(&REP_Y1) {
                     effective_mask |= 1u64 << ty;
                 }
             }
@@ -406,14 +403,13 @@ impl FramePipeline {
         self.source_prequantized = true;
         self.source_packed_y4 = true;
         let h = GRID_H as usize;
-        for ty in 0..GRID_TILES_Y as usize {
+        for (ty, src) in bands.iter().enumerate() {
             if (effective_mask & (1u64 << ty)) == 0 {
                 continue;
             }
             let y0 = ty * BAND_HEIGHT;
             let rows = BAND_HEIGHT.min(h - y0);
             let expected = rows * HALF_W;
-            let src = &bands[ty];
             if src.len() != expected {
                 return Err(PipelineError::BadFrameSize);
             }
@@ -867,15 +863,13 @@ impl Default for FramePipeline {
 #[inline]
 fn hash_bytes_fast(bytes: &[u8]) -> u64 {
     let mut hash: u64 = 0x517cc1b727220a95;
-    let mut chunks = bytes.chunks_exact(8);
-    for ch in &mut chunks {
-        let w64 = u64::from_le_bytes([
-            ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7],
-        ]);
+    let (chunks, remainder) = bytes.as_chunks::<8>();
+    for ch in chunks {
+        let w64 = u64::from_le_bytes(*ch);
         hash ^= w64;
         hash = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27);
     }
-    for &b in chunks.remainder() {
+    for &b in remainder {
         hash ^= b as u64;
         hash = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15);
     }
@@ -901,11 +895,9 @@ fn hash_tile_packed_y4_fast(
 
     for y in y0..y1 {
         let row = &y4[y * stride_bytes + bx0..y * stride_bytes + bx1];
-        let mut chunks = row.chunks_exact(8);
-        for ch in &mut chunks {
-            let w64 = u64::from_le_bytes([
-                ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7],
-            ]);
+        let (chunks, remainder) = row.as_chunks::<8>();
+        for ch in chunks {
+            let w64 = u64::from_le_bytes(*ch);
             if w64 == u64::MAX {
                 all_black = false;
             } else if w64 == 0 {
@@ -925,7 +917,7 @@ fn hash_tile_packed_y4_fast(
             hash ^= w64;
             hash = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27);
         }
-        for &b in chunks.remainder() {
+        for &b in remainder {
             if b != 0xFF {
                 all_white = false;
             }
@@ -1010,7 +1002,7 @@ fn pack_tile_y1_crisp_from_packed(y4: &[u8], x0: usize, y0: usize, out: &mut Vec
     if bx0 + 16 <= HALF_W && y0 + 32 <= h {
         for dy in 0..32 {
             let row = &y4[(y0 + dy) * HALF_W + bx0..(y0 + dy) * HALF_W + bx0 + 16];
-            for ch in row.chunks_exact(4) {
+            for ch in row.as_chunks::<4>().0 {
                 let b = (Y4_TO_Y1_PAIR_LUT[ch[0] as usize] << 6)
                     | (Y4_TO_Y1_PAIR_LUT[ch[1] as usize] << 4)
                     | (Y4_TO_Y1_PAIR_LUT[ch[2] as usize] << 2)
@@ -1113,11 +1105,9 @@ fn hash_tile_mapped_y4_fast(
 
     for y in y0..y1 {
         let row = &y8[y * stride + x0..y * stride + x1];
-        let mut chunks = row.chunks_exact(8);
-        for ch in &mut chunks {
-            let w64 = u64::from_le_bytes([
-                ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7],
-            ]);
+        let (chunks, remainder) = row.as_chunks::<8>();
+        for ch in chunks {
+            let w64 = u64::from_le_bytes(*ch);
             if w64 == u64::MAX {
                 all_black = false;
             } else if w64 == 0 {
@@ -1134,7 +1124,7 @@ fn hash_tile_mapped_y4_fast(
             hash ^= w64;
             hash = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27);
         }
-        for &p in chunks.remainder() {
+        for &p in remainder {
             if p != 255 {
                 all_white = false;
             }
@@ -1230,8 +1220,8 @@ fn hash_tile_y8_fast(
 
     for y in y0..y1 {
         let row = &y8[y * stride + x0..y * stride + x1];
-        let mut chunks = row.chunks_exact(8);
-        for ch in &mut chunks {
+        let (chunks, remainder) = row.as_chunks::<8>();
+        for ch in chunks {
             for &p in ch {
                 if p != 255 {
                     all_white = false;
@@ -1243,13 +1233,11 @@ fn hash_tile_y8_fast(
                     midtone_count += 1;
                 }
             }
-            let w64 = u64::from_le_bytes([
-                ch[0], ch[1], ch[2], ch[3], ch[4], ch[5], ch[6], ch[7],
-            ]);
+            let w64 = u64::from_le_bytes(*ch);
             hash ^= w64;
             hash = hash.wrapping_mul(0x9E37_79B9_7F4A_7C15).rotate_left(27);
         }
-        for &p in chunks.remainder() {
+        for &p in remainder {
             if p != 255 {
                 all_white = false;
             }
@@ -1281,7 +1269,7 @@ fn pack_tile_y1_crisp(y8: &[u8], x0: usize, y0: usize, out: &mut Vec<u8>) {
     if x0 + 32 <= w && y0 + 32 <= h {
         for dy in 0..32 {
             let row = &y8[(y0 + dy) * w + x0..(y0 + dy) * w + x0 + 32];
-            for ch in row.chunks_exact(8) {
+            for ch in row.as_chunks::<8>().0 {
                 let mut byte = 0u8;
                 if ch[0] >= 165 { byte |= 0x80; }
                 if ch[1] >= 165 { byte |= 0x40; }
@@ -1342,7 +1330,7 @@ fn pack_tile_y4_du4_clean(y8: &[u8], x0: usize, y0: usize, out: &mut Vec<u8>) {
     if x0 + 32 <= w && y0 + 32 <= h {
         for dy in 0..32 {
             let row = &y8[(y0 + dy) * w + x0..(y0 + dy) * w + x0 + 32];
-            for pair in row.chunks_exact(2) {
+            for pair in row.as_chunks::<2>().0 {
                 out.push((DU4_Q_LUT[pair[0] as usize] << 4) | DU4_Q_LUT[pair[1] as usize]);
             }
         }
@@ -1367,7 +1355,7 @@ fn pack_tile_y4_clean(y8: &[u8], x0: usize, y0: usize, out: &mut Vec<u8>) {
     if x0 + 32 <= w && y0 + 32 <= h {
         for dy in 0..32 {
             let row = &y8[(y0 + dy) * w + x0..(y0 + dy) * w + x0 + 32];
-            for pair in row.chunks_exact(2) {
+            for pair in row.as_chunks::<2>().0 {
                 let n0 = quantize_y4_clean(pair[0]);
                 let n1 = quantize_y4_clean(pair[1]);
                 out.push((n0 << 4) | n1);
@@ -1534,7 +1522,7 @@ pub fn decode_delta_onto_y8(
             }
             seen[word] |= bit;
             match mode {
-                0x00 | 0x01 | 0x02 => mixed_count += 1,
+                0x00..=0x02 => mixed_count += 1,
                 0x80 | 0x81 => {}
                 _ => return Err(ProtoError::InvalidField.into()),
             }
@@ -1601,7 +1589,7 @@ mod tests {
         let mut pipe = FramePipeline::new();
         // Synthetic Fanqie warm-paper reading page (R=245, G=238, B=220 -> luma ~238 -> LUT 255 pure white)
         let mut rgba = vec![0u8; FRAME_PIXELS * 4];
-        for px in rgba.chunks_exact_mut(4) {
+        for px in rgba.as_chunks_mut::<4>().0 {
             px[0] = 245; px[1] = 238; px[2] = 220; px[3] = 255;
         }
         // Draw dark text lines
@@ -1742,7 +1730,7 @@ mod tests {
             Arc::from(vec![0xFFu8; rows * HALF_W])
         });
         // Draw dark CJK-like text rows in bands 6..20
-        for b in 6..20 {
+        for slot in bands.iter_mut().take(20).skip(6) {
             let mut band = vec![0xFFu8; BAND_HEIGHT * HALF_W];
             for r in (4..28).step_by(6) {
                 for bx in 40..480 {
@@ -1750,7 +1738,7 @@ mod tests {
                     band[(r + 1) * HALF_W + bx] = 0xAA;
                 }
             }
-            bands[b] = Arc::from(band);
+            *slot = Arc::from(band);
         }
 
         // Initial keyframe via native PackedY4 bands
@@ -1771,9 +1759,7 @@ mod tests {
         // Subtle AA shimmer (0xFF -> 0xEE -> both map to 0xFF under DU4_PACKED_LUT!)
         // Must be 100% deduplicated to None (0 bytes sent over Wi-Fi!)
         let mut shimmer = bands[6].to_vec();
-        for bx in 0..16 {
-            shimmer[bx] = 0xEE;
-        }
+        shimmer[..16].fill(0xEE);
         bands[6] = Arc::from(shimmer);
         let prep_shimmer = pipe
             .prepare_packed_y4_bands(&bands, 1u64 << 6, false, false)

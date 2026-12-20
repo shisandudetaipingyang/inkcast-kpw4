@@ -208,7 +208,7 @@ impl EpdcScheduler {
                     self.tap_frames_seen = 0;
                 } else {
                     // Clean horizontal tap on prose reading page -> exit sticky vertical-scroll nav
-                    if self.on_prose_page && (x < 360 || x > 712) {
+                    if self.on_prose_page && !(360..=712).contains(&x) {
                         self.scroll_nav_sticky = false;
                     }
                     // Clean tap release -> arm adaptive 240ms burst coalescing window.

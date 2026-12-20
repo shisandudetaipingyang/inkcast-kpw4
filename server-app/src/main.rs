@@ -99,7 +99,25 @@ fn acquire_headless_lock() -> Option<std::fs::File> {
 }
 
 #[cfg(target_os = "windows")]
-fn acquire_headless_lock() -> Option<()> {
+struct WinHeadlessMutex(*mut core::ffi::c_void);
+
+#[cfg(target_os = "windows")]
+impl Drop for WinHeadlessMutex {
+    fn drop(&mut self) {
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
+        }
+        if !self.0.is_null() {
+            unsafe {
+                CloseHandle(self.0);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "windows")]
+fn acquire_headless_lock() -> Option<WinHeadlessMutex> {
     #[link(name = "kernel32")]
     extern "system" {
         fn CreateMutexW(
@@ -108,14 +126,21 @@ fn acquire_headless_lock() -> Option<()> {
             lp_name: *const u16,
         ) -> *mut core::ffi::c_void;
         fn GetLastError() -> u32;
+        fn CloseHandle(h_object: *mut core::ffi::c_void) -> i32;
     }
     const ERROR_ALREADY_EXISTS: u32 = 183;
     let name: Vec<u16> = "Local\\InkCastServerHeadlessMutex\0".encode_utf16().collect();
     let h = unsafe { CreateMutexW(core::ptr::null_mut(), 0, name.as_ptr()) };
-    if h.is_null() || unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+    if h.is_null() {
+        return None;
+    }
+    if unsafe { GetLastError() } == ERROR_ALREADY_EXISTS {
+        unsafe {
+            CloseHandle(h);
+        }
         None
     } else {
-        Some(())
+        Some(WinHeadlessMutex(h))
     }
 }
 
@@ -627,7 +652,7 @@ entry.s-entry {
                     if let Ok(mut g) = sn.lock() {
                         *g = cur;
                     }
-                    if tick % 15 == 0 {
+                    if tick.is_multiple_of(15) {
                         if let Some(ip) = crate::kindle_usb::detect_primary_lan_ipv4() {
                             if let Ok(mut g) = ip_slot.lock() {
                                 *g = ip;

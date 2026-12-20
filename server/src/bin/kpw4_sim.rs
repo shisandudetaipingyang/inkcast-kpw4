@@ -254,7 +254,7 @@ fn run_single_session(
     let hello_arr = hello.encode();
     let hello_wire = codec
         .encode_frame(MsgType::Hello, 0, &hello_arr)
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
+        .map_err(|e| io::Error::other(format!("{:?}", e)))?;
     stream.write_all(&hello_wire)?;
     stream.flush()?;
 
@@ -278,7 +278,7 @@ fn run_single_session(
     let auth = AuthPayload { client_hmac };
     let auth_wire = codec
         .encode_frame(MsgType::Auth, 0, &auth.encode())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
+        .map_err(|e| io::Error::other(format!("{:?}", e)))?;
     stream.write_all(&auth_wire)?;
     stream.flush()?;
 
@@ -334,7 +334,7 @@ fn run_single_session(
     ] {
         let kw = codec
             .encode_frame(MsgType::KeyCmd, 0, &KeyCmdPayload { cmd, arg }.encode())
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
+            .map_err(|e| io::Error::other(format!("{:?}", e)))?;
         stream.write_all(&kw)?;
     }
 
@@ -342,7 +342,7 @@ fn run_single_session(
     let kf = KeyframeReqPayload { reason: 1 };
     let kf_wire = codec
         .encode_frame(MsgType::KeyframeReq, 0, &kf.encode())
-        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
+        .map_err(|e| io::Error::other(format!("{:?}", e)))?;
     stream.write_all(&kf_wire)?;
     stream.flush()?;
 
@@ -421,82 +421,79 @@ fn run_single_session(
                     codec.encode_frame(MsgType::KeyframeReq, 0, &p.encode())
                 }
             }
-            .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
+            .map_err(|e| io::Error::other(format!("{:?}", e)))?;
             stream.write_all(&wire)?;
             stream.flush()?;
         }
 
         // 2. Poll incoming frames from inkcast_server without mid-frame timeout tearing
-        match read_wire_frame_poll(&mut stream, true)? {
-            Some(wire) => {
-                let wire_bytes = wire.len();
-                let (hdr, payload) = codec
-                    .decode_frame(&wire)
-                    .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)))?;
-                if hdr.msg_type == MsgType::FrameDelta {
-                    let t0 = Instant::now();
-                    match decode_delta_onto_y8(&payload, &mut local_canvas) {
-                        Ok(meta) => {
-                            let decode_us = t0.elapsed().as_micros() as u32;
-                            if epdc_delay_ms > 0 {
-                                std::thread::sleep(Duration::from_millis(epdc_delay_ms));
-                            }
-                            let epdc_us = (epdc_delay_ms.min(4_000_000) as u32) * 1000;
-                            update_frame_state(hub, &local_canvas, meta, wire_bytes, decode_us);
+        if let Some(wire) = read_wire_frame_poll(&mut stream, true)? {
+            let wire_bytes = wire.len();
+            let (hdr, payload) = codec
+                .decode_frame(&wire)
+                .map_err(|e| io::Error::new(io::ErrorKind::InvalidData, format!("{:?}", e)))?;
+            if hdr.msg_type == MsgType::FrameDelta {
+                let t0 = Instant::now();
+                match decode_delta_onto_y8(&payload, &mut local_canvas) {
+                    Ok(meta) => {
+                        let decode_us = t0.elapsed().as_micros() as u32;
+                        if epdc_delay_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(epdc_delay_ms));
+                        }
+                        let epdc_us = (epdc_delay_ms.min(4_000_000) as u32) * 1000;
+                        update_frame_state(hub, &local_canvas, meta, wire_bytes, decode_us);
 
-                            let ack = FrameAckPayload {
-                                frame_id: meta.frame_id,
-                                status: AckStatus::Ok,
-                                wfm_used: meta.wfm as u8,
-                                pending_tiles: 0,
-                                decode_us,
-                                epdc_us,
-                            };
-                            let ack_wire = codec
-                                .encode_frame(MsgType::FrameAck, 0, &ack.encode())
-                                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
-                            stream.write_all(&ack_wire)?;
-                            stream.flush()?;
-                        }
-                        Err(e) => {
-                            hub.state
-                                .lock()
-                                .unwrap_or_else(|p| p.into_inner())
-                                .push_log(format!("[ERR] decode failed: {:?}", e));
-                            let err_fid = if payload.len() >= 4 {
-                                u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
-                            } else {
-                                0
-                            };
-                            let ack = FrameAckPayload {
-                                frame_id: err_fid,
-                                status: AckStatus::DecodeErr,
-                                wfm_used: 0,
-                                pending_tiles: 0,
-                                decode_us: 0,
-                                epdc_us: 0,
-                            };
-                            let ack_wire = codec
-                                .encode_frame(MsgType::FrameAck, 0, &ack.encode())
-                                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
-                            stream.write_all(&ack_wire)?;
-                            let kf = KeyframeReqPayload { reason: 3 };
-                            let kf_wire = codec
-                                .encode_frame(MsgType::KeyframeReq, 0, &kf.encode())
-                                .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
-                            stream.write_all(&kf_wire)?;
-                            stream.flush()?;
-                        }
+                        let ack = FrameAckPayload {
+                            frame_id: meta.frame_id,
+                            status: AckStatus::Ok,
+                            wfm_used: meta.wfm as u8,
+                            pending_tiles: 0,
+                            decode_us,
+                            epdc_us,
+                        };
+                        let ack_wire = codec
+                            .encode_frame(MsgType::FrameAck, 0, &ack.encode())
+                            .map_err(|e| io::Error::other(format!("{:?}", e)))?;
+                        stream.write_all(&ack_wire)?;
+                        stream.flush()?;
                     }
-                } else if hdr.msg_type == MsgType::Ping && payload.len() == 8 {
-                    let pong = codec
-                        .encode_frame(MsgType::Pong, 0, &payload)
-                        .map_err(|e| io::Error::new(io::ErrorKind::Other, format!("{:?}", e)))?;
-                    stream.write_all(&pong)?;
-                    stream.flush()?;
+                    Err(e) => {
+                        hub.state
+                            .lock()
+                            .unwrap_or_else(|p| p.into_inner())
+                            .push_log(format!("[ERR] decode failed: {:?}", e));
+                        let err_fid = if payload.len() >= 4 {
+                            u32::from_le_bytes([payload[0], payload[1], payload[2], payload[3]])
+                        } else {
+                            0
+                        };
+                        let ack = FrameAckPayload {
+                            frame_id: err_fid,
+                            status: AckStatus::DecodeErr,
+                            wfm_used: 0,
+                            pending_tiles: 0,
+                            decode_us: 0,
+                            epdc_us: 0,
+                        };
+                        let ack_wire = codec
+                            .encode_frame(MsgType::FrameAck, 0, &ack.encode())
+                            .map_err(|e| io::Error::other(format!("{:?}", e)))?;
+                        stream.write_all(&ack_wire)?;
+                        let kf = KeyframeReqPayload { reason: 3 };
+                        let kf_wire = codec
+                            .encode_frame(MsgType::KeyframeReq, 0, &kf.encode())
+                            .map_err(|e| io::Error::other(format!("{:?}", e)))?;
+                        stream.write_all(&kf_wire)?;
+                        stream.flush()?;
+                    }
                 }
+            } else if hdr.msg_type == MsgType::Ping && payload.len() == 8 {
+                let pong = codec
+                    .encode_frame(MsgType::Pong, 0, &payload)
+                    .map_err(|e| io::Error::other(format!("{:?}", e)))?;
+                stream.write_all(&pong)?;
+                stream.flush()?;
             }
-            None => {}
         }
     }
 }
