@@ -3,6 +3,7 @@ mod engine;
 #[cfg(not(target_os = "windows"))]
 mod gtk4_ffi;
 mod kindle_usb;
+pub mod ui_model;
 #[cfg(target_os = "windows")]
 mod win32_ui;
 #[cfg(target_os = "windows")]
@@ -11,10 +12,6 @@ mod win_deploy;
 use engine::{EngineConfig, ServerEngine};
 #[cfg(not(target_os = "windows"))]
 use inkcast_server::panel::PanelSnapshot;
-#[cfg(not(target_os = "windows"))]
-use inkcast_server::pipeline::TonePreset;
-#[cfg(not(target_os = "windows"))]
-use inkcast_server::scheduler::RefreshProfile;
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 #[cfg(not(target_os = "windows"))]
@@ -321,7 +318,8 @@ entry.s-entry {
         btn_night: Ptr,
         btn_fanqie: Ptr,
         btn_eject: Ptr,
-        last_btn_state: u8, /* 0=init, 1=stopped, 2=starting, 3=running, 4=stopping */
+        last_toggle_label: String,
+        last_toggle_style: crate::ui_model::PrimaryButtonStyle,
         was_usb_mounted: bool,
     }
 
@@ -342,72 +340,61 @@ entry.s-entry {
             .lock()
             .map(|g| g.clone())
             .unwrap_or_default();
-        let running = ui.engine.is_running();
-        let starting = ui.engine.is_starting();
-        let stopping = ui.engine.is_stopping();
+        let deployment = ui.engine.deployment_status();
         let usb = ui.engine.kindle_usb_snapshot();
+        let view = crate::ui_model::compute_primary_view(&crate::ui_model::UiPrimaryInput {
+            deployment: &deployment,
+            running: ui.engine.is_running(),
+            starting: ui.engine.is_starting(),
+            stopping: ui.engine.is_stopping(),
+            needs_deploy: false,
+            fanqie_installed: ui.engine.fanqie_installed.load(Ordering::Acquire),
+            active_clients: snap.active_clients,
+            usb_mounted: usb.mounted_path.is_some(),
+            usb_net_ok: usb.net_ok,
+            is_windows: false,
+        });
 
-        // 1. Service state label + 4-state start/stop button (never stuck on "启动中..." after failure!)
-        if stopping {
-            set_label(ui.lbl_status, "● 正在停止...");
-            remove_css(ui.lbl_status, "status-ok");
-            add_css(ui.lbl_status, "status-warn");
-            if ui.last_btn_state != 4 {
-                ui.last_btn_state = 4;
-                let s = cstr("停止中...");
-                gtk_button_set_label(ui.btn_toggle, s.as_ptr());
+        set_label(ui.lbl_status, &view.status_text);
+        match view.status_tone {
+            crate::ui_model::StatusTone::Ok => {
+                remove_css(ui.lbl_status, "status-warn");
+                add_css(ui.lbl_status, "status-ok");
             }
-        } else if running {
-            set_label(ui.lbl_status, "● 正在运行");
-            remove_css(ui.lbl_status, "status-warn");
-            add_css(ui.lbl_status, "status-ok");
-            if ui.last_btn_state != 3 {
-                ui.last_btn_state = 3;
-                let s = cstr("停止服务");
-                gtk_button_set_label(ui.btn_toggle, s.as_ptr());
-                remove_css(ui.btn_toggle, "s-primary");
-                add_css(ui.btn_toggle, "s-stop");
+            crate::ui_model::StatusTone::Warn => {
+                remove_css(ui.lbl_status, "status-ok");
+                add_css(ui.lbl_status, "status-warn");
             }
-        } else if starting {
-            set_label(ui.lbl_status, "● 正在启动...");
-            remove_css(ui.lbl_status, "status-ok");
-            add_css(ui.lbl_status, "status-warn");
-            if ui.last_btn_state != 2 {
-                ui.last_btn_state = 2;
-                let s = cstr("启动中...");
-                gtk_button_set_label(ui.btn_toggle, s.as_ptr());
-            }
-        } else {
-            set_label(ui.lbl_status, "○ 未启动");
-            remove_css(ui.lbl_status, "status-ok");
-            remove_css(ui.lbl_status, "status-warn");
-            if ui.last_btn_state != 1 {
-                ui.last_btn_state = 1;
-                let s = cstr("启动服务");
-                gtk_button_set_label(ui.btn_toggle, s.as_ptr());
-                remove_css(ui.btn_toggle, "s-stop");
-                add_css(ui.btn_toggle, "s-primary");
+            crate::ui_model::StatusTone::Neutral => {
+                remove_css(ui.lbl_status, "status-ok");
+                remove_css(ui.lbl_status, "status-warn");
             }
         }
-        gtk_widget_set_sensitive(ui.btn_toggle, if starting || stopping { 0 } else { 1 });
-        gtk_widget_set_sensitive(ui.btn_gc16, if running && !stopping { 1 } else { 0 });
-        gtk_widget_set_sensitive(ui.btn_fanqie, if running && !stopping { 1 } else { 0 });
-
-        // 2. Plain-language Kindle connection status
-        let kindle_txt = if snap.active_clients > 0 {
-            format!("Kindle 已连接（{} 台设备正在看书）", snap.active_clients)
-        } else if usb.mounted_path.is_some() {
-            if usb.net_ok {
-                "已插上 Kindle，网络与配置已自动同步，点「安全弹出」后拔线即可看书".to_string()
-            } else {
-                "已插上 Kindle，配置已写入，正在等待服务启动完成...".to_string()
+        if ui.last_toggle_label != view.toggle_label {
+            ui.last_toggle_label.clear();
+            ui.last_toggle_label.push_str(view.toggle_label);
+            let s = cstr(view.toggle_label);
+            gtk_button_set_label(ui.btn_toggle, s.as_ptr());
+        }
+        if ui.last_toggle_style != view.toggle_style {
+            ui.last_toggle_style = view.toggle_style;
+            match view.toggle_style {
+                crate::ui_model::PrimaryButtonStyle::Stop => {
+                    remove_css(ui.btn_toggle, "s-primary");
+                    add_css(ui.btn_toggle, "s-stop");
+                }
+                crate::ui_model::PrimaryButtonStyle::Primary => {
+                    remove_css(ui.btn_toggle, "s-stop");
+                    add_css(ui.btn_toggle, "s-primary");
+                }
+                crate::ui_model::PrimaryButtonStyle::Disabled => {}
             }
-        } else if running {
-            "服务已就绪 · 在 Kindle 书架点「InkCast 番茄小说」即可连接".to_string()
-        } else {
-            "请先点击「启动服务」，插上 Kindle 数据线会自动配好网络".to_string()
-        };
-        set_label(ui.lbl_kindle, &kindle_txt);
+        }
+        gtk_widget_set_sensitive(ui.btn_toggle, i32::from(view.toggle_enabled));
+        gtk_widget_set_sensitive(ui.btn_gc16, i32::from(view.gc16_enabled));
+        gtk_widget_set_sensitive(ui.btn_fanqie, i32::from(view.fanqie_enabled));
+
+        set_label(ui.lbl_kindle, &view.kindle_banner);
 
         let ip = ui
             .cached_lan_ip
@@ -416,44 +403,27 @@ entry.s-entry {
             .unwrap_or(ui.engine.cfg.advertise_ip);
         set_label(ui.lbl_addr, &format!("本机局域网地址：{}", ip));
 
-        // 3. Mode (4 modes aligned with KPW4 HUD) & Tone (3 presets) button labels
-        let prof = RefreshProfile::from_u8(ui.engine.live_cfg.profile.load(Ordering::Relaxed));
-        let lite = ui.engine.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
-        let mode_lbl = cstr(match (prof, lite) {
-            (RefreshProfile::Adaptive, true) => "阅读模式：极速省流",
-            (RefreshProfile::Fast, _) => "阅读模式：极速翻页",
-            (RefreshProfile::Crisp, _) => "阅读模式：精致图文",
-            _ => "阅读模式：智能清晰",
-        });
+        let mode_lbl = cstr(crate::ui_model::refresh_mode_label(&ui.engine.live_cfg));
         gtk_button_set_label(ui.btn_mode, mode_lbl.as_ptr());
 
-        let tone = TonePreset::from_u8(ui.engine.live_cfg.tone_preset.load(Ordering::Relaxed));
-        let night_lbl = cstr(match tone {
-            TonePreset::DarkInvert => "画质色调：夜间反色",
-            TonePreset::Standard => "画质色调：标准原色",
-            TonePreset::Reading => "画质色调：阅读高对比",
-        });
+        let night_lbl = cstr(crate::ui_model::tone_preset_label(&ui.engine.live_cfg));
         gtk_button_set_label(ui.btn_night, night_lbl.as_ptr());
 
-        // 4. Eject button highlight when Kindle USB is plugged in
-        let usb_mounted = usb.mounted_path.is_some();
-        gtk_widget_set_sensitive(ui.btn_eject, if usb_mounted { 1 } else { 0 });
+        let usb_mounted = view.eject_enabled;
+        gtk_widget_set_sensitive(ui.btn_eject, i32::from(usb_mounted));
         if usb_mounted != ui.was_usb_mounted {
             ui.was_usb_mounted = usb_mounted;
+            let s = cstr(view.eject_label);
+            gtk_button_set_label(ui.btn_eject, s.as_ptr());
             if usb_mounted {
-                let s = cstr("安全弹出 Kindle");
-                gtk_button_set_label(ui.btn_eject, s.as_ptr());
                 remove_css(ui.btn_eject, "s-btn");
                 add_css(ui.btn_eject, "s-ready");
             } else {
-                let s = cstr("未插入 Kindle USB");
-                gtk_button_set_label(ui.btn_eject, s.as_ptr());
                 remove_css(ui.btn_eject, "s-ready");
                 add_css(ui.btn_eject, "s-btn");
             }
         }
 
-        // 5. Single plain-language latest hint line
         if let Some(last) = ui.engine.logs_snapshot().last() {
             set_label(ui.lbl_hint, last);
         }
@@ -579,42 +549,13 @@ entry.s-entry {
         {
             let eng = Arc::clone(&engine);
             connect_clicked(btn_mode, Box::new(move || {
-                let prof = RefreshProfile::from_u8(eng.live_cfg.profile.load(Ordering::Relaxed));
-                let lite = eng.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
-                match (prof, lite) {
-                    (RefreshProfile::Adaptive, false) => {
-                        eng.live_cfg.set_profile(RefreshProfile::Adaptive);
-                        eng.live_cfg.set_ultra_lite_y1(true);
-                        eng.log("✓ 已切换：极速省流模式（Y1 黑白快翻）");
-                    }
-                    (RefreshProfile::Adaptive, true) => {
-                        eng.live_cfg.set_ultra_lite_y1(false);
-                        eng.live_cfg.set_profile(RefreshProfile::Fast);
-                        eng.log("✓ 已切换：极速翻页模式（Fast）");
-                    }
-                    (RefreshProfile::Fast, _) => {
-                        eng.live_cfg.set_ultra_lite_y1(false);
-                        eng.live_cfg.set_profile(RefreshProfile::Crisp);
-                        eng.log("✓ 已切换：精致图文模式（Crisp 16灰）");
-                    }
-                    _ => {
-                        eng.live_cfg.set_ultra_lite_y1(false);
-                        eng.live_cfg.set_profile(RefreshProfile::Adaptive);
-                        eng.log("✓ 已切换：智能清晰模式（DU4 清晰文字）");
-                    }
-                }
+                crate::ui_model::cycle_refresh_mode(&eng);
             }));
         }
         {
             let eng = Arc::clone(&engine);
             connect_clicked(btn_night, Box::new(move || {
-                let cur = TonePreset::from_u8(eng.live_cfg.tone_preset.load(Ordering::Relaxed));
-                let next = match cur {
-                    TonePreset::Reading => TonePreset::DarkInvert,
-                    TonePreset::DarkInvert => TonePreset::Standard,
-                    TonePreset::Standard => TonePreset::Reading,
-                };
-                eng.apply_tone_preset(next);
+                crate::ui_model::cycle_tone_preset(&eng);
             }));
         }
         {
@@ -700,7 +641,8 @@ entry.s-entry {
             btn_night,
             btn_fanqie,
             btn_eject,
-            last_btn_state: 0,
+            last_toggle_label: String::new(),
+            last_toggle_style: crate::ui_model::PrimaryButtonStyle::Primary,
             was_usb_mounted: false,
         }));
         // G_PRIORITY_DEFAULT = 0; detach timer cleanly on window destroy to eliminate UAF & UiHandles leak (fixes A-04)

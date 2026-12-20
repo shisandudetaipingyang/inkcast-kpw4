@@ -11,7 +11,7 @@ use crate::deploy_core::{
     txn,
 };
 use crate::engine::ServerEngine;
-pub use apk::{download_and_install_fanqie_async, install_fanqie_local_async};
+pub use apk::install_fanqie_auto_with_fallback_async;
 use base64::Engine;
 use inkcast_server::backend::adb_command;
 use std::ffi::c_void;

@@ -2,11 +2,14 @@
 //! Uses standard Windows `user32.dll` / `gdi32.dll` / `kernel32.dll` with Microsoft YaHei UI and
 //! presents the exact same simplified 6-button plain-language interface as the Linux desktop app.
 
+use crate::deploy_core::state::DeploymentState;
 use crate::engine::ServerEngine;
 use crate::kindle_usb::detect_primary_lan_ipv4;
+use crate::ui_model::{
+    compute_primary_view, cycle_refresh_mode, cycle_tone_preset, refresh_mode_label,
+    tone_preset_label, UiPrimaryInput,
+};
 use inkcast_server::panel::PanelSnapshot;
-use inkcast_server::pipeline::TonePreset;
-use inkcast_server::scheduler::RefreshProfile;
 use std::ffi::c_void;
 use std::net::Ipv4Addr;
 use std::ptr;
@@ -116,6 +119,7 @@ extern "system" {
     fn TranslateMessage(lp_msg: *const MSG) -> i32;
     fn DispatchMessageW(lp_msg: *const MSG) -> LRESULT;
     fn DefWindowProcW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
+    fn DestroyWindow(h_wnd: HWND) -> i32;
     fn PostQuitMessage(n_exit_code: i32);
     fn SendMessageW(h_wnd: HWND, msg: u32, w_param: WPARAM, l_param: LPARAM) -> LRESULT;
     fn SetWindowTextW(h_wnd: HWND, lp_string: *const u16) -> i32;
@@ -200,6 +204,7 @@ const ID_BTN_FANQIE: usize = 105;
 const ID_BTN_EJECT: usize = 106;
 const ID_BTN_SEND: usize = 107;
 const ID_EDIT_TEXT: usize = 108;
+const ID_BTN_UNINSTALL: usize = 109;
 const TIMER_REFRESH: usize = 1;
 
 fn to_wide(s: &str) -> Vec<u16> {
@@ -239,6 +244,7 @@ struct WinApp {
     btn_night: usize,
     btn_fanqie: usize,
     btn_eject: usize,
+    btn_uninstall: usize,
     edit_text: usize,
 }
 
@@ -280,14 +286,22 @@ unsafe fn refresh_ui() {
         .lock()
         .map(|g| g.clone())
         .unwrap_or_default();
-    let running = app.engine.is_running();
-    let starting = app.engine.is_starting();
-    let stopping = app.engine.is_stopping();
-    let deploying = app.engine.deployment_status().state.busy();
-    let needs_reboot = app.engine.deployment_status().state == crate::deploy_core::state::DeploymentState::NeedsReboot;
+    let deployment = app.engine.deployment_status();
+    let needs_reboot = deployment.state == DeploymentState::NeedsReboot;
     let needs_deploy = app.cached_needs_deploy.load(Ordering::Acquire);
-    let fanqie_ok = app.engine.fanqie_installed.load(Ordering::Acquire);
     let usb = app.engine.kindle_usb_snapshot();
+    let view = compute_primary_view(&UiPrimaryInput {
+        deployment: &deployment,
+        running: app.engine.is_running(),
+        starting: app.engine.is_starting(),
+        stopping: app.engine.is_stopping(),
+        needs_deploy,
+        fanqie_installed: app.engine.fanqie_installed.load(Ordering::Acquire),
+        active_clients: snap.active_clients,
+        usb_mounted: usb.mounted_path.is_some(),
+        usb_net_ok: usb.net_ok,
+        is_windows: true,
+    });
 
     if needs_reboot && !app.reboot_notified.swap(true, Ordering::AcqRel) {
         let msg = to_wide("WSL2 基础组件已开启！\n\n请重启电脑，重新登录后「InkCast 番茄阅读助手」会自动弹出并完成最后一步部署。");
@@ -296,63 +310,14 @@ unsafe fn refresh_ui() {
     }
 
     let mut cache = app.cache.lock().unwrap_or_else(|e| e.into_inner());
-    if deploying {
-        set_text_if_changed(app.lbl_status, &mut cache.status, "● 正在一键部署...");
-        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "部署中...");
-    } else if needs_reboot {
-        set_text_if_changed(app.lbl_status, &mut cache.status, "● 请重启电脑完成部署");
-        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "重启后自动继续");
-    } else if stopping {
-        set_text_if_changed(app.lbl_status, &mut cache.status, "● 正在停止...");
-        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "停止中...");
-    } else if running {
-        set_text_if_changed(app.lbl_status, &mut cache.status, "● 正在运行");
-        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "停止服务");
-    } else if starting {
-        set_text_if_changed(app.lbl_status, &mut cache.status, "● 正在启动...");
-        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "启动中...");
-    } else if needs_deploy {
-        set_text_if_changed(app.lbl_status, &mut cache.status, "○ 首次使用 · 待一键部署");
-        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "一键部署环境");
-    } else {
-        set_text_if_changed(app.lbl_status, &mut cache.status, "○ 未启动");
-        set_text_if_changed(app.btn_toggle, &mut cache.toggle, "启动服务");
-    }
-    EnableWindow(app.btn_toggle as HWND, if starting || stopping || deploying || needs_reboot { 0 } else { 1 });
-    EnableWindow(app.btn_gc16 as HWND, if running && !stopping { 1 } else { 0 });
-    EnableWindow(app.btn_fanqie as HWND, if running && !stopping { 1 } else { 0 });
-    set_text_if_changed(
-        app.btn_fanqie,
-        &mut cache.fanqie,
-        if running && !fanqie_ok {
-            "安装番茄小说"
-        } else {
-            "回到番茄小说"
-        },
-    );
-
-    let kindle_txt = if deploying {
-        "正在自动配置 WSL2 + Redroid 离线环境（免装 Docker Desktop），请稍候...".to_string()
-    } else if needs_reboot {
-        "已开启 WSL2 并设置重启自动续装，请现在重启 Windows 电脑".to_string()
-    } else if needs_deploy && !running {
-        "空白电脑零配置：点击「一键部署环境」即可自动配置并启动阅读服务".to_string()
-    } else if snap.active_clients > 0 {
-        format!("Kindle 已连接（{} 台设备正在看书）", snap.active_clients)
-    } else if running && !fanqie_ok {
-        "环境已就绪！请先点击「安装番茄小说」，再插上 Kindle 同步配置".to_string()
-    } else if usb.mounted_path.is_some() {
-        if usb.net_ok {
-            "已插上 Kindle，网络与配置已同步，点「安全弹出」后拔线即可看书".to_string()
-        } else {
-            "已插上 Kindle，配置已写入，正在等待服务启动完成...".to_string()
-        }
-    } else if running {
-        "服务已就绪 · 在 Kindle 书架点「InkCast 番茄小说」即可连接".to_string()
-    } else {
-        "请先点击「启动服务」，插上 Kindle 数据线会自动配好网络".to_string()
-    };
-    set_text_if_changed(app.lbl_kindle, &mut cache.kindle, &kindle_txt);
+    set_text_if_changed(app.lbl_status, &mut cache.status, &view.status_text);
+    set_text_if_changed(app.btn_toggle, &mut cache.toggle, view.toggle_label);
+    EnableWindow(app.btn_toggle as HWND, i32::from(view.toggle_enabled));
+    EnableWindow(app.btn_gc16 as HWND, i32::from(view.gc16_enabled));
+    EnableWindow(app.btn_fanqie as HWND, i32::from(view.fanqie_enabled));
+    EnableWindow(app.btn_uninstall as HWND, i32::from(view.uninstall_enabled));
+    set_text_if_changed(app.btn_fanqie, &mut cache.fanqie, view.fanqie_label);
+    set_text_if_changed(app.lbl_kindle, &mut cache.kindle, &view.kindle_banner);
 
     let ip = app
         .cached_lan_ip
@@ -361,40 +326,19 @@ unsafe fn refresh_ui() {
         .unwrap_or(app.engine.cfg.advertise_ip);
     set_text_if_changed(app.lbl_addr, &mut cache.addr, &format!("本机局域网地址：{}", ip));
 
-    let prof = RefreshProfile::from_u8(app.engine.live_cfg.profile.load(Ordering::Relaxed));
-    let lite = app.engine.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
     set_text_if_changed(
         app.btn_mode,
         &mut cache.mode,
-        match (prof, lite) {
-            (RefreshProfile::Adaptive, true) => "阅读模式：极速省流",
-            (RefreshProfile::Fast, _) => "阅读模式：极速翻页",
-            (RefreshProfile::Crisp, _) => "阅读模式：精致图文",
-            _ => "阅读模式：智能清晰",
-        },
+        refresh_mode_label(&app.engine.live_cfg),
     );
-    let tone = TonePreset::from_u8(app.engine.live_cfg.tone_preset.load(Ordering::Relaxed));
     set_text_if_changed(
         app.btn_night,
         &mut cache.night,
-        match tone {
-            TonePreset::DarkInvert => "画质色调：夜间反色",
-            TonePreset::Standard => "画质色调：标准原色",
-            TonePreset::Reading => "画质色调：阅读高对比",
-        },
+        tone_preset_label(&app.engine.live_cfg),
     );
 
-    let usb_mounted = usb.mounted_path.is_some();
-    EnableWindow(app.btn_eject as HWND, if usb_mounted { 1 } else { 0 });
-    set_text_if_changed(
-        app.btn_eject,
-        &mut cache.eject,
-        if usb_mounted {
-            "安全弹出 Kindle"
-        } else {
-            "未插入 Kindle USB"
-        },
-    );
+    EnableWindow(app.btn_eject as HWND, i32::from(view.eject_enabled));
+    set_text_if_changed(app.btn_eject, &mut cache.eject, view.eject_label);
 
     if let Some(last) = app.engine.logs_snapshot().last() {
         set_text_if_changed(app.lbl_hint, &mut cache.hint, last);
@@ -441,60 +385,47 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                         app.engine.log("✓ 已发送全屏清残影");
                     }
                     ID_BTN_MODE => {
-                        let prof = RefreshProfile::from_u8(
-                            app.engine.live_cfg.profile.load(Ordering::Relaxed),
-                        );
-                        let lite = app.engine.live_cfg.ultra_lite_y1.load(Ordering::Relaxed);
-                        match (prof, lite) {
-                            (RefreshProfile::Adaptive, false) => {
-                                app.engine.live_cfg.set_profile(RefreshProfile::Adaptive);
-                                app.engine.live_cfg.set_ultra_lite_y1(true);
-                                app.engine.log("✓ 已切换：极速省流模式（Y1 黑白快翻）");
-                            }
-                            (RefreshProfile::Adaptive, true) => {
-                                app.engine.live_cfg.set_ultra_lite_y1(false);
-                                app.engine.live_cfg.set_profile(RefreshProfile::Fast);
-                                app.engine.log("✓ 已切换：极速翻页模式（Fast）");
-                            }
-                            (RefreshProfile::Fast, _) => {
-                                app.engine.live_cfg.set_ultra_lite_y1(false);
-                                app.engine.live_cfg.set_profile(RefreshProfile::Crisp);
-                                app.engine.log("✓ 已切换：精致图文模式（Crisp 16灰）");
-                            }
-                            _ => {
-                                app.engine.live_cfg.set_ultra_lite_y1(false);
-                                app.engine.live_cfg.set_profile(RefreshProfile::Adaptive);
-                                app.engine.log("✓ 已切换：智能清晰模式（DU4 清晰文字）");
-                            }
-                        }
+                        cycle_refresh_mode(&app.engine);
                     }
                     ID_BTN_NIGHT => {
-                        let cur = TonePreset::from_u8(
-                            app.engine.live_cfg.tone_preset.load(Ordering::Relaxed),
-                        );
-                        let next = match cur {
-                            TonePreset::Reading => TonePreset::DarkInvert,
-                            TonePreset::DarkInvert => TonePreset::Standard,
-                            TonePreset::Standard => TonePreset::Reading,
-                        };
-                        app.engine.apply_tone_preset(next);
+                        cycle_tone_preset(&app.engine);
                     }
                     ID_BTN_FANQIE => {
                         if !app.engine.fanqie_installed.load(Ordering::Acquire) {
-                            let prompt = to_wide(
-                                "请选择安装番茄小说的方式：\n\n• 点「是」：自动从番茄官网下载最新版并安装\n• 点「否」：选择你电脑里已有的番茄小说 .apk 文件安装\n• 点「取消」：稍后安装"
+                            crate::win_deploy::install_fanqie_auto_with_fallback_async(
+                                Arc::clone(&app.engine),
+                                app.hwnd_main,
                             );
-                            let cap = to_wide("安装番茄小说");
-                            let ans = MessageBoxW(hwnd, prompt.as_ptr(), cap.as_ptr(), MB_YESNOCANCEL | MB_ICONINFORMATION);
-                            if ans == IDYES {
-                                crate::win_deploy::download_and_install_fanqie_async(Arc::clone(&app.engine));
-                            } else if ans == IDNO {
-                                if let Some(apk) = crate::win_deploy::pick_apk_file_dialog(hwnd) {
-                                    crate::win_deploy::install_fanqie_local_async(Arc::clone(&app.engine), apk);
-                                }
-                            }
                         } else {
                             app.engine.run_action_async("launch_fanqie".to_string());
+                        }
+                    }
+                    ID_BTN_UNINSTALL => {
+                        if !app.engine.deployment_status().state.busy()
+                            && !app.engine.is_starting()
+                            && !app.engine.is_stopping()
+                        {
+                            let prompt = to_wide(
+                                "请选择卸载模式：\n\n• 点「是」：保留阅读数据卸载（保留番茄登录态与书架，仅停服务并还原配置）\n• 点「否」：完全卸载（将再次确认后永久删除 InkCast-Redroid 发行版与阅读数据）\n• 点「取消」：取消卸载",
+                            );
+                            let cap = to_wide("卸载 InkCast 环境");
+                            let ans = MessageBoxW(
+                                hwnd,
+                                prompt.as_ptr(),
+                                cap.as_ptr(),
+                                MB_YESNOCANCEL | MB_ICONINFORMATION,
+                            );
+                            if ans == IDYES || ans == IDNO {
+                                let purge = ans == IDNO;
+                                match crate::win_deploy::uninstall::spawn_gui_uninstall(purge) {
+                                    Ok(()) => {
+                                        DestroyWindow(hwnd);
+                                    }
+                                    Err(e) => {
+                                        app.engine.log(format!("✗ 启动卸载程序失败: {e}"));
+                                    }
+                                }
+                            }
                         }
                     }
                     ID_BTN_EJECT => app.engine.eject_kindle_async(),
@@ -679,7 +610,8 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
         SendMessageW(edit_hwnd, WM_SETFONT, font_ui as WPARAM, 1);
         let _btn_send = mk_btn("发送", ID_BTN_SEND, 396, 286, 86, 38);
 
-        let lbl_hint = mk_static("提示：上方输入框可输入中文直接发送到 Kindle 搜索框", 22, 338, 460, 48, font_ui);
+        let lbl_hint = mk_static("提示：上方输入框可输入中文直接发送到 Kindle 搜索框", 22, 338, 364, 48, font_ui);
+        let btn_uninstall = mk_btn("卸载环境", ID_BTN_UNINSTALL, 396, 342, 86, 34);
 
         let latest_snap = Arc::new(Mutex::new(PanelSnapshot::default()));
         let cached_lan_ip = Arc::new(Mutex::new(
@@ -752,6 +684,7 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
             btn_night,
             btn_fanqie,
             btn_eject,
+            btn_uninstall,
             edit_text: edit_hwnd as usize,
         });
 
@@ -760,7 +693,7 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
         } else if !cached_needs_deploy.load(Ordering::Acquire) {
             engine.start_async();
         } else {
-            engine.log("检测到离线部署包，点击「一键部署环境」即可全自动配置并启动");
+            engine.log("检测到未初始化环境，点击「一键部署并启动」即可全自动配置并启动");
         }
         SetTimer(hwnd, TIMER_REFRESH, 1000, ptr::null());
         ShowWindow(hwnd, SW_SHOW);

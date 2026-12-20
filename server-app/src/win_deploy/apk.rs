@@ -148,18 +148,13 @@ pub(super) fn ensure_bundled_fanqie(
     result
 }
 
-/// Install a local Fanqie `.apk` into Redroid, optimize, and launch Fanqie.
-pub fn install_fanqie_local_async(engine: Arc<ServerEngine>, apk_path: PathBuf) {
-    std::thread::spawn(move || {
-        if let Err(e) = install_manual(&engine, &apk_path) {
-            engine.log(format!("✗ 安装番茄小说失败: {}", e));
-        }
-    });
+#[link(name = "user32")]
+extern "system" {
+    fn MessageBoxW(owner: HWND, text: *const u16, caption: *const u16, flags: u32) -> i32;
 }
 
-/// Download official Fanqie Novel APK from changdunovel.com with strict HTTPS domain allowlist
-/// and exclusive temp file (fixes A-03: domain whitelist, exclusive temp path, no silent `-g` grants).
-pub fn download_and_install_fanqie_async(engine: Arc<ServerEngine>) {
+/// Download official Fanqie Novel APK first; only fall back to local `.apk` picker on download failure.
+pub fn install_fanqie_auto_with_fallback_async(engine: Arc<ServerEngine>, hwnd_raw: usize) {
     static DL_LOCK: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
     if DL_LOCK.swap(true, Ordering::SeqCst) {
         engine.log("已在下载番茄小说安装包，请稍候...");
@@ -180,7 +175,22 @@ pub fn download_and_install_fanqie_async(engine: Arc<ServerEngine>) {
                 }
                 let _ = fs::remove_file(&dst);
             }
-            Err(e) => engine.log(format!("✗ 自动下载失败: {}", e)),
+            Err(e) => {
+                engine.log(format!("✗ 自动下载失败: {}", e));
+                let prompt = to_wide(&format!(
+                    "自动从番茄官网下载失败：\n{e}\n\n是否选择电脑里已有的番茄小说 .apk 文件进行本地安装？"
+                ));
+                let cap = to_wide("安装番茄小说（本地兜底）");
+                // MB_YESNO (0x04) | MB_ICONWARNING (0x30) -> IDYES == 6
+                let ans = unsafe { MessageBoxW(hwnd_raw as HWND, prompt.as_ptr(), cap.as_ptr(), 0x34) };
+                if ans == 6 {
+                    if let Some(apk) = pick_apk_file_dialog(hwnd_raw as HWND) {
+                        if let Err(err) = install_manual(&engine, &apk) {
+                            engine.log(format!("✗ 安装番茄小说失败: {}", err));
+                        }
+                    }
+                }
+            }
         }
     });
 }

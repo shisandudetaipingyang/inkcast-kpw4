@@ -174,6 +174,19 @@ fn cleanup(ctx: &Context, req: Request) -> io::Result<String> {
     }
 }
 
+pub fn spawn_gui_uninstall(purge_data: bool) -> io::Result<()> {
+    let exe = std::env::current_exe()?;
+    let pid = std::process::id().to_string();
+    let mut cmd = Command::new(exe);
+    cmd.creation_flags(CREATE_NO_WINDOW);
+    cmd.arg("--uninstall").arg("--wait-pid").arg(pid);
+    if purge_data {
+        cmd.arg("--purge-data");
+    }
+    cmd.spawn()?;
+    Ok(())
+}
+
 pub fn run_uninstall_cli(request: Request) -> i32 {
     match Context::new().and_then(|ctx| cleanup(&ctx, request)) {
         Ok(report) => {

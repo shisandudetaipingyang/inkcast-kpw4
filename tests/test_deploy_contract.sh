@@ -313,4 +313,14 @@ if [[ "$(uname -s)" == Linux ]] && command -v pwsh >/dev/null 2>&1; then
 fi
 bash "$ROOT/tests/test_windows_bundle.sh"
 
+# 12. Shared cross-platform UI model & Windows uninstall UI wiring
+require_file "$ROOT/server-app/src/ui_model.rs"
+require_text "$ROOT/server-app/src/ui_model.rs" 'format_download_progress'
+require_text "$ROOT/server-app/src/ui_model.rs" 'compute_primary_view'
+require_text "$ROOT/server-app/src/main.rs" 'ui_model::compute_primary_view'
+require_text "$ROOT/server-app/src/win32_ui.rs" 'compute_primary_view'
+require_text "$ROOT/server-app/src/win32_ui.rs" 'ID_BTN_UNINSTALL'
+require_text "$ROOT/server-app/src/win32_ui.rs" 'spawn_gui_uninstall'
+require_text "$ROOT/server-app/src/win32_ui.rs" 'install_fanqie_auto_with_fallback_async'
+
 echo "REDROID_DEPLOY_CONTRACT_OK"
