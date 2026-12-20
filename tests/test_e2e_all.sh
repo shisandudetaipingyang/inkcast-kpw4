@@ -22,10 +22,9 @@ make clean && make all
 
 echo "=== [3/5] KUAL & Deploy Shell Syntax Audit ==="
 sh -n "$ROOT/client-kpw4/kual/bin/start-inkcast.sh"
-bash -n "$ROOT/deploy/fanqie-setup.sh"
-bash -n "$ROOT/deploy/start-redroid-sim.sh"
-bash -n "$ROOT/deploy/setup-host.sh"
-bash -n "$ROOT/deploy/stage-houdini.sh"
+for script in "$ROOT"/deploy/*.sh "$ROOT"/deploy/lib/*.sh; do
+    bash -n "$script"
+done
 bash "$ROOT/tests/test_deploy_contract.sh"
 echo "SHELL_SYNTAX_OK"
 

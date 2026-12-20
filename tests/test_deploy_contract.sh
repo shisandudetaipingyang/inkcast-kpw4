@@ -1,19 +1,36 @@
 #!/usr/bin/env bash
-# Static contract checks for the Redroid one-command deployment paths.
-# These checks deliberately avoid Docker, ADB, and WSL so they run in CI.
+# Static & behavioral contract checks for the InkCast Redroid deployment paths.
+# These checks deliberately avoid real Docker, ADB devices, and WSL so they run offline in CI.
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
+REDROID_CLI="$ROOT/deploy/redroid.sh"
+LIB_COMMON="$ROOT/deploy/lib/common.sh"
+LIB_HOST="$ROOT/deploy/lib/host.sh"
+LIB_CONTAINER="$ROOT/deploy/lib/container.sh"
+LIB_DOWNLOAD="$ROOT/deploy/lib/download.sh"
+LIB_TUNE="$ROOT/deploy/lib/tune.sh"
+LIB_ANDROID="$ROOT/deploy/lib/android.sh"
 START="$ROOT/deploy/start-redroid-sim.sh"
 DOWNLOAD="$ROOT/deploy/download-fanqie.sh"
 ONE_CLICK="$ROOT/deploy/one-click.sh"
 COMPOSE="$ROOT/deploy/docker-compose.redroid.yml"
 HOST_SETUP="$ROOT/deploy/setup-host.sh"
+STAGE_HOUDINI="$ROOT/deploy/stage-houdini.sh"
+DEBLOAT="$ROOT/deploy/debloat-redroid.sh"
+FANQIE_SETUP="$ROOT/deploy/fanqie-setup.sh"
 WINDOWS_DEPLOY="$ROOT/server-app/src/win_deploy.rs"
 
 require_file() {
     [ -f "$1" ] || {
         echo "FAIL: missing deployment file: $1" >&2
+        exit 1
+    }
+}
+
+require_exec() {
+    [ -x "$1" ] || {
+        echo "FAIL: deployment script not executable: $1" >&2
         exit 1
     }
 }
@@ -26,45 +43,172 @@ require_text() {
     }
 }
 
-for file in "$START" "$DOWNLOAD" "$ONE_CLICK" "$COMPOSE" "$HOST_SETUP" "$WINDOWS_DEPLOY"; do
+# 1. Per-file Shell syntax check across all deploy/tools/tests scripts
+for script in "$ROOT"/deploy/*.sh "$ROOT"/deploy/lib/*.sh "$ROOT"/tools/*.sh "$ROOT"/tests/*.sh; do
+    bash -n "$script"
+done
+
+for file in \
+    "$REDROID_CLI" "$LIB_COMMON" "$LIB_HOST" "$LIB_CONTAINER" \
+    "$LIB_DOWNLOAD" "$LIB_TUNE" "$LIB_ANDROID" \
+    "$START" "$DOWNLOAD" "$ONE_CLICK" "$COMPOSE" "$HOST_SETUP" \
+    "$STAGE_HOUDINI" "$DEBLOAT" "$FANQIE_SETUP" "$WINDOWS_DEPLOY"; do
     require_file "$file"
 done
 
-# The Linux one-command path must provision and start Redroid itself.
-require_text "$ONE_CLICK" 'setup-host.sh'
-require_text "$ONE_CLICK" 'start-redroid-sim.sh'
-require_text "$ONE_CLICK" '--skip-host-setup'
-require_text "$START" 'stage-houdini.sh'
-require_text "$START" 'docker compose -f "$ROOT/deploy/docker-compose.redroid.yml" up -d'
-require_text "$START" 'adb connect "$ADB_SERIAL"'
-require_text "$START" '--token-stdin'
-require_text "$START" '--agent-listen "127.0.0.1:${AGENT_PORT}"'
-require_text "$START" 'download-fanqie.sh'
-require_text "$START" 'official site'
-require_text "$DOWNLOAD" 'https://www.changdunovel.com/'
-require_text "$DOWNLOAD" 'fqnovel.ugurl.cn/ncX3'
-require_text "$DOWNLOAD" 'ugapk.cn'
-require_text "$DOWNLOAD" 'allowed_host'
-require_text "$DOWNLOAD" 'os.replace(tmp, out)'
+for wrapper in "$REDROID_CLI" "$ONE_CLICK" "$START" "$HOST_SETUP" "$STAGE_HOUDINI" "$DOWNLOAD" "$DEBLOAT" "$FANQIE_SETUP"; do
+    require_exec "$wrapper"
+done
 
-# The compose file must define the Redroid service and persistent Android data.
+# 2. Legacy 7 entry points must forward cleanly to unified deploy/redroid.sh
+require_text "$ONE_CLICK" 'redroid.sh" up --compat-mode one-click'
+require_text "$START" 'redroid.sh" up --compat-mode start-redroid-sim'
+require_text "$HOST_SETUP" 'redroid.sh" host-setup'
+require_text "$STAGE_HOUDINI" 'redroid.sh" houdini'
+require_text "$DOWNLOAD" 'redroid.sh" download-fanqie'
+require_text "$DEBLOAT" 'redroid.sh" debloat'
+require_text "$FANQIE_SETUP" 'redroid.sh" fanqie-setup'
+
+# 3. Modular Linux Redroid implementation contracts
+require_text "$LIB_ANDROID" '--skip-host-setup'
+require_text "$LIB_ANDROID" '--token-stdin'
+require_text "$LIB_ANDROID" '--agent-listen "127.0.0.1:${agent_port}"'
+require_text "$LIB_ANDROID" 'adb connect "$adb_serial"'
+require_text "$LIB_ANDROID" 'cmd_download_fanqie'
+require_text "$LIB_ANDROID" 'official site'
+require_text "$LIB_CONTAINER" 'cmd_houdini'
+require_text "$LIB_CONTAINER" 'docker-compose.redroid.yml" up -d'
+require_text "$LIB_DOWNLOAD" 'deploy/config/fanqie-domains.txt'
+require_text "$LIB_DOWNLOAD" 'https://www.changdunovel.com/'
+require_text "$LIB_DOWNLOAD" 'fqnovel.ugurl.cn/ncX3'
+require_text "$LIB_DOWNLOAD" 'allowed_host'
+require_text "$LIB_DOWNLOAD" 'os.replace(tmp, out)'
+require_text "$LIB_HOST" 'docker-compose-v2'
+require_text "$LIB_HOST" 'adb'
+require_text "$LIB_HOST" 'binder_linux'
+require_text "$LIB_HOST" 'net.ipv4.ip_forward=1'
+require_text "$LIB_TUNE" 'deploy/config/redroid-debloat.txt'
+require_text "$LIB_TUNE" 'cached_apps_freezer enabled'
+
+# 4. Compose file contracts
 require_text "$COMPOSE" 'redroid-fanqie:'
 require_text "$COMPOSE" 'privileged: true'
 require_text "$COMPOSE" 'redroid_data:/data'
 require_text "$COMPOSE" '5550:5555'
-
-# Host setup is the documented prerequisite for binder-backed Redroid.
-require_text "$HOST_SETUP" 'docker-compose-v2'
-require_text "$HOST_SETUP" 'adb'
-require_text "$HOST_SETUP" 'binder_linux'
-require_text "$HOST_SETUP" 'net.ipv4.ip_forward=1'
-require_text "$ROOT/deploy/debloat-redroid.sh" 'com.android.documentsui'
-require_text "$ROOT/deploy/debloat-redroid.sh" 'com.android.providers.downloads.ui'
-require_text "$ROOT/deploy/debloat-redroid.sh" 'cached_apps_freezer enabled'
 require_text "$COMPOSE" 'androidboot.redroid_fps=12'
 require_text "$COMPOSE" 'dalvik.vm.heapsize=384m'
 
-# Shared config single source of truth & build-time embedding contracts
+# 5. Behavioral compatibility tests for legacy Linux entry points (no real Docker/ADB needed)
+bash "$REDROID_CLI" --help >/dev/null
+bash "$ONE_CLICK" --help >/dev/null
+bash "$START" --help >/dev/null
+bash "$DEBLOAT" --help >/dev/null
+
+TMP_TEST_DIR="$(mktemp -d)"
+trap 'rm -rf "$TMP_TEST_DIR"' EXIT
+
+# 5a. download-fanqie.sh with missing argument exits 2
+set +e
+bash "$DOWNLOAD" >/dev/null 2>&1
+RC_DL_USAGE=$?
+set -e
+test "$RC_DL_USAGE" -eq 2 || {
+    echo "FAIL: download-fanqie.sh without args expected exit 2, got $RC_DL_USAGE" >&2
+    exit 1
+}
+
+# 5b. Missing base prerequisites (docker/adb) under INKCAST_SKIP_HOST_SETUP=1:
+#     one-click.sh -> exit 2; start-redroid-sim.sh -> exit 1
+BIN_BASE_MISSING="$TMP_TEST_DIR/bin-no-base"
+mkdir -p "$BIN_BASE_MISSING"
+for util in bash grep tr awk find dirname cat sed mktemp rm chmod head tail sort wc; do
+    p="$(command -v "$util" 2>/dev/null || true)"
+    [ -n "$p" ] && ln -sf "$p" "$BIN_BASE_MISSING/$util"
+done
+
+set +e
+PATH="$BIN_BASE_MISSING" INKCAST_SKIP_HOST_SETUP=1 bash "$ONE_CLICK" >/dev/null 2>&1
+RC_OC_BASE=$?
+PATH="$BIN_BASE_MISSING" INKCAST_SKIP_HOST_SETUP=1 bash "$START" >/dev/null 2>&1
+RC_ST_BASE=$?
+set -e
+test "$RC_OC_BASE" -eq 2 || {
+    echo "FAIL: one-click.sh missing docker/adb expected exit 2, got $RC_OC_BASE" >&2
+    exit 1
+}
+test "$RC_ST_BASE" -eq 1 || {
+    echo "FAIL: start-redroid-sim.sh missing docker/adb expected exit 1, got $RC_ST_BASE" >&2
+    exit 1
+}
+
+# 5c. Only missing javac (docker + adb + binder available) under INKCAST_SKIP_HOST_SETUP=1:
+#     BOTH one-click.sh and start-redroid-sim.sh -> exit 1
+if grep -qw binder /proc/filesystems 2>/dev/null || [ -e /dev/binder ] || [ -d /dev/binderfs ]; then
+    BIN_NO_JAVAC="$TMP_TEST_DIR/bin-no-javac"
+    mkdir -p "$BIN_NO_JAVAC"
+    for util in bash grep tr awk find dirname cat sed mktemp rm chmod head tail sort wc; do
+        p="$(command -v "$util" 2>/dev/null || true)"
+        [ -n "$p" ] && ln -sf "$p" "$BIN_NO_JAVAC/$util"
+    done
+    cat >"$BIN_NO_JAVAC/docker" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    cat >"$BIN_NO_JAVAC/adb" <<'EOF'
+#!/usr/bin/env bash
+exit 0
+EOF
+    chmod +x "$BIN_NO_JAVAC/docker" "$BIN_NO_JAVAC/adb"
+    set +e
+    PATH="$BIN_NO_JAVAC" INKCAST_SKIP_HOST_SETUP=1 ANDROID_JAR="/nonexistent/android.jar" bash "$ONE_CLICK" >/dev/null 2>&1
+    RC_OC_JAVAC=$?
+    PATH="$BIN_NO_JAVAC" INKCAST_SKIP_HOST_SETUP=1 ANDROID_JAR="/nonexistent/android.jar" bash "$START" >/dev/null 2>&1
+    RC_ST_JAVAC=$?
+    set -e
+    test "$RC_OC_JAVAC" -eq 1 || {
+        echo "FAIL: one-click.sh missing only javac expected exit 1, got $RC_OC_JAVAC" >&2
+        exit 1
+    }
+    test "$RC_ST_JAVAC" -eq 1 || {
+        echo "FAIL: start-redroid-sim.sh missing only javac expected exit 1, got $RC_ST_JAVAC" >&2
+        exit 1
+    }
+fi
+
+# 5d. debloat-redroid.sh supports both `[serial] --restore` and `--restore [serial]`,
+#     and fanqie-setup.sh fails closed on unexpected ADB UID (exit 3)
+BIN_MOCK_ADB="$TMP_TEST_DIR/bin-mock-adb"
+mkdir -p "$BIN_MOCK_ADB"
+ADB_LOG="$TMP_TEST_DIR/adb.log"
+cat >"$BIN_MOCK_ADB/adb" <<EOF
+#!/usr/bin/env bash
+printf '%s\n' "\$*" >>"$ADB_LOG"
+case "\$*" in
+    *"get-state"*) echo "device" ;;
+    *"getprop ro.build.version.sdk"*) echo "31" ;;
+    *"id -u"*) echo "\${MOCK_ADB_UID:-0}" ;;
+    *) exit 0 ;;
+esac
+EOF
+chmod +x "$BIN_MOCK_ADB/adb"
+
+OUT_R1="$(PATH="$BIN_MOCK_ADB:$PATH" bash "$DEBLOAT" 127.0.0.1:5550 --restore)"
+echo "$OUT_R1" | grep -Fq "REDROID_RESTORE_OK" || { echo "FAIL: debloat [serial] --restore failed" >&2; exit 1; }
+OUT_R2="$(PATH="$BIN_MOCK_ADB:$PATH" bash "$DEBLOAT" --restore 127.0.0.1:5555)"
+echo "$OUT_R2" | grep -Fq "REDROID_RESTORE_OK" || { echo "FAIL: debloat --restore [serial] failed" >&2; exit 1; }
+grep -Fq -- "-s 127.0.0.1:5555" "$ADB_LOG" || { echo "FAIL: debloat --restore did not preserve serial" >&2; exit 1; }
+grep -Fq -- "pm enable --user 0 com.android.bluetooth" "$ADB_LOG" || { echo "FAIL: debloat did not read deploy/config/redroid-debloat.txt" >&2; exit 1; }
+
+set +e
+PATH="$BIN_MOCK_ADB:$PATH" MOCK_ADB_UID=10000 bash "$FANQIE_SETUP" 127.0.0.1:5550 >/dev/null 2>&1
+RC_UID_FAIL=$?
+set -e
+test "$RC_UID_FAIL" -eq 3 || {
+    echo "FAIL: fanqie-setup.sh unexpected UID expected exit 3, got $RC_UID_FAIL" >&2
+    exit 1
+}
+
+# 6. Shared config single source of truth & build-time embedding contracts
 DEBLOAT_CFG="$ROOT/deploy/config/redroid-debloat.txt"
 DOMAIN_CFG="$ROOT/deploy/config/fanqie-domains.txt"
 UNINSTALL_ELEV="$ROOT/deploy/windows/uninstall-elevated.ps1"
@@ -85,7 +229,7 @@ require_text "$ROOT/server-app/src/engine.rs" 'EMBEDDED_DEBLOAT_PKGS'
 require_text "$ROOT/server-app/src/engine.rs" 'EMBEDDED_FANQIE_DOMAINS'
 require_text "$WINDOWS_DEPLOY" 'fanqie_allowed_domain_regex'
 
-# PowerShell scripts must carry UTF-8 BOM for Windows PowerShell 5.1 compatibility
+# 7. PowerShell scripts must carry UTF-8 BOM for Windows PowerShell 5.1 compatibility
 python3 - "$ROOT" <<'PY'
 import os, sys
 root = sys.argv[1]
@@ -99,7 +243,7 @@ for rel in [
     assert head == b"\xef\xbb\xbf", f"FAIL: missing UTF-8 BOM in {rel}: {head!r}"
 PY
 
-# Prebuild & Windows bundle release fail-closed contracts
+# 8. Prebuild & Windows bundle release fail-closed contracts
 require_text "$ROOT/tools/prebuild.sh" '--require-windows'
 require_text "$ROOT/tools/prebuild.sh" 'Windows cross-toolchain missing'
 if grep -Fq 'H_APP=' "$ROOT/tools/prebuild.sh"; then
@@ -111,7 +255,7 @@ require_text "$ROOT/tools/build-windows-bundle.sh" 'inkcast-wsl-rootfs.sha256'
 require_text "$ROOT/tools/build-windows-bundle.sh" 'runtime-version.json'
 require_text "$ROOT/tools/build-windows-bundle.sh" 'uninstall-elevated.ps1'
 
-# The Windows desktop one-click path must import and boot its Redroid WSL distro.
+# 9. The Windows desktop one-click path contracts
 require_text "$WINDOWS_DEPLOY" 'WSL_DISTRO_NAME: &str = "InkCast-Redroid"'
 require_text "$WINDOWS_DEPLOY" 'inkcast-wsl-rootfs.tar.gz'
 require_text "$WINDOWS_DEPLOY" 'ensure_wsl_redroid_awake(engine)'
@@ -130,7 +274,7 @@ require_text "$ROOT/tools/build-windows-bundle.sh" 'AdbWinUsbApi.dll'
 require_text "$ROOT/deploy/windows/setup-elevated.ps1" 'Windows 10 2004'
 require_text "$ROOT/deploy/windows/setup-elevated.ps1" 'wsl.exe'
 
-# Kindle USB synchronization must carry the current server-embedded client bundle.
+# 10. Kindle USB synchronization must carry the current server-embedded client bundle.
 require_text "$ROOT/server-app/src/kindle_usb.rs" 'embedded_bundle_version'
 require_text "$ROOT/server-app/src/kindle_usb.rs" 'ext.join("VERSION")'
 require_text "$ROOT/server-app/src/engine.rs" 'usb_sync_inflight'
