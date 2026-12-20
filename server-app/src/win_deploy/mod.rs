@@ -2,6 +2,7 @@
 mod apk;
 mod download;
 mod runtime;
+pub mod uninstall;
 mod wsl;
 use crate::deploy_core::state::DeploymentState;
 use crate::deploy_core::{
@@ -274,7 +275,7 @@ fn elevated(hwnd: HWND, script: &str, args: &str) -> io::Result<u32> {
     if ok == 0 || sei.h_process.is_null() {
         return Err(io::Error::new(
             io::ErrorKind::PermissionDenied,
-            "已取消管理员授权，无法自动开启 WSL2 和配置防火墙",
+            "未获得管理员授权，无法更新共享资源",
         ));
     }
 

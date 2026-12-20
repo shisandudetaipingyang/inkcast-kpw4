@@ -15,8 +15,7 @@ set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 CACHE="$ROOT/.prebuild-cache/win-bundle"
-OUT="$ROOT/dist/InkCast-Windows-Offline"
-RT="$OUT/runtime"
+FINAL="$ROOT/dist/InkCast-Windows-Offline"
 REDROID_IMAGE="${REDROID_IMAGE:-inkcast-redroid:12.0.0-houdini}"
 RUNTIME_CONFIG_VERSION=2
 SKIP_KERNEL=0
@@ -27,7 +26,23 @@ for arg in "$@"; do
     esac
 done
 
-mkdir -p "$CACHE" "$RT"
+mkdir -p "$CACHE" "$ROOT/dist"
+exec 9>"$CACHE/bundle.lock"
+flock -n 9 || { echo "ERR: another Windows bundle build is running" >&2; exit 1; }
+OUT="$(mktemp -d "$ROOT/dist/.InkCast-Windows-Offline.staging.XXXXXXXX")"
+RT="$OUT/runtime"
+CID=""
+cleanup_inkcast_bundle() {
+    if [ -n "$CID" ]; then
+        docker rm -f "$CID" >/dev/null 2>&1 || true
+    fi
+    # After publication this path holds the previous bundle.
+    if [ -d "$OUT" ]; then
+        rm -r -- "$OUT" || echo "WARN: leftover staging directory $OUT" >&2
+    fi
+}
+trap cleanup_inkcast_bundle EXIT
+mkdir "$RT"
 
 if [ ! -f "$ROOT/deploy/apks/ADBKeyboard.apk" ]; then
     echo "ERR: missing deploy/apks/ADBKeyboard.apk" >&2
@@ -278,10 +293,9 @@ EOF
 
     echo "  Exporting Redroid 12 + libhoudini rootfs from local Docker image ($REDROID_IMAGE)..."
     CID="$(docker create "$REDROID_IMAGE" /init)"
-    trap 'docker rm -f "$CID" >/dev/null 2>&1 || true' EXIT
     docker export "$CID" -o "$CACHE/redroid-fs.tar"
     docker rm -f "$CID" >/dev/null 2>&1 || true
-    trap - EXIT
+    CID=""
 
     echo "  Merging Alpine WSL2 base + Redroid OCI bundle into compressed inkcast-wsl-rootfs.tar.gz..."
     docker run --rm -v "$CACHE:/out" alpine:3.20 /bin/sh -euxc '
@@ -359,7 +373,6 @@ else
     echo "  WARN: bzImage-wsl2-binderfs skipped (--skip-kernel)"
 fi
 
-echo "=== [5/5] Bundle Summary ==="
-ls -lh "$OUT" "$RT"
-du -sh "$OUT"
-echo "INKCAST_WINDOWS_BUNDLE_OK dir=$OUT"
+echo "=== [5/5] Verify and publish the Windows bundle ==="
+python3 "$ROOT/tools/verify-windows-bundle.py" "$OUT" "$FINAL" "$SKIP_KERNEL"
+echo "INKCAST_WINDOWS_BUNDLE_OK dir=$FINAL"

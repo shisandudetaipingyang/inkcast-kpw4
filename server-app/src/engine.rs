@@ -1130,7 +1130,7 @@ impl ServerEngine {
                 .args(["-s", &serial_owned, "shell", "pkill -f '[I]nkcastAgent' >/dev/null 2>&1 || true"])
                 .output();
             #[cfg(target_os = "windows")]
-            if self.is_redroid.load(Ordering::Relaxed) {
+            if !self.cfg.adb_serial_explicit && self.is_redroid.load(Ordering::Relaxed) {
                 if let Err(e) = crate::win_deploy::stop_wsl_redroid_graceful() { self.log(format!("未停止 WSL: {e}")); }
             }
             return Err(io::Error::new(io::ErrorKind::Interrupted, "启动已取消"));
@@ -1211,7 +1211,7 @@ impl ServerEngine {
             // On Windows, stop our isolated WSL2 Redroid container on service stop/app close
             // so 100% of vmmemWSL / Redroid RAM & CPU is immediately returned to Windows!
             #[cfg(target_os = "windows")]
-            if _stop_distro && self.is_redroid.load(Ordering::Relaxed) {
+            if _stop_distro && !self.cfg.adb_serial_explicit && self.is_redroid.load(Ordering::Relaxed) {
                 self.log("正在休眠释放内置 WSL2 安卓内存...");
                 if let Err(e) = crate::win_deploy::stop_wsl_redroid_graceful() { self.log(format!("未停止 WSL: {e}")); }
             }

@@ -33,7 +33,20 @@ fn offline_version(dir: &Path) -> io::Result<String> {
 
 pub(super) fn stop_local_adb(ctx: &Context) -> io::Result<()> {
     let path = normal(&ctx.dir).join("runtime").join("adb.exe");
-    ps(&format!("Get-Process -Name adb -ErrorAction SilentlyContinue | Where-Object {{ $_.Path -eq {} }} | Stop-Process -Force",ps_quote(&path.to_string_lossy())))?;
+    let exe = ps_quote(&path.to_string_lossy());
+    ps(&format!(
+        r#"
+        $sid=[Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        foreach ($p in @(Get-Process -Name adb -ErrorAction SilentlyContinue)) {{
+            if ($p.Path -ne {exe}) {{ continue }}
+            $proc=Get-CimInstance Win32_Process -Filter ("ProcessId=" + $p.Id)
+            if ($proc -and (Invoke-CimMethod -InputObject $proc -MethodName GetOwnerSid).Sid -eq $sid) {{
+                $p.Kill()
+                if (!$p.WaitForExit(5000)) {{ throw 'ADB exit timeout' }}
+            }}
+        }}
+        "#,
+    ))?;
     Ok(())
 }
 

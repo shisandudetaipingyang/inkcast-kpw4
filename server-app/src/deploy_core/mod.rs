@@ -5,6 +5,7 @@ pub mod lock;
 pub mod ownership;
 pub mod state;
 pub mod txn;
+pub mod uninstall;
 
 #[cfg(test)]
 pub(crate) fn sandbox() -> std::path::PathBuf {

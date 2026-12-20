@@ -28,6 +28,23 @@ fn parse_cli() -> (EngineConfig, bool, bool) {
     let mut headless = false;
     let mut resume_deploy = false;
     let args: Vec<String> = std::env::args().collect();
+    match deploy_core::uninstall::Request::parse(&args[1..]) {
+        Ok(None) => {}
+        Ok(Some(request)) => {
+            #[cfg(windows)]
+            std::process::exit(win_deploy::uninstall::run_uninstall_cli(request));
+            #[cfg(not(windows))]
+            {
+                let _ = request;
+                eprintln!("--uninstall 仅适用于 Windows 部署");
+                std::process::exit(2);
+            }
+        }
+        Err(e) => {
+            eprintln!("{e}");
+            std::process::exit(2);
+        }
+    }
     let mut i = 1usize;
     while i < args.len() {
         match args[i].as_str() {

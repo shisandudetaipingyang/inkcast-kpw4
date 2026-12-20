@@ -1,113 +1,63 @@
-﻿﻿param(
-    [Parameter(Mandatory = $true)][string]$TargetUserSid,
-    [Parameter(Mandatory = $false)][string]$ProgramDataDir = "",
-    [Parameter(Mandatory = $false)][switch]$NonInteractive
+﻿param(
+    [Parameter(Mandatory)][ValidatePattern('^S-1-[0-9-]+$')][string]$TargetUserSid
 )
-
-$ErrorActionPreference = "Stop"
-
-if (-not $ProgramDataDir) {
-    $ProgramDataDir = Join-Path $env:ProgramData "InkCast"
+$ErrorActionPreference = 'Stop'
+$root = Join-Path ([Environment]::GetFolderPath('CommonApplicationData')) 'InkCast'
+$statePath = Join-Path $root 'machine-state.json'
+$kernel = Join-Path $root 'bzImage-wsl2-binderfs'
+$lockPath = Join-Path $root 'machine-op.lock'
+$errors = New-Object 'System.Collections.Generic.List[string]'
+function Save-Record($record) {
+    $temp = Join-Path $root ([IO.Path]::GetRandomFileName())
+    [IO.File]::WriteAllText($temp, ($record | ConvertTo-Json -Depth 4), [Text.UTF8Encoding]::new($false))
+    [IO.File]::Replace($temp,$statePath,[NullString]::Value)
 }
-$lockPath = Join-Path $ProgramDataDir "machine-op.lock"
-$statePath = Join-Path $ProgramDataDir "machine-state.json"
-$kernelPath = Join-Path $ProgramDataDir "bzImage-wsl2-binderfs"
-$ruleNames = @("InkCast-TCP-8766", "InkCast-UDP-8767", "InkCast-App")
-
-$errors = New-Object System.Collections.Generic.List[string]
-$lockStream = $null
-
+foreach ($path in $root,$lockPath,$statePath,$kernel) {
+    if ((Test-Path -LiteralPath $path) -and ((Get-Item -LiteralPath $path -Force).Attributes -band [IO.FileAttributes]::ReparsePoint)) {
+        throw "拒绝重定向路径 $path"
+    }
+}
+if (!(Test-Path -LiteralPath $root)) { throw '缺少机器状态目录，保留共享资源，请修复记录' }
+$lock = [IO.File]::Open($lockPath,'OpenOrCreate','ReadWrite','None')
+$record = $null
 try {
-    if (-not (Test-Path -LiteralPath $ProgramDataDir)) {
-        exit 0
+    if (!(Test-Path -LiteralPath $statePath)) { throw '找不到机器登记文件，保留共享资源，请修复记录' }
+    $old = Get-Content -Raw -Encoding UTF8 -LiteralPath $statePath | ConvertFrom-Json
+    if ($old.schema_version -ne 1 -or $old.registered_sids -isnot [array] -or
+        $old.needs_repair -isnot [bool] -or $old.needs_repair -or
+        @($old.registered_sids | Where-Object { $_ -notmatch '^S-1-[0-9-]+$' }).Count) {
+        throw '机器状态异常，保留共享资源，请先修复记录'
     }
-    $lockStream = [System.IO.File]::Open(
-        $lockPath,
-        [System.IO.FileMode]::OpenOrCreate,
-        [System.IO.FileAccess]::ReadWrite,
-        [System.IO.FileShare]::None
-    )
-
-    if (-not (Test-Path -LiteralPath $statePath)) {
-        Write-Warning "缺少机器共享状态文件 ($statePath)；为避免影响其他用户，已保留共享内核与防火墙规则。"
-        exit 0
-    }
-
-    $state = $null
-    try {
-        $raw = Get-Content -LiteralPath $statePath -Raw -Encoding UTF8
-        $state = $raw | ConvertFrom-Json
-    } catch {
-        Write-Warning "机器共享状态文件损坏 ($statePath)；为避免影响其他用户，已保留共享内核与防火墙规则，请修复后重试。"
-        exit 2
-    }
-
-    if ($null -eq $state -or $null -eq $state.registered_sids) {
-        Write-Warning "机器共享状态缺少 registered_sids 字段；已保留共享内核与防火墙规则。"
-        exit 2
-    }
-
-    $remaining = @()
-    foreach ($sid in @($state.registered_sids)) {
-        if ($sid -and ($sid.ToString().Trim() -ne $TargetUserSid.Trim())) {
-            $remaining += $sid.ToString().Trim()
+    if ($old.registered_sids -contains $TargetUserSid) {
+        $remaining = @($old.registered_sids | Where-Object { $_ -ne $TargetUserSid } | Sort-Object -Unique)
+        $record = [ordered]@{
+            schema_version = 1
+            registered_sids = @($old.registered_sids)
+            needs_repair = $true
+            last_error = '卸载中断，需修复机器记录'
         }
-    }
-    $remaining = @($remaining | Select-Object -Unique)
-
-    $shouldCleanShared = ($remaining.Count -eq 0)
-    $stateObj = [ordered]@{
-        schema_version  = 1
-        registered_sids = $remaining
-        needs_repair    = $false
-        last_error      = $null
-    }
-
-    if ($shouldCleanShared) {
-        foreach ($name in $ruleNames) {
-            try {
-                $existing = Get-NetFirewallRule -DisplayName $name -ErrorAction SilentlyContinue
-                if ($existing) {
-                    Remove-NetFirewallRule -DisplayName $name -ErrorAction Stop
-                }
-            } catch {
-                $errors.Add("移除防火墙规则 ${name} 失败: $($_.Exception.Message)")
+        Save-Record $record
+        if ($remaining.Count -eq 0) {
+            foreach ($name in 'InkCast-TCP-8766','InkCast-UDP-8767') {
+                try {
+                    Get-NetFirewallRule -ErrorAction Stop | Where-Object { $_.Name -eq $name } | Remove-NetFirewallRule -ErrorAction Stop
+                } catch { $errors.Add("$name " + $_.Exception.Message) }
             }
+            try { [IO.File]::Delete($kernel) }
+            catch { $errors.Add("内核清理失败 " + $_.Exception.Message) }
         }
-        if (Test-Path -LiteralPath $kernelPath) {
-            try {
-                Remove-Item -LiteralPath $kernelPath -Force -ErrorAction Stop
-            } catch {
-                $errors.Add("移除共享内核 ${kernelPath} 失败: $($_.Exception.Message)")
-            }
-        }
+        if ($errors.Count -gt 0) { throw ($errors -join ' / ') }
+        $record.registered_sids = $remaining
+        $record.needs_repair = $false
+        $record.last_error = $null
+        Save-Record $record
     }
-
-    if ($errors.Count -gt 0) {
-        $stateObj.needs_repair = $true
-        $stateObj.last_error = ($errors -join "; ")
-    }
-
-    $utf8NoBom = New-Object System.Text.UTF8Encoding($false)
-    $json = $stateObj | ConvertTo-Json -Depth 4
-    $tmpPath = "$statePath.tmp"
-    [System.IO.File]::WriteAllText($tmpPath, $json + "`r`n", $utf8NoBom)
-    Move-Item -LiteralPath $tmpPath -Destination $statePath -Force
 } catch {
-    $errors.Add($_.Exception.Message)
-} finally {
-    if ($null -ne $lockStream) {
-        $lockStream.Dispose()
+    if ($null -ne $record) {
+        $record.needs_repair = $true
+        $record.last_error = $_.Exception.Message
+        Save-Record $record
     }
-}
-
-if ($errors.Count -gt 0) {
-    foreach ($e in $errors) {
-        Write-Error $e
-    }
-    if (-not $NonInteractive) {
-        Read-Host "按回车键退出"
-    }
-    exit 1
-}
+    throw
+} finally { $lock.Dispose() }
 exit 0

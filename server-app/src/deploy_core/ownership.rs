@@ -64,3 +64,40 @@ fn legacy_needs_matching_layout_path_and_sid() {
     assert!(!legacy_allowed("a", "a", &path.join("other"), &old, true));
     std::fs::remove_dir(path).unwrap();
 }
+
+#[test]
+fn uninstall_requires_matching_user_distro_path_and_marker() {
+    use super::state;
+    let dir = super::sandbox();
+    let path = dir.join("data");
+    let marker = state::random_id().unwrap();
+    let record = dir.join("install-state.json");
+    let original = InstallState {
+        schema_version: 1,
+        owner_sid: "A".into(),
+        instance_id: marker.clone(),
+        app_version: "1".into(),
+        install_dir: dir.clone(),
+        wsl_distro: DISTRO.into(),
+        wsl_data_dir: path.clone(),
+        kernel_path: dir.join("kernel"),
+        firewall_rules: vec![],
+        wslconfig: Default::default(),
+        pending_resume: None,
+        last_commit: None,
+        registered: true,
+        provisioned: true,
+    };
+    state::save(&record, &original).unwrap();
+    let mut s = state::read::<InstallState>(&record).unwrap().unwrap();
+    assert!(owned(&s, "A", &path, &marker));
+    assert!(!owned(&s, "B", &path, &marker));
+    assert!(!owned(&s, "A", &dir.join("other"), &marker));
+    assert!(!owned(&s, "A", &path, ""));
+    assert!(!owned(&s, "A", &path, "wrong"));
+    s.wsl_distro = "other".into();
+    assert!(!owned(&s, "A", &path, &marker));
+    std::fs::write(&record, b"{").unwrap();
+    assert!(state::read::<InstallState>(&record).is_err());
+    std::fs::remove_dir_all(dir).unwrap();
+}

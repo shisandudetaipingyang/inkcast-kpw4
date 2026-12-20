@@ -1,5 +1,8 @@
 @echo off
-chcp 65001 >nul
-cd /d "%~dp0"
-set "INKCAST_UNINSTALL=%~dp0runtime\uninstall.ps1"
-powershell -NoProfile -Command "Start-Process powershell -Verb RunAs -ArgumentList @('-NoProfile','-ExecutionPolicy','Bypass','-File',$env:INKCAST_UNINSTALL)"
+setlocal
+if not exist "%~dp0InkCast-Windows.exe" goto fallback
+start "" /wait "%~dp0InkCast-Windows.exe" --uninstall
+exit /b %errorlevel%
+:fallback
+powershell.exe -NoProfile -ExecutionPolicy Bypass -File "%~dp0runtime\uninstall.ps1"
+exit /b %errorlevel%

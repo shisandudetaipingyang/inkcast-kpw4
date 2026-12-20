@@ -295,4 +295,22 @@ require_text "$ROOT/server-app/src/kindle_usb.rs" 'embedded_bundle_version'
 require_text "$ROOT/server-app/src/kindle_usb.rs" 'ext.join("VERSION")'
 require_text "$ROOT/server-app/src/engine.rs" 'usb_sync_inflight'
 
+# 11. All uninstallation paths share user-side ownership checks.
+require_text "$WIN/uninstall.rs" "wsl::verify_owned"
+require_text "$WIN/uninstall.rs" "Decision::Purge"
+require_text "$UNINSTALL_ELEV" "machine-op.lock"
+require_text "$UNINSTALL_ELEV" "needs_repair"
+require_text "$ROOT/deploy/windows/卸载并还原环境.bat" "--uninstall"
+for flag in --uninstall --purge-data --wait-pid; do
+    require_text "$CORE/uninstall.rs" "$flag"
+done
+if grep -Eiq "wsl(\.exe)? +--(terminate|unregister)|-Verb +RunAs" "$ROOT/deploy/windows/uninstall.ps1" "$UNINSTALL_ELEV"; then
+    echo "FAIL: only the verified Rust user process may terminate the distro" >&2
+    exit 1
+fi
+if [[ "$(uname -s)" == Linux ]] && command -v pwsh >/dev/null 2>&1; then
+    pwsh -NoProfile -NonInteractive -File "$ROOT/tests/test_machine_state.ps1"
+fi
+bash "$ROOT/tests/test_windows_bundle.sh"
+
 echo "REDROID_DEPLOY_CONTRACT_OK"
