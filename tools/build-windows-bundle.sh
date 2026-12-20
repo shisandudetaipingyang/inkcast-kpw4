@@ -10,7 +10,7 @@
 #       fanqie.apk (optional, otherwise downloaded from the official site on first deployment)
 #       bzImage-wsl2-binderfs
 #       inkcast-wsl-rootfs.tar.gz   (Alpine + static runc + pre-baked Redroid 12 + libhoudini OCI bundle)
-#       setup-elevated.ps1, uninstall.ps1
+#       setup-elevated.ps1, uninstall-elevated.ps1, uninstall.ps1
 set -euo pipefail
 
 ROOT="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
@@ -18,6 +18,7 @@ CACHE="$ROOT/.prebuild-cache/win-bundle"
 OUT="$ROOT/dist/InkCast-Windows-Offline"
 RT="$OUT/runtime"
 REDROID_IMAGE="${REDROID_IMAGE:-inkcast-redroid:12.0.0-houdini}"
+RUNTIME_CONFIG_VERSION=2
 SKIP_KERNEL=0
 
 for arg in "$@"; do
@@ -42,9 +43,10 @@ else
 fi
 
 echo "=== [1/5] Ensuring Fresh Linux + Windows Binaries ==="
-bash "$ROOT/tools/prebuild.sh" --skip-android
+bash "$ROOT/tools/prebuild.sh" --skip-android --require-windows
 cp -f "$ROOT/dist/inkcast-server-windows.exe" "$OUT/InkCast-Windows.exe"
 cp -f "$ROOT/deploy/windows/setup-elevated.ps1" "$RT/setup-elevated.ps1"
+cp -f "$ROOT/deploy/windows/uninstall-elevated.ps1" "$RT/uninstall-elevated.ps1"
 cp -f "$ROOT/deploy/windows/uninstall.ps1" "$RT/uninstall.ps1"
 cp -f "$ROOT/deploy/windows/卸载并还原环境.bat" "$OUT/卸载并还原环境.bat"
 cp -f "$ROOT/deploy/windows/使用说明.txt" "$OUT/使用说明.txt"
@@ -75,11 +77,22 @@ ls -lh "$RT/adb.exe" "$RT/AdbWinApi.dll" "$RT/AdbWinUsbApi.dll"
 
 echo "=== [3/5] Building Minimal Alpine WSL2 + Static runc + Redroid 12 OCI Rootfs ==="
 ROOTFS_TAR="$CACHE/inkcast-wsl-rootfs.tar.gz"
+ROOTFS_FP_FILE="$CACHE/inkcast-wsl-rootfs.sha256"
+IMAGE_ID="$(docker image inspect --format '{{.Id}}' "$REDROID_IMAGE" 2>/dev/null || true)"
+SCRIPT_HASH="$(sha256sum "${BASH_SOURCE[0]}" | awk '{print $1}')"
+ROOTFS_FP="$(printf '%s|%s|v%s\n' "${IMAGE_ID:-missing}" "$SCRIPT_HASH" "$RUNTIME_CONFIG_VERSION" | sha256sum | awk '{print $1}')"
+NEED_ROOTFS_BUILD=0
 if [ ! -s "$ROOTFS_TAR" ]; then
-    docker image inspect "$REDROID_IMAGE" >/dev/null 2>&1 || {
+    NEED_ROOTFS_BUILD=1
+elif [ -n "$IMAGE_ID" ] && [ "$(cat "$ROOTFS_FP_FILE" 2>/dev/null || true)" != "$ROOTFS_FP" ]; then
+    echo "  Rootfs cache fingerprint changed (image/script/config_version); rebuilding inkcast-wsl-rootfs.tar.gz..."
+    NEED_ROOTFS_BUILD=1
+fi
+if [ "$NEED_ROOTFS_BUILD" -eq 1 ]; then
+    if [ -z "$IMAGE_ID" ]; then
         echo "ERR: Docker image $REDROID_IMAGE not found locally" >&2
         exit 1
-    }
+    fi
 
     STAGE="$CACHE/wsl-stage"
     rm -rf "$STAGE"
@@ -255,6 +268,11 @@ runc delete -f inkcast-redroid >/dev/null 2>&1 || true
 EOF
             chmod 0755 /wslroot/opt/inkcast/stop-redroid.sh
 
+            cat > /wslroot/opt/inkcast/runtime-version.json << "EOF"
+{"config_version":2}
+EOF
+            chmod 0644 /wslroot/opt/inkcast/runtime-version.json
+
             tar -C /wslroot -cf /out/wsl-base.tar .
         '
 
@@ -278,6 +296,7 @@ EOF
         mv -f /out/inkcast-wsl-rootfs.tar.gz.tmp /out/inkcast-wsl-rootfs.tar.gz
         rm -f /out/wsl-base.tar /out/redroid-fs.tar
     '
+    printf "%s\n" "$ROOTFS_FP" > "$ROOTFS_FP_FILE"
 fi
 cp -f "$ROOTFS_TAR" "$RT/inkcast-wsl-rootfs.tar.gz"
 ls -lh "$RT/inkcast-wsl-rootfs.tar.gz"

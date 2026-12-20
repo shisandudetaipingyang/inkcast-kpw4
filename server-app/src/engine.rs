@@ -35,7 +35,26 @@ impl Drop for ClientCountGuard {
 }
 
 pub const EMBEDDED_AGENT_JAR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inkcast-agent.jar"));
-pub const EMBEDDED_DEBLOAT_SH: &str = include_str!(concat!(env!("OUT_DIR"), "/debloat-redroid.sh"));
+pub const EMBEDDED_DEBLOAT_PKGS: &str = include_str!(concat!(env!("OUT_DIR"), "/redroid-debloat.txt"));
+#[cfg(any(target_os = "windows", test))]
+pub const EMBEDDED_FANQIE_DOMAINS: &str =
+    include_str!(concat!(env!("OUT_DIR"), "/fanqie-domains.txt"));
+
+pub fn parse_manifest_lines(raw: &str) -> Vec<&str> {
+    raw.lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .collect()
+}
+
+#[cfg(any(target_os = "windows", test))]
+pub fn fanqie_allowed_domain_regex() -> String {
+    let escaped: Vec<String> = parse_manifest_lines(EMBEDDED_FANQIE_DOMAINS)
+        .into_iter()
+        .map(|d| d.replace('.', "\\."))
+        .collect();
+    format!("(^|\\.)({})$", escaped.join("|"))
+}
 
 const MAX_LOG_LINES: usize = 120;
 
@@ -1239,67 +1258,12 @@ impl ServerEngine {
 }
 
 /// Pure-ADB native Redroid debloat & low-RAM runtime tuning (works on Linux & vanilla Windows with 0 bash dependency).
-/// Disables 54 unrelated AOSP apps/services, caps `max_cached_processes=4`, disables BT/Wi-Fi scan/Location,
-/// and trims caches -> saves ~350-450 MB RAM & eliminates idle Android background wakeups.
+/// Disables unrelated AOSP apps/services listed in `deploy/config/redroid-debloat.txt`, caps `max_cached_processes=4`,
+/// disables BT/Wi-Fi scan/Location, and trims caches -> saves ~350-450 MB RAM & eliminates idle Android background wakeups.
 fn debloat_redroid_native(serial: &str) -> io::Result<String> {
-    const PKGS: &[&str] = &[
-        "com.android.bluetooth",
-        "com.android.bluetoothmidiservice",
-        "com.android.companiondevicemanager",
-        "com.android.mtp",
-        "com.android.smspush",
-        "com.android.mms.service",
-        "com.android.simappdialog",
-        "com.android.contacts",
-        "com.android.providers.contacts",
-        "com.android.providers.blockednumber",
-        "com.android.calendar",
-        "com.android.providers.calendar",
-        "com.android.camera2",
-        "com.android.cameraextensions",
-        "com.android.music",
-        "com.android.musicfx",
-        "com.android.soundpicker",
-        "com.android.deskclock",
-        "com.android.quicksearchbox",
-        "com.android.launcher3",
-        "org.chromium.webview_shell",
-        "com.android.bips",
-        "com.android.printspooler",
-        "com.android.printservice.recommendation",
-        "com.android.dreams.basic",
-        "com.android.dreams.phototable",
-        "com.android.wallpaper.livepicker",
-        "com.android.wallpapercropper",
-        "com.android.wallpaperbackup",
-        "com.android.backupconfirm",
-        "com.android.localtransport",
-        "com.android.sharedstoragebackup",
-        "com.android.bookmarkprovider",
-        "com.android.dynsystem",
-        "com.android.egg",
-        "com.android.hotspot2.osulogin",
-        "com.android.captiveportallogin",
-        "com.android.managedprovisioning",
-        "com.android.onetimeinitializer",
-        "com.android.provision",
-        "com.android.settings.intelligence",
-        "com.android.statementservice",
-        "com.android.storagemanager",
-        "com.android.traceur",
-        "com.android.vpndialogs",
-        "com.android.emergency",
-        "com.android.stk",
-        "com.android.cellbroadcastreceiver",
-        "com.android.cellbroadcastservice",
-        "com.android.carrierconfig",
-        "com.android.carrierdefaultapp",
-        "com.android.ons",
-        "com.android.cts.ctsshim",
-        "com.android.cts.priv.ctsshim",
-    ];
+    let pkgs = parse_manifest_lines(EMBEDDED_DEBLOAT_PKGS);
     let mut sh = String::from("ENABLED=$(pm list packages -e); ");
-    for pkg in PKGS {
+    for pkg in pkgs {
         sh.push_str(&format!(
             "case \"$ENABLED\" in *\"package:{p}\"*) pm disable-user --user 0 {p} >/dev/null 2>&1 || true; am force-stop {p} >/dev/null 2>&1 || true ;; esac; ",
             p = pkg
@@ -1468,4 +1432,36 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
     let val = after.strip_prefix('"')?;
     let end = val.find('"')?;
     Some(val[..end].to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn embedded_debloat_manifest_parses_cleanly() {
+        let pkgs = parse_manifest_lines(EMBEDDED_DEBLOAT_PKGS);
+        assert!(pkgs.len() >= 50, "expected >= 50 debloat packages, got {}", pkgs.len());
+        assert!(pkgs.contains(&"com.android.bluetooth"));
+        assert!(pkgs.contains(&"com.android.cts.priv.ctsshim"));
+        // Protected reader packages must never be in the debloat list
+        assert!(!pkgs.contains(&"com.dragon.read"));
+        assert!(!pkgs.contains(&"com.android.documentsui"));
+        assert!(!pkgs.contains(&"com.android.providers.downloads.ui"));
+        assert!(pkgs.iter().all(|p| !p.starts_with('#') && !p.contains(' ')));
+    }
+
+    #[test]
+    fn embedded_fanqie_domains_manifest_parses_and_builds_regex() {
+        let domains = parse_manifest_lines(EMBEDDED_FANQIE_DOMAINS);
+        assert!(domains.contains(&"changdunovel.com"));
+        assert!(domains.contains(&"fanqienovel.com"));
+        assert!(domains.contains(&"ugurl.cn"));
+        assert!(domains.contains(&"ugapk.cn"));
+        let rx = fanqie_allowed_domain_regex();
+        assert!(rx.starts_with("(^|\\.)("));
+        assert!(rx.contains("fanqienovel\\.com"));
+        assert!(rx.contains("ugapk\\.cn"));
+        assert!(rx.ends_with(")$"));
+    }
 }

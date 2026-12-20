@@ -521,6 +521,7 @@ fn download_fanqie_apk_blocking(engine: &ServerEngine) -> io::Result<PathBuf> {
         .to_string()
         .replace('\\', "\\\\")
         .replace('\'', "''");
+    let domain_rx = crate::engine::fanqie_allowed_domain_regex();
     let ps_script = format!(
         "[Net.ServicePointManager]::SecurityProtocol=[Net.SecurityProtocolType]::Tls12; \
          $ProgressPreference='SilentlyContinue'; \
@@ -528,15 +529,13 @@ fn download_fanqie_apk_blocking(engine: &ServerEngine) -> io::Result<PathBuf> {
          $m=[regex]::Match($html, 'https://[^\"\\x27\\s<>]+\\.apk[^\"\\x27\\s<>]*'); \
          if ($m.Success) {{ $downloadUrl=$m.Value }} else {{ $downloadUrl='https://fqnovel.ugurl.cn/ncX3' }}; \
          $u=[System.Uri]$downloadUrl; $h=$u.Host.ToLowerInvariant(); \
-         if ($u.Scheme -ne 'https' -or -not ($h -match '(^|\\.)(changdunovel\\.com|fanqienovel\\.com|bytedance\\.com|byteimg\\.com|bytedtos\\.com|snssdk\\.com|toutiao\\.com|pstatp\\.com|bytecdn\\.cn|zjcdn\\.com|bytegoofy\\.com|ugurl\\.cn|ugapk\\.cn)$')) {{ exit 3 }}; \
-         $resp=Invoke-WebRequest -UseBasicParsing -Uri $downloadUrl -OutFile '{}' -TimeoutSec 180 -PassThru; \
+         if ($u.Scheme -ne 'https' -or -not ($h -match '{rx}')) {{ exit 3 }}; \
+         $resp=Invoke-WebRequest -UseBasicParsing -Uri $downloadUrl -OutFile '{dst}' -TimeoutSec 180 -PassThru; \
          $final=[System.Uri]$resp.BaseResponse.ResponseUri; $fh=$final.Host.ToLowerInvariant(); \
-         if ($final.Scheme -ne 'https' -or -not ($fh -match '(^|\\.)(changdunovel\\.com|fanqienovel\\.com|bytedance\\.com|byteimg\\.com|bytedtos\\.com|snssdk\\.com|toutiao\\.com|pstatp\\.com|bytecdn\\.cn|zjcdn\\.com|bytegoofy\\.com|ugurl\\.cn|ugapk\\.cn)$') -or -not $final.AbsolutePath.ToLowerInvariant().EndsWith('.apk')) {{ Remove-Item '{}' -Force -ErrorAction SilentlyContinue; exit 4 }}; \
-         if ((Get-Item '{}').Length -gt 536870912) {{ Remove-Item '{}' -Force -ErrorAction SilentlyContinue; exit 5 }}",
-        dst_ps.clone(),
-        dst_ps.clone(),
-        dst_ps.clone(),
-        dst_ps,
+         if ($final.Scheme -ne 'https' -or -not ($fh -match '{rx}') -or -not $final.AbsolutePath.ToLowerInvariant().EndsWith('.apk')) {{ Remove-Item '{dst}' -Force -ErrorAction SilentlyContinue; exit 4 }}; \
+         if ((Get-Item '{dst}').Length -gt 536870912) {{ Remove-Item '{dst}' -Force -ErrorAction SilentlyContinue; exit 5 }}",
+        rx = domain_rx,
+        dst = dst_ps,
     );
     let res = ps_cmd()
         .args(["-NoProfile", "-Command", &ps_script])

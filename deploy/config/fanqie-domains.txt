@@ -1,0 +1,15 @@
+# Single source of truth for allowed official Fanqie Novel HTTPS download domains.
+# Shared by Linux deploy/lib/download.sh and Windows server-app (via build.rs).
+changdunovel.com
+fanqienovel.com
+bytedance.com
+byteimg.com
+bytedtos.com
+snssdk.com
+toutiao.com
+pstatp.com
+bytecdn.cn
+zjcdn.com
+bytegoofy.com
+ugurl.cn
+ugapk.cn

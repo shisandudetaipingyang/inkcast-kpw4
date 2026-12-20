@@ -41,7 +41,11 @@ fn main() {
     let agent_src = root.join("android-agent/InkcastAgent.java");
     let agent_build_sh = root.join("android-agent/build.sh");
     let agent_jar = root.join("android-agent/build/inkcast-agent.jar");
-    let debloat_sh = root.join("deploy/debloat-redroid.sh");
+    let debloat_list = root.join("deploy/config/redroid-debloat.txt");
+    let fanqie_domains = root.join("deploy/config/fanqie-domains.txt");
+    let win_setup_ps1 = root.join("deploy/windows/setup-elevated.ps1");
+    let win_uninstall_elevated_ps1 = root.join("deploy/windows/uninstall-elevated.ps1");
+    let win_uninstall_ps1 = root.join("deploy/windows/uninstall.ps1");
 
     let kpw4_arm = root.join("client-kpw4/build/arm/inkcast-kpw4-arm");
     let kpw4_probe = root.join("client-kpw4/build/arm/kpw4-probe-arm");
@@ -54,7 +58,11 @@ fn main() {
     for p in [
         &agent_src,
         &agent_build_sh,
-        &debloat_sh,
+        &debloat_list,
+        &fanqie_domains,
+        &win_setup_ps1,
+        &win_uninstall_elevated_ps1,
+        &win_uninstall_ps1,
         &kpw4_start_sh,
         &kpw4_config_xml,
         &kpw4_menu_json,
@@ -132,7 +140,18 @@ fn main() {
 
     fs::copy(&agent_jar, out_dir.join("inkcast-agent.jar"))
         .expect("failed to copy inkcast-agent.jar into OUT_DIR");
-    copy_lf_normalized(&debloat_sh, &out_dir.join("debloat-redroid.sh"));
+    copy_lf_normalized(&debloat_list, &out_dir.join("redroid-debloat.txt"));
+    copy_lf_normalized(&fanqie_domains, &out_dir.join("fanqie-domains.txt"));
+    // Preserve exact UTF-8 BOM + CRLF bytes for embedded PowerShell scripts
+    fs::copy(&win_setup_ps1, out_dir.join("setup-elevated.ps1"))
+        .expect("failed to copy setup-elevated.ps1 into OUT_DIR");
+    fs::copy(
+        &win_uninstall_elevated_ps1,
+        out_dir.join("uninstall-elevated.ps1"),
+    )
+    .expect("failed to copy uninstall-elevated.ps1 into OUT_DIR");
+    fs::copy(&win_uninstall_ps1, out_dir.join("uninstall.ps1"))
+        .expect("failed to copy uninstall.ps1 into OUT_DIR");
     fs::copy(&kpw4_arm, out_dir.join("inkcast-kpw4-arm"))
         .expect("failed to copy inkcast-kpw4-arm into OUT_DIR");
     fs::copy(&kpw4_probe, out_dir.join("kpw4-probe-arm"))

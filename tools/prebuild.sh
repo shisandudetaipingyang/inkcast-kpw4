@@ -9,10 +9,11 @@
 #   5. Android ART AOT + layout precompilation for com.dragon.read & com.android.adbkeyboard
 #
 # Usage:
-#   bash tools/prebuild.sh                 # cached parallel build + speed-profile ART AOT
-#   bash tools/prebuild.sh --full-aot      # full `speed` ART AOT (maximum runtime speed)
-#   bash tools/prebuild.sh --force         # bypass SHA-256 cache & force full rebuild
-#   bash tools/prebuild.sh --skip-android  # host/cross builds + packaging only (no ADB required)
+#   bash tools/prebuild.sh                   # cached embedded targets + Cargo incremental Rust build + ART AOT
+#   bash tools/prebuild.sh --full-aot        # full `speed` ART AOT (maximum runtime speed)
+#   bash tools/prebuild.sh --force           # bypass embedded SHA-256 cache & force full rebuild
+#   bash tools/prebuild.sh --skip-android    # host/cross builds + packaging only (no ADB required)
+#   bash tools/prebuild.sh --require-windows # fail if Windows cross-toolchain is missing (release gate)
 set -euo pipefail
 
 export PATH="$HOME/.cargo/bin:/root/.cargo/bin:$PATH"
@@ -23,15 +24,17 @@ ADB_SERIAL="127.0.0.1:5550"
 AOT_MODE="speed-profile"
 SKIP_ANDROID=0
 FORCE=0
+REQUIRE_WINDOWS=0
 
 while [ $# -gt 0 ]; do
     case "$1" in
-        --full-aot)     AOT_MODE="speed"; shift ;;
-        --skip-android) SKIP_ANDROID=1; shift ;;
-        --force)        FORCE=1; shift ;;
-        --serial)       ADB_SERIAL="$2"; shift 2 ;;
-        -h|--help)      sed -n '2,16p' "$0"; exit 0 ;;
-        *)              echo "Unknown option: $1" >&2; exit 1 ;;
+        --full-aot)        AOT_MODE="speed"; shift ;;
+        --skip-android)    SKIP_ANDROID=1; shift ;;
+        --force)           FORCE=1; shift ;;
+        --require-windows) REQUIRE_WINDOWS=1; shift ;;
+        --serial)          ADB_SERIAL="$2"; shift 2 ;;
+        -h|--help)         sed -n '2,18p' "$0"; exit 0 ;;
+        *)                 echo "Unknown option: $1" >&2; exit 1 ;;
     esac
 done
 
@@ -106,44 +109,34 @@ if [ "$FAIL1" -ne 0 ]; then
     exit 1
 fi
 
-# --- Stage 2: Parallel Host Compilation (All-in-One App w/ embedded Agent+KPW4 || Core Server) ---
+# --- Stage 2: Parallel Host Compilation (Cargo + build.rs manage incremental Rust tracking) ---
 APP_BIN="$ROOT/server-app/target/release/inkcast-server-app"
 SRV_BIN="$ROOT/server/target/release/inkcast_server"
 
-H_APP="$(hash_tree "$ROOT/server-app/Cargo.toml" "$ROOT/server-app/Cargo.lock" "$ROOT/server-app/build.rs" "$ROOT/server-app/src" "$ROOT/server/Cargo.toml" "$ROOT/server/Cargo.lock" "$ROOT/server/src" "$ROOT/android-agent/InkcastAgent.java" "$ROOT/deploy/debloat-redroid.sh" "$ROOT/client-kpw4/src" "$ROOT/client-kpw4/kual" "$ROOT/proto")-${TOOLCHAIN_HASH}"
-H_SRV="$(hash_tree "$ROOT/server/Cargo.toml" "$ROOT/server/Cargo.lock" "$ROOT/server/src")-${TOOLCHAIN_HASH}"
-
-echo "=== [2/4] Parallel Precompilation (All-in-One App || Core Server) ==="
+echo "=== [2/4] Parallel Precompilation (All-in-One App || Core Server via Cargo) ==="
 PIDS=()
 LOGS=()
 
-if cache_hit "server-app" "$H_APP" "$APP_BIN"; then
-    echo "  [CACHED] inkcast-server-app ($(du -h "$APP_BIN" | awk '{print $1}'))"
-else
-    LOG_APP="$CACHE_DIR/build-app.log"
-    LOGS+=("$LOG_APP")
-    (
-        cd "$ROOT/server-app"
-        RUSTFLAGS="-D warnings" cargo build --release >"$LOG_APP" 2>&1
-        save_cache "server-app" "$H_APP"
-        echo "  [BUILT]  inkcast-server-app ($(du -h "$APP_BIN" | awk '{print $1}'))"
-    ) &
-    PIDS+=($!)
-fi
+LOG_APP="$CACHE_DIR/build-app.log"
+LOGS+=("$LOG_APP")
+(
+    cd "$ROOT/server-app"
+    if [ "$FORCE" -eq 1 ]; then
+        cargo clean -p inkcast-server-app >/dev/null 2>&1 || true
+    fi
+    RUSTFLAGS="-D warnings" cargo build --release >"$LOG_APP" 2>&1
+    echo "  [BUILT]  inkcast-server-app ($(du -h "$APP_BIN" | awk '{print $1}'))"
+) &
+PIDS+=($!)
 
-if cache_hit "server" "$H_SRV" "$SRV_BIN"; then
-    echo "  [CACHED] inkcast_server + kpw4_sim ($(du -h "$SRV_BIN" | awk '{print $1}'))"
-else
-    LOG_SRV="$CACHE_DIR/build-srv.log"
-    LOGS+=("$LOG_SRV")
-    (
-        cd "$ROOT/server"
-        RUSTFLAGS="-D warnings" cargo build --release --bins >"$LOG_SRV" 2>&1
-        save_cache "server" "$H_SRV"
-        echo "  [BUILT]  inkcast_server + kpw4_sim ($(du -h "$SRV_BIN" | awk '{print $1}'))"
-    ) &
-    PIDS+=($!)
-fi
+LOG_SRV="$CACHE_DIR/build-srv.log"
+LOGS+=("$LOG_SRV")
+(
+    cd "$ROOT/server"
+    RUSTFLAGS="-D warnings" cargo build --release --bins >"$LOG_SRV" 2>&1
+    echo "  [BUILT]  inkcast_server + kpw4_sim ($(du -h "$SRV_BIN" | awk '{print $1}'))"
+) &
+PIDS+=($!)
 
 FAIL=0
 for pid in "${PIDS[@]}"; do
@@ -165,24 +158,39 @@ cp -f "$APP_BIN" "$DIST_DIR/inkcast-server-app"
 chmod +x "$DIST_DIR/inkcast-server-app"
 ln -sf "$DIST_DIR/inkcast-server-app" "$HOME/.local/bin/inkcast-server"
 
-WIN_LIB="$CACHE_DIR/win-sysroot/root/usr/x86_64-w64-mingw32/lib"
-GCC_LIB="$CACHE_DIR/win-sysroot/root/usr/lib/gcc/x86_64-w64-mingw32/13-posix"
+WIN_LIB="${INKCAST_WIN_LIB:-$CACHE_DIR/win-sysroot/root/usr/x86_64-w64-mingw32/lib}"
+GCC_LIB="${INKCAST_WIN_GCC_LIB:-$CACHE_DIR/win-sysroot/root/usr/lib/gcc/x86_64-w64-mingw32/13-posix}"
+WIN_BUILT=0
 if [ -d "$WIN_LIB" ] && [ -d "$GCC_LIB" ] && rustup target list --installed 2>/dev/null | grep -qx "x86_64-pc-windows-gnu"; then
     WIN_BIN="$ROOT/server-app/target/x86_64-pc-windows-gnu/release/inkcast-server-app.exe"
-    if [ "$FORCE" -eq 1 ] || [ ! -f "$WIN_BIN" ] || [ "$H_APP" != "$(cat "$CACHE_DIR/win-app.sha" 2>/dev/null || true)" ]; then
-        (
-            cd "$ROOT/server-app"
-            RUSTFLAGS="-D warnings -C linker=clang -C link-arg=--target=x86_64-pc-windows-gnu -C link-arg=-fuse-ld=lld -C link-arg=-L${WIN_LIB} -C link-arg=-L${GCC_LIB}" \
-                cargo build --release --target x86_64-pc-windows-gnu >"$CACHE_DIR/build-win.log" 2>&1
-        )
-        echo "$H_APP" > "$CACHE_DIR/win-app.sha"
+    if (
+        cd "$ROOT/server-app"
+        RUSTFLAGS="-D warnings -C linker=clang -C link-arg=--target=x86_64-pc-windows-gnu -C link-arg=-fuse-ld=lld -C link-arg=-L${WIN_LIB} -C link-arg=-L${GCC_LIB}" \
+            cargo build --release --target x86_64-pc-windows-gnu >"$CACHE_DIR/build-win.log" 2>&1
+    ); then
+        cp -f "$WIN_BIN" "$DIST_DIR/inkcast-server-windows.exe"
+        WIN_BUILT=1
         echo "  [BUILT]  inkcast-server-windows.exe ($(du -h "$WIN_BIN" | awk '{print $1}'))"
     else
-        echo "  [CACHED] inkcast-server-windows.exe ($(du -h "$WIN_BIN" | awk '{print $1}'))"
+        echo "--- FAIL LOG: $CACHE_DIR/build-win.log ---" >&2
+        tail -n 30 "$CACHE_DIR/build-win.log" >&2 || true
+        exit 1
     fi
-    cp -f "$WIN_BIN" "$DIST_DIR/inkcast-server-windows.exe"
+else
+    echo "  [WARN]   Windows cross-toolchain missing (need x86_64-pc-windows-gnu target + mingw sysroot); dist/inkcast-server-windows.exe was NOT built." >&2
+    if [ -f "$DIST_DIR/inkcast-server-windows.exe" ]; then
+        echo "  [WARN]   Existing dist/inkcast-server-windows.exe is STALE and was not updated in this run." >&2
+    fi
+    if [ "$REQUIRE_WINDOWS" -eq 1 ]; then
+        echo "ERR: --require-windows was specified, aborting because Windows binary was not built." >&2
+        exit 1
+    fi
 fi
-ls -lh "$DIST_DIR/inkcast-server-app" "$DIST_DIR/inkcast-server-windows.exe" "$SRV_BIN" "$KPW_BIN" 2>/dev/null || ls -lh "$DIST_DIR/inkcast-server-app" "$SRV_BIN" "$KPW_BIN"
+if [ "$WIN_BUILT" -eq 1 ]; then
+    ls -lh "$DIST_DIR/inkcast-server-app" "$DIST_DIR/inkcast-server-windows.exe" "$SRV_BIN" "$KPW_BIN"
+else
+    ls -lh "$DIST_DIR/inkcast-server-app" "$SRV_BIN" "$KPW_BIN"
+fi
 
 # --- Stage 4: Optimized Android ART AOT + Layout Precompilation ---
 if [ "$SKIP_ANDROID" -eq 0 ]; then

@@ -64,6 +64,53 @@ require_text "$ROOT/deploy/debloat-redroid.sh" 'cached_apps_freezer enabled'
 require_text "$COMPOSE" 'androidboot.redroid_fps=12'
 require_text "$COMPOSE" 'dalvik.vm.heapsize=384m'
 
+# Shared config single source of truth & build-time embedding contracts
+DEBLOAT_CFG="$ROOT/deploy/config/redroid-debloat.txt"
+DOMAIN_CFG="$ROOT/deploy/config/fanqie-domains.txt"
+UNINSTALL_ELEV="$ROOT/deploy/windows/uninstall-elevated.ps1"
+for file in "$DEBLOAT_CFG" "$DOMAIN_CFG" "$UNINSTALL_ELEV"; do
+    require_file "$file"
+done
+require_text "$DEBLOAT_CFG" 'com.android.bluetooth'
+require_text "$DEBLOAT_CFG" 'com.android.documentsui'
+require_text "$DEBLOAT_CFG" 'com.android.providers.downloads.ui'
+require_text "$DOMAIN_CFG" 'changdunovel.com'
+require_text "$DOMAIN_CFG" 'fanqienovel.com'
+require_text "$DOMAIN_CFG" 'ugurl.cn'
+require_text "$DOMAIN_CFG" 'ugapk.cn'
+require_text "$ROOT/server-app/build.rs" 'deploy/config/redroid-debloat.txt'
+require_text "$ROOT/server-app/build.rs" 'deploy/config/fanqie-domains.txt'
+require_text "$ROOT/server-app/build.rs" 'deploy/windows/uninstall-elevated.ps1'
+require_text "$ROOT/server-app/src/engine.rs" 'EMBEDDED_DEBLOAT_PKGS'
+require_text "$ROOT/server-app/src/engine.rs" 'EMBEDDED_FANQIE_DOMAINS'
+require_text "$WINDOWS_DEPLOY" 'fanqie_allowed_domain_regex'
+
+# PowerShell scripts must carry UTF-8 BOM for Windows PowerShell 5.1 compatibility
+python3 - "$ROOT" <<'PY'
+import os, sys
+root = sys.argv[1]
+for rel in [
+    "deploy/windows/setup-elevated.ps1",
+    "deploy/windows/uninstall.ps1",
+    "deploy/windows/uninstall-elevated.ps1",
+]:
+    path = os.path.join(root, rel)
+    head = open(path, "rb").read(3)
+    assert head == b"\xef\xbb\xbf", f"FAIL: missing UTF-8 BOM in {rel}: {head!r}"
+PY
+
+# Prebuild & Windows bundle release fail-closed contracts
+require_text "$ROOT/tools/prebuild.sh" '--require-windows'
+require_text "$ROOT/tools/prebuild.sh" 'Windows cross-toolchain missing'
+if grep -Fq 'H_APP=' "$ROOT/tools/prebuild.sh"; then
+    echo "FAIL: tools/prebuild.sh must not bypass Cargo with manual H_APP cache" >&2
+    exit 1
+fi
+require_text "$ROOT/tools/build-windows-bundle.sh" '--require-windows'
+require_text "$ROOT/tools/build-windows-bundle.sh" 'inkcast-wsl-rootfs.sha256'
+require_text "$ROOT/tools/build-windows-bundle.sh" 'runtime-version.json'
+require_text "$ROOT/tools/build-windows-bundle.sh" 'uninstall-elevated.ps1'
+
 # The Windows desktop one-click path must import and boot its Redroid WSL distro.
 require_text "$WINDOWS_DEPLOY" 'WSL_DISTRO_NAME: &str = "InkCast-Redroid"'
 require_text "$WINDOWS_DEPLOY" 'inkcast-wsl-rootfs.tar.gz'
@@ -76,9 +123,7 @@ require_text "$WINDOWS_DEPLOY" 'Download-WithRetry'
 require_text "$WINDOWS_DEPLOY" 'AdbWinUsbApi.dll'
 require_text "$WINDOWS_DEPLOY" '!has_offline_bundle() || !is_wsl_distro_installed()'
 require_text "$WINDOWS_DEPLOY" 'https://www.changdunovel.com/'
-require_text "$WINDOWS_DEPLOY" 'fanqienovel\\.com'
 require_text "$WINDOWS_DEPLOY" 'fqnovel.ugurl.cn/ncX3'
-require_text "$WINDOWS_DEPLOY" 'ugapk\\.cn'
 require_text "$ROOT/tools/build-windows-bundle.sh" 'FANQIE_APK'
 require_text "$ROOT/tools/build-windows-bundle.sh" 'fanqie.apk'
 require_text "$ROOT/tools/build-windows-bundle.sh" 'AdbWinUsbApi.dll'
