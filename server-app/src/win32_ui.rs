@@ -755,7 +755,7 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
             edit_text: edit_hwnd as usize,
         });
 
-        if resume_deploy {
+        if resume_deploy || crate::win_deploy::pending_here() {
             crate::win_deploy::run_one_click_deploy(Arc::clone(&engine), hwnd as usize);
         } else if !cached_needs_deploy.load(Ordering::Acquire) {
             engine.start_async();

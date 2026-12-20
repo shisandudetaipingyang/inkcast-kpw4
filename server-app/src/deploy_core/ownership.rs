@@ -24,3 +24,43 @@ mod tests {
         }
     }
 }
+
+use super::state::{InstallState, DISTRO};
+use std::path::Path;
+
+pub fn owned(s: &InstallState, sid: &str, path: &Path, marker: &str) -> bool {
+    s.schema_version == 1
+        && s.owner_sid == sid
+        && !sid.is_empty()
+        && s.wsl_distro == DISTRO
+        && path.is_absolute()
+        && path.parent().is_some()
+        && path == s.wsl_data_dir
+        && s.instance_id.len() == 32
+        && s.instance_id.bytes().all(|c| c.is_ascii_hexdigit())
+        && marker.trim() == s.instance_id
+}
+
+pub fn legacy_allowed(
+    sid: &str,
+    expected_sid: &str,
+    path: &Path,
+    known: &[std::path::PathBuf],
+    has_layout: bool,
+) -> bool {
+    !sid.is_empty()
+        && sid == expected_sid
+        && path.is_absolute()
+        && has_layout
+        && known.iter().any(|old| old == path)
+}
+#[test]
+fn legacy_needs_matching_layout_path_and_sid() {
+    let path = super::sandbox();
+    let old = [path.clone()];
+    assert!(legacy_allowed("a", "a", &path, &old, true));
+    assert!(!legacy_allowed("a", "b", &path, &old, true));
+    assert!(!legacy_allowed("a", "a", &path, &old, false));
+    assert!(!legacy_allowed("a", "a", &path.join("other"), &old, true));
+    std::fs::remove_dir(path).unwrap();
+}

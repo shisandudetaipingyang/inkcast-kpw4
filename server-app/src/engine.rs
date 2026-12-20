@@ -37,7 +37,6 @@ impl Drop for ClientCountGuard {
 
 pub const EMBEDDED_AGENT_JAR: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/inkcast-agent.jar"));
 pub const EMBEDDED_DEBLOAT_PKGS: &str = include_str!(concat!(env!("OUT_DIR"), "/redroid-debloat.txt"));
-#[cfg(any(target_os = "windows", test))]
 pub const EMBEDDED_FANQIE_DOMAINS: &str =
     include_str!(concat!(env!("OUT_DIR"), "/fanqie-domains.txt"));
 
@@ -48,7 +47,6 @@ pub fn parse_manifest_lines(raw: &str) -> Vec<&str> {
         .collect()
 }
 
-#[cfg(any(target_os = "windows", test))]
 pub fn fanqie_allowed_domain_regex() -> String {
     let escaped: Vec<String> = parse_manifest_lines(EMBEDDED_FANQIE_DOMAINS)
         .into_iter()
@@ -657,13 +655,13 @@ impl ServerEngine {
 
         self.log("正在探测 ADB 安卓设备（MuMu/雷电/Redroid/USB）并拉起服务...");
 
-        // On Windows, automatically wake the isolated WSL2+runc Redroid distro (no UAC needed!)
+        // An explicit user-selected device may bypass the managed WSL path.
         #[cfg(target_os = "windows")]
-        if target_serial.is_none() && !self.cfg.adb_serial_explicit && crate::win_deploy::is_wsl_distro_installed() {
-            if let Err(e) = crate::win_deploy::ensure_wsl_redroid_awake(self) {
-                self.log(format!("提示：内置 Redroid 自动唤醒未就绪 ({})，继续检测其他设备...", e));
-            }
-        }
+        let managed = if target_serial.is_none() && !self.cfg.adb_serial_explicit && crate::win_deploy::managed_install() {
+            Some(crate::win_deploy::ensure_wsl_redroid_awake(self)?)
+        } else { None };
+        #[cfg(target_os = "windows")]
+        let target_serial = target_serial.or(managed.as_deref());
         if cancel_flag.load(Ordering::Acquire) {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "启动已取消"));
         }
@@ -1133,7 +1131,7 @@ impl ServerEngine {
                 .output();
             #[cfg(target_os = "windows")]
             if self.is_redroid.load(Ordering::Relaxed) {
-                crate::win_deploy::stop_wsl_redroid_graceful();
+                if let Err(e) = crate::win_deploy::stop_wsl_redroid_graceful() { self.log(format!("未停止 WSL: {e}")); }
             }
             return Err(io::Error::new(io::ErrorKind::Interrupted, "启动已取消"));
         }
@@ -1215,7 +1213,7 @@ impl ServerEngine {
             #[cfg(target_os = "windows")]
             if _stop_distro && self.is_redroid.load(Ordering::Relaxed) {
                 self.log("正在休眠释放内置 WSL2 安卓内存...");
-                crate::win_deploy::stop_wsl_redroid_graceful();
+                if let Err(e) = crate::win_deploy::stop_wsl_redroid_graceful() { self.log(format!("未停止 WSL: {e}")); }
             }
             self.log("✓ 服务已停止");
         }

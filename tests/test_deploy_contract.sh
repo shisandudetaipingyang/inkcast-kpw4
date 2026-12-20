@@ -19,7 +19,9 @@ HOST_SETUP="$ROOT/deploy/setup-host.sh"
 STAGE_HOUDINI="$ROOT/deploy/stage-houdini.sh"
 DEBLOAT="$ROOT/deploy/debloat-redroid.sh"
 FANQIE_SETUP="$ROOT/deploy/fanqie-setup.sh"
-WINDOWS_DEPLOY="$ROOT/server-app/src/win_deploy.rs"
+WIN="$ROOT/server-app/src/win_deploy"
+CORE="$ROOT/server-app/src/deploy_core"
+WINDOWS_DEPLOY="$WIN/mod.rs"
 
 require_file() {
     [ -f "$1" ] || {
@@ -227,7 +229,7 @@ require_text "$ROOT/server-app/build.rs" 'deploy/config/fanqie-domains.txt'
 require_text "$ROOT/server-app/build.rs" 'deploy/windows/uninstall-elevated.ps1'
 require_text "$ROOT/server-app/src/engine.rs" 'EMBEDDED_DEBLOAT_PKGS'
 require_text "$ROOT/server-app/src/engine.rs" 'EMBEDDED_FANQIE_DOMAINS'
-require_text "$WINDOWS_DEPLOY" 'fanqie_allowed_domain_regex'
+require_text "$WIN/apk.rs" 'fanqie_allowed_domain_regex'
 
 # 7. PowerShell scripts must carry UTF-8 BOM for Windows PowerShell 5.1 compatibility
 python3 - "$ROOT" <<'PY'
@@ -263,20 +265,30 @@ require_text "$ROOT/server-app/src/deploy_core/ownership.rs" 'matches_device'
 require_text "$WINDOWS_DEPLOY" 'WSL_DISTRO_NAME: &str = "InkCast-Redroid"'
 require_text "$WINDOWS_DEPLOY" 'inkcast-wsl-rootfs.tar.gz'
 require_text "$WINDOWS_DEPLOY" 'ensure_wsl_redroid_awake(engine)'
-require_text "$WINDOWS_DEPLOY" 'runtime_dir().join("fanqie.apk")'
+require_text "$WINDOWS_DEPLOY" 'start_blocking_for_deploy'
+require_text "$WIN/apk.rs" 'runtime_dir().join("fanqie.apk")'
 require_text "$WINDOWS_DEPLOY" 'InkCast-Windows-Offline.zip'
-require_text "$WINDOWS_DEPLOY" 'Get-FileHash -Algorithm SHA256'
-require_text "$WINDOWS_DEPLOY" 'SecurityProtocolType]::Tls12'
-require_text "$WINDOWS_DEPLOY" 'Download-WithRetry'
-require_text "$WINDOWS_DEPLOY" 'AdbWinUsbApi.dll'
-require_text "$WINDOWS_DEPLOY" '!has_offline_bundle() || !is_wsl_distro_installed()'
-require_text "$WINDOWS_DEPLOY" 'https://www.changdunovel.com/'
-require_text "$WINDOWS_DEPLOY" 'fqnovel.ugurl.cn/ncX3'
+require_text "$WIN/runtime.rs" 'recover_interrupted_runtime_txn'
+require_text "$WIN/runtime.rs" 'AdbWinUsbApi.dll'
+require_text "$WIN/download.rs" 'download_meta::digest'
+require_text "$WIN/transfer.ps1" 'SecurityProtocolType]::Tls12'
+require_text "$WIN/fanqie.ps1" 'https://www.changdunovel.com/'
+require_text "$WIN/fanqie.ps1" 'fqnovel.ugurl.cn/ncX3'
+require_text "$WIN/wsl.rs" 'ownership::matches_device'
+require_text "$CORE/txn.rs" 'Phase::Committed'
+require_text "$CORE/lock.rs" 'try_lock()'
+require_text "$ROOT/server-app/src/win32_ui.rs" 'pending_here()'
+if grep -Eiq 'HKCU|RunOnce|\.wslconfig|wsl\.exe' "$ROOT/deploy/windows/setup-elevated.ps1"; then
+    echo "FAIL: setup must not write user state or run WSL" >&2
+    exit 1
+fi
 require_text "$ROOT/tools/build-windows-bundle.sh" 'FANQIE_APK'
 require_text "$ROOT/tools/build-windows-bundle.sh" 'fanqie.apk'
 require_text "$ROOT/tools/build-windows-bundle.sh" 'AdbWinUsbApi.dll'
 require_text "$ROOT/deploy/windows/setup-elevated.ps1" 'Windows 10 2004'
-require_text "$ROOT/deploy/windows/setup-elevated.ps1" 'wsl.exe'
+require_text "$ROOT/deploy/windows/setup-elevated.ps1" 'machine-op.lock'
+require_text "$ROOT/deploy/windows/setup-elevated.ps1" 'registered_sids'
+require_text "$ROOT/deploy/windows/setup-elevated.ps1" 'LocalSubnet'
 
 # 10. Kindle USB synchronization must carry the current server-embedded client bundle.
 require_text "$ROOT/server-app/src/kindle_usb.rs" 'embedded_bundle_version'

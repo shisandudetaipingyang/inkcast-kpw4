@@ -10,6 +10,11 @@ path = "src/main.rs"
 
 [dependencies]
 inkcast_server = { path = "../server" }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+
+[target.'cfg(windows)'.dependencies]
+base64 = "0.22"
 
 [profile.release]
 opt-level = 3
