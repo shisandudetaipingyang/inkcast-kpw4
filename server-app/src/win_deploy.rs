@@ -4,6 +4,7 @@
 //! - Daily startup runs completely unprivileged (`wsl.exe -d InkCast-Redroid -- /opt/inkcast/start-redroid.sh`).
 //! - Built-in Fanqie APK installer (local file picker via `GetOpenFileNameW` or official download).
 
+use crate::deploy_core::state::DeploymentState;
 use crate::engine::ServerEngine;
 use inkcast_server::backend::adb_command;
 use std::ffi::c_void;
@@ -693,30 +694,23 @@ pub fn ensure_wsl_redroid_awake(engine: &ServerEngine) -> io::Result<()> {
 
 /// Full zero-config 1-click deployment for a blank Windows 10/11 PC.
 pub fn run_one_click_deploy(engine: Arc<ServerEngine>, hwnd_raw: usize) {
-    if engine.deploying.swap(true, Ordering::SeqCst) {
+    if !engine.begin_deployment() {
         return;
     }
     std::thread::spawn(move || {
-        let res = deploy_inner(&engine, hwnd_raw as HWND);
-        match res {
-            Ok(true) => {
-                // Reboot required after enabling WSL2 optional features
-                engine.needs_reboot.store(true, Ordering::Release);
-                engine.log("✓ WSL2 基础组件已开启！请重启电脑，重启后会自动继续完成最后一步");
-            }
-            Ok(false) => {
-                engine.needs_reboot.store(false, Ordering::Release);
+        let result = deploy_inner(&engine, hwnd_raw as HWND).and_then(|reboot| {
+            if !reboot {
+                engine.set_stage(DeploymentState::Starting, "正在启动阅读服务");
+                engine.start_blocking()?;
                 clear_runonce_key();
-                engine.log("✓ Windows 一键部署全部完成，正在自动启动阅读服务...");
-                engine.deploying.store(false, Ordering::SeqCst);
-                engine.start_async();
-                return;
             }
-            Err(e) => {
-                engine.log(format!("✗ 一键部署失败: {}", e));
-            }
+            Ok(reboot)
+        });
+        match result {
+            Ok(true) => engine.set_stage(DeploymentState::NeedsReboot, "请重启电脑以继续部署"),
+            Ok(false) => engine.set_stage(DeploymentState::Ready, "服务已就绪"),
+            Err(e) => engine.set_stage(DeploymentState::Failed, &format!("部署失败: {e}")),
         }
-        engine.deploying.store(false, Ordering::SeqCst);
     });
 }
 

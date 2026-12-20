@@ -255,6 +255,10 @@ require_text "$ROOT/tools/build-windows-bundle.sh" 'inkcast-wsl-rootfs.sha256'
 require_text "$ROOT/tools/build-windows-bundle.sh" 'runtime-version.json'
 require_text "$ROOT/tools/build-windows-bundle.sh" 'uninstall-elevated.ps1'
 
+require_text "$ROOT/server-app/src/engine.rs" 'start_blocking_for_deploy'
+require_text "$ROOT/server-app/src/deploy_core/state.rs" 'DeploymentStatus'
+require_text "$ROOT/server-app/src/deploy_core/ownership.rs" 'matches_device'
+
 # 9. The Windows desktop one-click path contracts
 require_text "$WINDOWS_DEPLOY" 'WSL_DISTRO_NAME: &str = "InkCast-Redroid"'
 require_text "$WINDOWS_DEPLOY" 'inkcast-wsl-rootfs.tar.gz'

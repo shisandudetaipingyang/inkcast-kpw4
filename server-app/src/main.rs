@@ -1,3 +1,4 @@
+pub mod deploy_core;
 mod engine;
 #[cfg(not(target_os = "windows"))]
 mod gtk4_ffi;

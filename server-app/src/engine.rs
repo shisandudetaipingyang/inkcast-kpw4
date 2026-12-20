@@ -1,5 +1,6 @@
 #![allow(dead_code)]
 
+use crate::deploy_core::state::{DeploymentState, DeploymentStatus, DownloadProgress};
 use crate::kindle_usb::{
     detect_alt_ipv4, detect_extra_ipv4s, detect_kindle_mount, detect_lan_candidates_fresh,
     detect_primary_lan_ipv4, diagnose_lan_health, embedded_bundle_version, safe_eject_kindle,
@@ -92,7 +93,22 @@ pub fn detect_lan_ipv4() -> Option<Ipv4Addr> {
     detect_primary_lan_ipv4()
 }
 
+#[derive(Debug)]
+struct SessionIdentity {
+    serial: String,
+    runtime_version: Option<String>,
+}
+
+impl SessionIdentity {
+    fn ready_for(&self, serial: Option<&str>, version: Option<&str>, listening: bool, online: bool) -> bool {
+        listening && online && serial.is_none_or(|s| s == self.serial)
+            && version.is_none_or(|v| Some(v) == self.runtime_version.as_deref())
+    }
+}
+
 struct RunningState {
+    identity: SessionIdentity,
+    listener_index: usize,
     stop_flag: Arc<AtomicBool>,
     backend: Arc<RedroidAgentBackend>,
     panel_ctx: Arc<PanelContext>,
@@ -110,8 +126,8 @@ pub struct ServerEngine {
     is_redroid: AtomicBool,
     starting: AtomicBool,
     stopping: AtomicBool,
-    pub deploying: AtomicBool,
-    pub needs_reboot: AtomicBool,
+    deployment: Mutex<DeploymentStatus>,
+    lifecycle: Mutex<()>,
     pub fanqie_installed: AtomicBool,
     prebuild_running: AtomicBool,
     launcher_streak: AtomicUsize,
@@ -182,8 +198,8 @@ impl ServerEngine {
             is_redroid: AtomicBool::new(false),
             starting: AtomicBool::new(false),
             stopping: AtomicBool::new(false),
-            deploying: AtomicBool::new(false),
-            needs_reboot: AtomicBool::new(false),
+            deployment: Mutex::new(DeploymentStatus::default()),
+            lifecycle: Mutex::new(()),
             fanqie_installed: AtomicBool::new(false),
             prebuild_running: AtomicBool::new(false),
             launcher_streak: AtomicUsize::new(0),
@@ -199,6 +215,31 @@ impl ServerEngine {
             crate::kindle_usb::EMBEDDED_KPW4_ARM.len() / 1024
         ));
         eng
+    }
+
+    pub fn deployment_status(&self) -> DeploymentStatus {
+        self.deployment.lock().unwrap().clone()
+    }
+
+    pub fn begin_deployment(&self) -> bool {
+        let mut status = self.deployment.lock().unwrap();
+        if status.state.busy() || status.state == DeploymentState::NeedsReboot {
+            return false;
+        }
+        *status = DeploymentStatus::stage(DeploymentState::Checking, "检查部署环境");
+        true
+    }
+
+    pub fn set_stage(&self, stage: DeploymentState, message: &str) {
+        *self.deployment.lock().unwrap() = DeploymentStatus::stage(stage, message);
+        self.log(message);
+    }
+
+    pub fn set_download_progress(&self, progress: DownloadProgress) {
+        let mut status = self.deployment.lock().unwrap();
+        if status.state == DeploymentState::Downloading {
+            status.progress = Some(progress);
+        }
     }
 
     pub fn current_adb_serial(&self) -> String {
@@ -565,9 +606,40 @@ impl ServerEngine {
     }
 
     pub fn start_blocking(&self) -> io::Result<()> {
-        if self.is_running() {
+        self.start_blocking_for_deploy(None, None, true)
+    }
+
+    fn session_ready(&self, serial: Option<&str>, version: Option<&str>) -> bool {
+        self.running.lock().unwrap().as_ref().is_some_and(|r|
+            r.identity.ready_for(serial, version,
+                !r.stop_flag.load(Ordering::Acquire) && !r.bg_handles[r.listener_index].is_finished(),
+                r.backend.agent_metrics().connected))
+    }
+
+    pub fn start_blocking_for_deploy(
+        &self,
+        target_serial: Option<&str>,
+        target_version: Option<&str>,
+        allow_fallback: bool,
+    ) -> io::Result<()> {
+        let _guard = self.lifecycle.lock().unwrap();
+        if !allow_fallback && target_serial.is_none_or(|s| s.trim().is_empty()) {
+            return Err(io::Error::new(io::ErrorKind::InvalidInput, "未验证目标 ADB 设备"));
+        }
+        if self.session_ready(target_serial, target_version) {
             return Ok(());
         }
+        // Release the old listener and agent, without terminating the newly verified distro.
+        self.stop_session(false);
+        self.start_session(target_serial, target_version)?;
+        if !self.session_ready(target_serial, target_version) {
+            self.stop_session(false);
+            return Err(io::Error::new(io::ErrorKind::NotConnected, "目标服务或 Agent 未就绪"));
+        }
+        Ok(())
+    }
+
+    fn start_session(&self, target_serial: Option<&str>, target_version: Option<&str>) -> io::Result<()> {
         // Register shared cancellation flag immediately so stop()/close mid-startup cancels cleanly (fixes A-05)
         let cancel_flag = Arc::new(AtomicBool::new(false));
         if let Ok(mut g) = self.starting_cancel.lock() {
@@ -587,7 +659,7 @@ impl ServerEngine {
 
         // On Windows, automatically wake the isolated WSL2+runc Redroid distro (no UAC needed!)
         #[cfg(target_os = "windows")]
-        if !self.cfg.adb_serial_explicit && crate::win_deploy::is_wsl_distro_installed() {
+        if target_serial.is_none() && !self.cfg.adb_serial_explicit && crate::win_deploy::is_wsl_distro_installed() {
             if let Err(e) = crate::win_deploy::ensure_wsl_redroid_awake(self) {
                 self.log(format!("提示：内置 Redroid 自动唤醒未就绪 ({})，继续检测其他设备...", e));
             }
@@ -596,7 +668,10 @@ impl ServerEngine {
             return Err(io::Error::new(io::ErrorKind::Interrupted, "启动已取消"));
         }
 
-        let serial_owned = self.resolve_adb_device()?;
+        let serial_owned = match target_serial {
+            Some(serial) => serial.to_owned(),
+            None => self.resolve_adb_device()?,
+        };
         if let Ok(mut g) = self.active_serial.lock() {
             *g = serial_owned.clone();
         }
@@ -987,6 +1062,7 @@ impl ServerEngine {
             }));
         }
 
+        let listener_index = bg_handles.len();
         // Main InkCast v1 KPW4 TCP server loop (stoppable; listener already bound above)
         {
             let be = Arc::clone(&backend_dyn);
@@ -1064,6 +1140,8 @@ impl ServerEngine {
 
         if let Ok(mut g) = self.running.lock() {
             *g = Some(RunningState {
+                identity: SessionIdentity { serial: serial_owned, runtime_version: target_version.map(str::to_owned) },
+                listener_index,
                 stop_flag,
                 backend,
                 panel_ctx,
@@ -1110,6 +1188,11 @@ impl ServerEngine {
                 flag.store(true, Ordering::SeqCst);
             }
         }
+        let _guard = self.lifecycle.lock().unwrap();
+        self.stop_session(true);
+    }
+
+    fn stop_session(&self, _stop_distro: bool) {
         let taken = self.running.lock().ok().and_then(|mut g| g.take());
         if let Some(mut rs) = taken {
             rs.stop_flag.store(true, Ordering::SeqCst);
@@ -1130,7 +1213,7 @@ impl ServerEngine {
             // On Windows, stop our isolated WSL2 Redroid container on service stop/app close
             // so 100% of vmmemWSL / Redroid RAM & CPU is immediately returned to Windows!
             #[cfg(target_os = "windows")]
-            if self.is_redroid.load(Ordering::Relaxed) {
+            if _stop_distro && self.is_redroid.load(Ordering::Relaxed) {
                 self.log("正在休眠释放内置 WSL2 安卓内存...");
                 crate::win_deploy::stop_wsl_redroid_graceful();
             }
@@ -1437,6 +1520,49 @@ fn extract_json_str(json: &str, key: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn session_reuse_requires_same_device_version_listener_and_agent() {
+        let session = SessionIdentity { serial: "old".into(), runtime_version: Some("v1".into()) };
+        assert!(session.ready_for(Some("old"), Some("v1"), true, true));
+        assert!(!session.ready_for(Some("new"), Some("v1"), true, true));
+        assert!(!session.ready_for(Some("old"), Some("v2"), true, true));
+        assert!(!session.ready_for(Some("old"), Some("v1"), false, true));
+        assert!(!session.ready_for(Some("old"), Some("v1"), true, false));
+        let engine = ServerEngine::new(EngineConfig::default());
+        assert!(engine.start_blocking_for_deploy(None, Some("v1"), false).is_err());
+    }
+
+    #[test]
+    fn agent_timeout_is_fatal() {
+        let result = RedroidAgentBackend::bind_and_wait("127.0.0.1:0", "target", "unused", Duration::ZERO);
+        assert_eq!(result.err().unwrap().kind(), io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn control_port_conflict_does_not_invalidate_main_listener() {
+        let main = TcpListener::bind("127.0.0.1:0").unwrap();
+        let ctrl = TcpListener::bind("127.0.0.1:0").unwrap();
+        let conflict = TcpListener::bind(ctrl.local_addr().unwrap()).unwrap_err();
+        assert_eq!(conflict.kind(), io::ErrorKind::AddrInUse);
+        let session = SessionIdentity { serial: "target".into(), runtime_version: None };
+        assert!(session.ready_for(Some("target"), None, main.local_addr().is_ok(), true));
+    }
+
+    #[test]
+    fn deployment_snapshot_clears_progress_on_failure() {
+        let e = ServerEngine::new(EngineConfig::default());
+        assert!(e.begin_deployment());
+        assert!(!e.begin_deployment());
+        e.set_stage(DeploymentState::Downloading, "downloading");
+        e.set_download_progress(DownloadProgress::default());
+        assert!(e.deployment_status().progress.is_some());
+        e.set_stage(DeploymentState::Failed, "interrupted");
+        let status = e.deployment_status();
+        assert!(status.progress.is_none());
+        assert_eq!(status.last_error.as_deref(), Some("interrupted"));
+        assert!(e.begin_deployment());
+    }
 
     #[test]
     fn embedded_debloat_manifest_parses_cleanly() {

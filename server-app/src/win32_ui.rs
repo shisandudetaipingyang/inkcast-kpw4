@@ -283,8 +283,8 @@ unsafe fn refresh_ui() {
     let running = app.engine.is_running();
     let starting = app.engine.is_starting();
     let stopping = app.engine.is_stopping();
-    let deploying = app.engine.deploying.load(Ordering::Acquire);
-    let needs_reboot = app.engine.needs_reboot.load(Ordering::Acquire);
+    let deploying = app.engine.deployment_status().state.busy();
+    let needs_reboot = app.engine.deployment_status().state == crate::deploy_core::state::DeploymentState::NeedsReboot;
     let needs_deploy = app.cached_needs_deploy.load(Ordering::Acquire);
     let fanqie_ok = app.engine.fanqie_installed.load(Ordering::Acquire);
     let usb = app.engine.kindle_usb_snapshot();
@@ -428,7 +428,7 @@ unsafe extern "system" fn wnd_proc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam:
                     ID_BTN_TOGGLE => {
                         if app.engine.is_running() {
                             app.engine.stop_async();
-                        } else if !app.engine.is_stopping() && !app.engine.deploying.load(Ordering::Acquire) {
+                        } else if !app.engine.is_stopping() && !app.engine.deployment_status().state.busy() {
                             if app.cached_needs_deploy.load(Ordering::Acquire) {
                                 crate::win_deploy::run_one_click_deploy(Arc::clone(&app.engine), app.hwnd_main);
                             } else {
@@ -698,7 +698,7 @@ pub fn run(engine: Arc<ServerEngine>, resume_deploy: bool) {
                 let mut was_deploying = false;
                 while !sb.load(Ordering::Relaxed) {
                     eng.poll_kindle_usb(false);
-                    let now_deploying = eng.deploying.load(Ordering::Acquire);
+                    let now_deploying = eng.deployment_status().state.busy();
                     if eng.is_running() {
                         dep_slot.store(false, Ordering::Release);
                     } else if !now_deploying && (was_deploying || (tick > 0 && tick.is_multiple_of(10))) {
